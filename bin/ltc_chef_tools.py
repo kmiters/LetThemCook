@@ -1,0 +1,317 @@
+"""Project-bound Chef supervision tools, served over MCP stdio without a shell."""
+from contextlib import closing
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+from uuid import uuid4
+from urllib.parse import urlsplit
+
+BIN = Path(__file__).resolve().parent
+# The harness invokes the trusted installation with Python isolated mode.
+sys.path.insert(0, str(BIN))
+from ltc_endpoint import verify_callback
+from ltc_registry import BRIEF_FIELDS
+from ltc_chef_cleanup import project_cleanup_status, require_split_cleanup
+from ltc_workspace import checked_member_path, check_member_worktree, member_for_run, members_for
+
+# Each definition fixes the executable, subcommand, positional fields and options.
+# @project is supplied by the launcher. No request can select a DB, config, shell,
+# executable, environment, worktree destination or unregistered terminal.
+BRIEF = ('description', *BRIEF_FIELDS)
+COMMANDS = {
+    'bind': ('ltc-watch start', ('@project',), ()),
+    'status': ('ltc-status', ('@project',), ()),
+    'whatsup': ('ltc-whatsup', ('@project',), ('language',)),
+    'token_usage': ('ltc-usage', (), ()),
+    'task_list': ('ltc-db task list', (), ('@project', 'status')),
+    'task_add': ('ltc-db task add', ('@project', 'title'), ('member', *BRIEF)),
+    'task_update': ('ltc-db task update', ('task_id',), ('title', 'status', *BRIEF)),
+    'task_show': ('ltc-db task show', ('task_id',), ('report',)),
+    'run_show': ('ltc-db run show', ('run_id',), ()),
+    'dispatch': ('ltc-cook', ('@project', 'task_id'), ('profile', 'role', 'harness')),
+    'resume': ('ltc-resume', ('run_id',), ('native', 'fresh')),
+    'send': ('ltc-cook-control send', ('run_id', 'message'), ()),
+    'check': ('ltc-cook-control check', ('run_id',), ()),
+    'close': ('ltc-cook-control close', ('run_id',), ()),
+    'cleanup': ('ltc-cook-control cleanup', ('run_id',), ()),
+    'cleanup_status': ('ltc-cleanup status', (), ()),
+    'wait': ('ltc-wait', ('@project',), ('ack', 'check')),
+    'board': ('ltc-tasks', ('@project',), ()),
+    'receive_handoff': ('ltc-onboard receive', ('@project',), ()),
+    'onboard_project': ('ltc-onboard project', ('folder',), ('goal', 'name', 'space')),
+    'review_open': ('ltc-lavish open', ('@project', 'url'), ('member',)),
+    'review_html': ('ltc-lavish html', ('@project', 'file'), ('member',)),
+    'review_resume': ('ltc-lavish resume', ('@project', 'review'), ('member',)),
+    'review_status': ('ltc-lavish status', ('@project',), ('member',)),
+    'review_inbox': ('ltc-lavish inbox', ('@project',), ('member',)),
+    'review_read': ('ltc-lavish read', ('@project', 'batch'), ('member',)),
+    'review_ack': ('ltc-lavish ack', ('@project', 'batch'), ('member',)),
+    'review_report': ('ltc-lavish report', ('@project', 'task_id'), ('member', 'report_id')),
+    'review_end': ('ltc-lavish end', ('@project', 'review'), ('member',)),
+}
+READS = {
+    'read_path': ('Read a regular text file or list a directory in the project or LTC installation. '
+                  'Pass a relative path and optional zero-based offset.', ('path',), ('offset', 'installation')),
+    'diff': ('Read changes against HEAD or a registered Cook run base. Select a workspace member '
+             'with member, and optionally narrow output with a literal path.', (), ('run_id', 'member', 'path')),
+}
+INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset'}
+FLAGS = {'fresh', 'native', 'check', 'installation'}
+
+
+def definition(name):
+    if name in COMMANDS:
+        command, positional, options = COMMANDS[name]
+        description = 'Run ' + command + ' for the assigned project.'
+    else:
+        description, positional, options = READS[name]
+    properties = {}
+    for key in (*positional, *options):
+        if key == '@project':
+            continue
+        kind = 'integer' if key in INTEGERS else 'boolean' if key in FLAGS else 'string'
+        properties[key] = {'type': kind}
+    if name == 'whatsup':
+        description = ('Full Whatsup Markdown with task, kanban and token links. Set language on the first call. '
+                       'Read remaining pages with the returned cursor.')
+        properties['cursor'] = {'type': 'string', 'description': 'Continuation from this Chef session'}
+    if name == 'cleanup_status':
+        description = 'Shared scheduler health and cleanup results and refusal IDs for the assigned project.'
+    if name == 'board':
+        properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
+    required = [k for k in positional if k != '@project']
+    if name == 'onboard_project':
+        required.append('goal')
+    return {'name': name, 'description': description, 'inputSchema': {
+        'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}}
+
+
+def validate(name, arguments):
+    if name not in COMMANDS and name not in READS:
+        raise ValueError('Unknown Chef operation. Dispatch implementation to a registered Cook.')
+    schema = definition(name)['inputSchema']
+    if (not isinstance(arguments, dict) or arguments.keys() - schema['properties'].keys()
+            or set(schema['required']) - arguments.keys()):
+        raise ValueError('Unexpected or missing Chef tool fields')
+    for field, value in arguments.items():
+        if field in INTEGERS:
+            minimum = 0 if field == 'offset' else 1
+            if type(value) is not int or not minimum <= value < 2**63:
+                raise ValueError('Invalid numeric field: ' + field)
+        elif field in FLAGS:
+            if type(value) is not bool:
+                raise ValueError('Expected boolean: ' + field)
+        elif not isinstance(value, str) or not value.strip():
+            raise ValueError('Invalid text field: ' + field)
+        elif len(value) > 64000 or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', value):
+            raise ValueError('Invalid text field: ' + field)
+
+
+def within(root, path):
+    root = root.resolve(strict=True)
+    target = (root / path).resolve(strict=True)
+    if Path(path).is_absolute() or not (root == target or root in target.parents):
+        raise ValueError('Path must be relative to the assigned root')
+    return target
+
+
+def read_path(root, path, offset):
+    target = within(root, path)
+    if target.is_dir():
+        entries = sorted(p.name for p in target.iterdir())
+        return json.dumps({'entries': entries[offset:offset+200], 'total': len(entries)}, ensure_ascii=False)
+    if not target.is_file():
+        raise ValueError('Expected a regular file')
+    with target.open('rb') as handle:
+        handle.seek(offset)
+        return handle.read(32000).decode('utf-8', errors='replace')
+
+
+def command_argv(name, args, project, harness):
+    command, positional, options = COMMANDS[name]
+    executable, *subcommand = command.split()
+    argv = [str(BIN / executable), *subcommand]
+    if name == 'whatsup':
+        argv += ['--summarize', harness]
+    for field in options:
+        if field == '@project':
+            argv.append('--project=' + project)
+        elif field in FLAGS:
+            if args.get(field):
+                argv.append('--' + field.replace('_', '-'))
+        elif field in args:
+            argv.append('--' + field.replace('_', '-') + '=' + str(args[field]))
+    if name == 'wait' and not args.get('check'):
+        argv.append('--timeout=30')
+    if name == 'board':
+        argv.append('--no-open')
+    if positional:
+        argv.append('--')
+        argv.extend(project if k == '@project' else str(args[k]) for k in positional)
+    return argv
+
+
+def verified_board_url(url, task_id):
+    if task_id is not None:
+        url += '/tasks/' + str(task_id)
+    target = urlsplit(url)
+    if target.scheme != 'http' or target.hostname != '127.0.0.1' or not target.port:
+        raise ValueError('Unexpected task board endpoint')
+    with closing(http.client.HTTPConnection(target.hostname, target.port, timeout=3)) as client:
+        client.request('HEAD', target.path)
+        if client.getresponse().status != 200:
+            raise ValueError('Task board link is unavailable')
+    return url
+
+
+def execute(name, args, db, project, root, harness, pages):
+    validate(name, args)
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute('SELECT id,path,space FROM projects WHERE name=?', (project,)).fetchone()
+        if not row or Path(row[1]).resolve() != root:
+            raise ValueError('Project registration changed')
+        if name != 'bind':
+            verify_callback(conn, row[0], os.environ.get('HC_TERMINAL_ID'))
+        if name == 'cleanup_status':
+            return project_cleanup_status(BIN, conn, db, row['id'])
+        if name == 'whatsup' and 'cursor' in args:
+            key, _, offset = args['cursor'].partition(':')
+            if ('language' in args or key != pages.get('key') or not re.fullmatch(r'[1-9][0-9]{0,15}', offset)
+                    or int(offset) >= len(pages['report'])):
+                raise ValueError('Invalid Whatsup continuation. Start a new report.')
+            return whatsup_page(pages, int(offset))
+        if 'task_id' in args and not conn.execute(
+                'SELECT 1 FROM tasks WHERE id=? AND project_id=?', (args['task_id'], row[0])).fetchone():
+            raise ValueError('Task is outside the assigned project')
+        if 'run_id' in args:
+            run = conn.execute('''SELECT r.* FROM cook_runs r JOIN tasks t
+                ON t.id=r.task_id AND t.project_id=r.project_id WHERE r.id=? AND r.project_id=?''',
+                               (args['run_id'], row[0])).fetchone()
+            if not run:
+                raise ValueError('Run is outside the assigned project')
+        if name in ('close', 'cleanup'):
+            member_for_run(conn, dict(run, project_path=str(root)))
+            if run['space'] != row['space']:
+                raise ValueError('Run is outside the current project Space')
+            require_split_cleanup(BIN)
+        if name == 'onboard_project' and root != BIN.parent:
+            raise ValueError('Only the installation Chef can register projects')
+        if name == 'diff':
+            directory, base = root, 'HEAD'
+            if 'run_id' in args:
+                if 'member' in args:
+                    raise ValueError('Select either a run or a member for diff')
+                member = member_for_run(conn, dict(run, project_path=str(root)))
+                directory, base = Path(run['worktree']), run['base']
+                check_member_worktree(Path(member['path']) if member else root, directory)
+                if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', base):
+                    raise ValueError('Unexpected registered base')
+            elif 'member' in args:
+                members = [m for m in members_for(conn, row[0]) if m['name'] == args['member']]
+                if len(members) != 1:
+                    raise ValueError('Unknown workspace member')
+                directory = checked_member_path(members[0], root)
+    if name == 'read_path':
+        return read_path(BIN.parent if args.get('installation') else root, args['path'], args.get('offset', 0))
+    if name == 'send':
+        # Keep follow-ups in the Cook's ordinary chat input, including text
+        # that would otherwise select a native CLI command or shell mode.
+        args = dict(args, message='Chef follow-up for this task:\n' + args['message'])
+    if name == 'review_html':
+        args = dict(args, file=str(within(root, args['file'])))
+    if name == 'diff':
+        argv = ['git', '--no-pager', '--no-optional-locks', '--literal-pathspecs', '-C', str(directory),
+                '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', base, '--']
+        if 'path' in args:
+            argv.append(args['path'])
+    else:
+        argv = command_argv(name, args, project, harness)
+    result = subprocess.run(argv, cwd=BIN, env=dict(os.environ, LTC_DB=str(db), PYTHONDONTWRITEBYTECODE='1'),
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
+    if name in ('close', 'cleanup') and result.stdout.strip():
+        # #41 writes a single verified receipt on success and a structured
+        # refusal to stdout on exit 1. Never relay an unrelated receipt.
+        receipt = json.loads(result.stdout)
+        if (not isinstance(receipt, dict) or receipt.get('run_id') != run['id']
+                or receipt.get('task_id') != run['task_id'] or receipt.get('worktree') != run['worktree']):
+            raise ValueError('Unverified cleanup response. Inspect the registered run before retrying.')
+        if receipt.get('state') == 'refused':
+            raise ValueError(result.stdout.strip())
+    if result.returncode:
+        raise ValueError(result.stderr.strip()[:4000] or 'Supervision operation failed')
+    if name == 'board':
+        return verified_board_url(result.stdout.strip(), args.get('task_id'))
+    if name == 'whatsup':
+        pages.clear()
+        if len(result.stdout) <= 8000:
+            return result.stdout
+        pages.update(key=uuid4().hex, report=result.stdout)
+        return whatsup_page(pages, 0)
+    if len(result.stdout) > 64000:
+        return result.stdout[:64000] + '\n[Output truncated. Narrow the request.]'
+    return result.stdout
+
+
+def whatsup_page(pages, start):
+    # Keep a single snapshot in this connection. A retried cursor returns
+    # the same text without launching another summarizer or scanning again.
+    text = pages['report']
+    end = min(start + 8000, len(text))
+    if end < len(text):
+        newline = text.rfind('\n', start, end)
+        if newline >= start:
+            end = newline + 1
+    cursor = f"{pages['key']}:{end}" if end < len(text) else None
+    return json.dumps({'markdown': text[start:end], 'next_cursor': cursor}, ensure_ascii=False)
+
+
+def serve(db, project, root, harness):
+    if harness not in ('codex', 'claude'):
+        raise ValueError('Unsupported Chef harness')
+    pages = {}
+    for line in sys.stdin:
+        message_id = None
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
+                raise ValueError('Invalid request')
+            if 'id' not in req:
+                continue
+            message_id = req['id']
+            method = req.get('method')
+            if method == 'initialize':
+                version = req['params']['protocolVersion']
+                if version not in ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'):
+                    version = '2025-11-25'
+                result = {'protocolVersion': version, 'capabilities': {'tools': {}},
+                          'serverInfo': {'name': 'ltc_chef', 'version': '1'}}
+            elif method == 'tools/list':
+                result = {'tools': [definition(k) for k in (*COMMANDS, *READS)]}
+            elif method == 'tools/call':
+                params = req['params']
+                try:
+                    output = execute(params['name'], params.get('arguments', {}), db, project, root, harness, pages)
+                    result = {'content': [{'type': 'text', 'text': output}]}
+                except (KeyError, OSError, TypeError, ValueError, sqlite3.Error,
+                        http.client.HTTPException, subprocess.SubprocessError) as error:
+                    result = {'isError': True, 'content': [{'type': 'text', 'text': str(error)}]}
+            elif method == 'ping':
+                result = {}
+            else:
+                raise ValueError('Unknown method')
+            response = {'result': result}
+        except (ValueError, TypeError, KeyError) as error:
+            response = {'error': {'code': -32600, 'message': str(error)}}
+        print(json.dumps(dict(response, jsonrpc='2.0', id=message_id)), flush=True)
+
+
+if __name__ == '__main__':
+    harness_name, database, project_name, checkout = sys.argv[1:]
+    os.chdir(BIN)
+    serve(Path(database).resolve(strict=True), project_name, Path(checkout).resolve(strict=True), harness_name)

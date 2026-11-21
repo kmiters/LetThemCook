@@ -143,7 +143,10 @@ class OnboardingTest(unittest.TestCase):
         def prompt(tab):
             launch = tab['launch']
             argv = json.loads(launch['--argv'])
-            self.assertEqual(Path(argv[0]).name, harness)
+            if harness == 'codex':
+                self.assertEqual(Path(argv[2]).name, 'ltc_chef_codex.py')
+            else:
+                self.assertEqual(Path(argv[0]).name, harness)
             self.assertNotIn('--task', launch)
             self.assertEqual(argv[-2], '--')
             return argv[-1]
@@ -205,7 +208,7 @@ class OnboardingTest(unittest.TestCase):
         self.call('ltc-db', 'project', 'add', 'LetThemCook', str(self.install), '--space', local['id'])
         self.call('ltc-chef', 'LetThemCook')
         tab = self.spaces()[1]['tabs'][0]
-        self.assertNotIn('What would you like to cook up?', tab['launch']['--task'])
+        self.assertNotIn('What would you like to cook up?', json.loads(tab['launch']['--argv'])[-1])
         args = ('root', '--harness', 'claude')
         result = self.onboard(*args)
         self.assertEqual(result['tab'], '👨‍🍳 Chef @ LetThemCook')
