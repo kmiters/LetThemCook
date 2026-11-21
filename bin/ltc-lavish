@@ -112,6 +112,15 @@ def open_review(conn, args, root):
     folder.mkdir(mode=0o700)
     with locked(folder):
         with conn:
+            if agent and agent.run is not None:
+                # Serialize Cook ownership registration with terminal closure.
+                try:
+                    conn.execute('BEGIN IMMEDIATE')
+                    if inbox.caller(conn, project, member) != agent:
+                        raise ValueError('Cook identity changed while opening the review')
+                except (ValueError, sqlite3.Error):
+                    folder.rmdir()
+                    raise
             conn.execute('''INSERT INTO lavish_reviews (id, project_id, member_id, source, port, phase)
                             VALUES (?,?,?,?,?,'preparing')''', (review, project, member, source, port))
             if agent:

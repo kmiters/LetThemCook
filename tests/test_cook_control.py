@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -155,6 +156,44 @@ runpy.run_path(path, run_name='__main__')
         full = subprocess.run([str(ROOT / 'bin/ltc-status'), '--all', 'app'], env=self.env, text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(full.stdout)['runs'][0]['terminal_status'], {'state':'closed', 'reason':'verified_close'})
         self.assertEqual([c['args'][0] for c in self.commands()], ['get', 'get', 'kill', 'get', 'rm', 'get'])
+
+    def test_close_waits_for_owned_lavish_review_and_final_feedback(self):
+        self.done()
+        (self.project / '.git' / 'info' / 'exclude').write_text('ignored-file\n')
+        local_files = {'file': 'tracked edit', 'new-file': 'untracked', 'ignored-file': 'ignored'}
+        for path, contents in local_files.items():
+            (self.worktree / path).write_text(contents)
+        setup = runpy.run_path(str(ROOT / 'bin/ltc-lavish'))['setup']
+        with sqlite3.connect(self.db) as conn:
+            setup(conn)
+            conn.executemany("""INSERT INTO lavish_reviews(id,project_id,source,port,phase)
+                VALUES (?,1,'fixture',1,'open')""", [('owned',), ('chef',)])
+            conn.executemany("""INSERT INTO lavish_owners(review,session,terminal,space,run_id)
+                VALUES (?,'my-session',?,'sp1',?)""", [('owned', 't1', 1), ('chef', 'chef', None)])
+            conn.executemany("""INSERT INTO lavish_listeners(review,generation,session,terminal,state)
+                VALUES (?,'fixture','my-session',?,'listening')""", [('owned', 'receiver'), ('chef', 'other-receiver')])
+        refusal = self.call('close', '1')
+        self.assertEqual(refusal.returncode, 1)
+        self.assertIn('unfinished Lavish review', refusal.stdout)
+        self.assertTrue(self.state.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE lavish_reviews SET phase='ended' WHERE id='owned'")
+        refusal = self.call('close', '1')
+        self.assertEqual(refusal.returncode, 1)
+        self.assertIn('unfinished Lavish review', refusal.stdout)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE lavish_listeners SET state='finished' WHERE review='owned'")
+            conn.execute("INSERT INTO lavish_batches(id,review,payload) VALUES (1,'owned','{}')")
+        refusal = self.call('close', '1')
+        self.assertEqual(refusal.returncode, 1)
+        self.assertIn('unacknowledged Lavish feedback', refusal.stdout)
+        self.assertTrue(all(c['args'][0] == 'get' for c in self.commands()))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE lavish_batches SET ack_at=CURRENT_TIMESTAMP")
+        self.assertEqual(self.close()['state'], 'closed')
+        for path, contents in local_files.items():
+            self.assertEqual((self.worktree / path).read_text(), contents)
+        self.assertTrue(all(c['args'][1] == 't1' for c in self.commands()))
 
 
     def test_reused_path_excludes_closed_lifecycle(self):

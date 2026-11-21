@@ -11,6 +11,7 @@ import sys
 import time
 
 from ltc_registry import ensure_reports
+from ltc_lavish_inbox import verify_cook_close
 from ltc_status import inspect_terminal, terminal_env
 from ltc_worktree import inspect, removal_evidence, removal_verified, verify_retention
 from ltc_workspace import member_for_run
@@ -121,6 +122,8 @@ def verify_close(conn, run, checkout, *, recovery=False):
             raise ValueError('Pending legacy close belongs to a different run identity or terminal state')
     if status['state'] == 'live' and status['agent'] not in ('idle', 'done'):
         raise ValueError(f"Cook is not verified idle or done (agent state {status['agent'] or 'unknown'})")
+    if status['state'] != 'absent':
+        verify_cook_close(conn, run)
     return status['state'], pending['last_run_id'] if pending else None
 
 

@@ -83,6 +83,23 @@ def check_owner(conn, review, agent):
         raise ValueError('This receiver belongs to a different agent')
 
 
+def verify_cook_close(conn, run):
+    if not has_inbox(conn):
+        return
+    agent = Agent(run['hc_session'], run['terminal'], run['space'], run['id'])
+    active = conn.execute(LINEAGE + '''SELECT 1 FROM lavish_owners o
+        JOIN lavish_reviews r ON r.id=o.review
+        LEFT JOIN lavish_listeners l ON l.review=r.id
+        WHERE r.project_id=:project AND r.member_id IS :member
+        AND (r.phase!='ended' OR l.state NOT IN ('finished','failed'))
+        AND ''' + MATCH + ' LIMIT 1',
+        dict(route(agent), project=run['project_id'], member=run['member_id'])).fetchone()
+    if active:
+        raise ValueError('Cook has an unfinished Lavish review; verify its receiver and finalize the review before closing')
+    if pending(conn, run['project_id'], run['member_id'], agent):
+        raise ValueError('Cook has unacknowledged Lavish feedback; drain its inbox before closing')
+
+
 def pending(conn, project, member, agent, *, all_members=False, offer=False):
     rows = conn.execute(LINEAGE + '''SELECT b.id AS batch, b.review, m.name AS member FROM lavish_batches b
         JOIN lavish_owners o ON o.review=b.review JOIN lavish_reviews r ON r.id=b.review

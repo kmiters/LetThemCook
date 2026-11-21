@@ -405,6 +405,21 @@ class LavishTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'does not own'):
                     cli.inbox.caller(self.conn, 1, 1)
 
+    def test_cook_that_exits_before_review_registration_leaves_no_review(self):
+        def caller(conn, project, member):
+            if conn.in_transaction:
+                raise ValueError('Cook does not own this project and member')
+            return cli.inbox.Agent('test', 'fixture-cook', 's', 20)
+
+        with patch.dict(os.environ, HC_TERMINAL_ID='fixture-cook'), patch.object(
+                cli.inbox, 'caller', side_effect=caller) as verify:
+            with self.assertRaisesRegex(ValueError, 'Cook does not own'):
+                self.open()
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(list(self.reviews.iterdir()), [])
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM lavish_reviews').fetchone()[0], 0)
+        self.capture.assert_not_called()
+
     def managed_html(self):
         self.fake_herdr()
         self.args.command = 'html'
