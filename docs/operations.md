@@ -162,7 +162,7 @@ bin/ltc-cook-control check RUN_ID
 bin/ltc-cook-control close RUN_ID
 ```
 
-`close` only closes the selected terminal. It requires a verified finished terminal or a live Cook reporting `idle` or `done`. A worktree with local changes or an unknown creation date can still have its Cook closed. A repeated close returns the recorded outcome. For a legacy close interrupted after removing the worktree, retry `close` with the same run ID to finish terminal removal.
+`close` only closes the selected terminal. It requires a verified finished terminal or a live Cook reporting `idle` or `done`. Finalize any registered Lavish review owned by the Cook, including reviews inherited through `ltc-resume`, and drain its feedback inbox before closing. A worktree with local changes or an unknown creation date can still have its Cook closed. A repeated close returns the recorded outcome. For a legacy close interrupted after removing the worktree, retry `close` with the same run ID to finish terminal removal.
 
 Close and cleanup commit an intent with the verified identity before calling Herdr or Git. The final receipt and intent removal commit together. After interruption or a registry write failure, rerun the same command with the same run ID. Close accepts a missing terminal only after Herdr reports it missing in the recorded session for a saved intent. Cleanup confirms absence only when the same repository no longer registers the path and both the checkout and its recorded Git administrative directory are absent. A mismatched identity, a reused path or partial removal requires inspection. Any retry that would still remove a checkout repeats the safety checks.
 
