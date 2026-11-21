@@ -115,6 +115,24 @@ class WaitTest(unittest.TestCase):
             self.assertEqual((idle, elapsed), ({'status': 'idle'}, ltc_wait.IDLE_GRACE))
         self.assertEqual(self.wait(), {'status': 'watcher_unavailable'})
 
+    def test_cleanup_refusal_reaches_current_chef_for_done_task_in_old_space(self):
+        self.start()
+        self.report()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='done'")
+            conn.execute("UPDATE cook_runs SET space='old-space'")
+        result = subprocess.run([ROOT / 'bin/ltc-cook-control', 'cleanup', '1'], env=self.env,
+                                text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        refusal = json.loads(result.stdout)
+        self.assertIn('Space changed', refusal['reason'])
+        ref = f"report:{refusal['report_id']}"
+        self.assertEqual([item['ref'] for item in self.wait('--check')['updates']], [ref])
+        shown = subprocess.run([ROOT / 'bin/ltc-db', 'task', 'show', '1', '--report', str(refusal['report_id'])],
+                               env=self.env, text=True, capture_output=True, check=True)
+        self.assertIn('Space changed', shown.stdout)
+        self.assertNotIn('updates', self.wait('--ack', ref, '--check'))
+
     def test_scoped_batch_and_recovery_after_chef_replacement(self):
         self.start()
         self.report()

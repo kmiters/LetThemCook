@@ -12,7 +12,7 @@ import sys
 import time
 
 from ltc_endpoint import chef_binding, verify_callback
-from ltc_registry import has_reports
+from ltc_registry import cleanup_report_condition, has_reports
 
 try:
     import ltc_lavish_inbox as lavish
@@ -27,8 +27,8 @@ POLL = 2
 VERIFY_INTERVAL = 15
 IDLE_GRACE = 20
 SOURCES = {'event': ('watch_events', 'delivered'), 'report': ('cook_reports', 'notified')}
-PROJECT_RUNS = '''FROM cook_runs r
-    JOIN projects p ON p.id=r.project_id AND p.space=r.space'''
+REPORT_RUNS = '''FROM cook_runs r JOIN projects p ON p.id=r.project_id'''
+PROJECT_RUNS = REPORT_RUNS + ' AND p.space=r.space'
 CURRENT = '''JOIN tasks t ON t.id=r.task_id AND t.project_id=p.id AND t.status NOT IN ('done','cancelled')
     WHERE p.id=? AND NOT EXISTS (SELECT 1 FROM cook_runs newer WHERE newer.project_id=r.project_id
         AND newer.space=r.space AND newer.worktree=r.worktree AND newer.id>r.id)'''
@@ -44,8 +44,11 @@ def acknowledge(conn, project, refs):
             event_id INTEGER PRIMARY KEY REFERENCES watch_events(id))''')
     for kind, item_id in refs:
         table, flag = SOURCES.get(kind, SOURCES['event'])
-        row = conn.execute(f'''SELECT item.id {PROJECT_RUNS} JOIN {table} item ON item.run_id=r.id
-            WHERE p.id=? AND item.id=?''' + (' AND item.project_id=p.id' if kind != 'report' else ''),
+        scope = REPORT_RUNS if kind == 'report' else PROJECT_RUNS
+        condition = (f' AND (r.space=p.space OR {cleanup_report_condition(conn)})' if kind == 'report'
+                     else ' AND item.project_id=p.id')
+        row = conn.execute(f'''SELECT item.id {scope} JOIN {table} item ON item.run_id=r.id
+            WHERE p.id=? AND item.id=?''' + condition,
                            (project, item_id)).fetchone() if has_table(conn, table) else None
         if row is None:
             raise ValueError('Acknowledgment does not match the project and Space')
@@ -60,8 +63,9 @@ def snapshot(conn, project, binding):
         {PROJECT_RUNS} JOIN watch_events item ON item.run_id=r.id AND item.project_id=p.id
         {CURRENT} AND item.delivered=0 ORDER BY item.id LIMIT ?''', (project, LIMIT))
     reports = conn.execute(f'''SELECT item.id, r.id AS run_id, r.task_id
-        {PROJECT_RUNS} JOIN cook_reports item ON item.run_id=r.id
-        WHERE p.id=? AND item.notified=0 ORDER BY item.id LIMIT ?''',
+        {REPORT_RUNS} JOIN cook_reports item ON item.run_id=r.id
+        WHERE p.id=? AND (r.space=p.space OR {cleanup_report_condition(conn)})
+        AND item.notified=0 ORDER BY item.id LIMIT ?''',
                            (project, LIMIT)) if has_reports(conn) else ()
     # An older watcher already records the current observation. Use its last
     # terminal event as a stable reference for the subsequent return to live.

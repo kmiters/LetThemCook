@@ -41,7 +41,7 @@ def stale_start(run):
     return datetime.now(timezone.utc) - started >= timedelta(minutes=5)
 
 
-def inspect_terminal(run, token):
+def inspect_terminal(run, token, *, verify_absent=False):
     """Return status and terminal metadata only when the terminal identity matches."""
     if run.get('_member_mismatch'):
         return {'state': 'unknown', 'reason': 'task_member_mismatch'}, None
@@ -73,7 +73,13 @@ def inspect_terminal(run, token):
                     'agent': agent if isinstance(agent, str) else None}, terminal
     except subprocess.TimeoutExpired:
         reason = 'herdr_timeout'
-    except (OSError, subprocess.CalledProcessError):
+    except subprocess.CalledProcessError as error:
+        # Herdr uses exit 3 for a missing terminal. A caller must already
+        # have a durable, verified identity before using absence as evidence.
+        if verify_absent and error.returncode == 3:
+            return {'state': 'absent'}, None
+        reason = 'herdr_unavailable_or_terminal_missing'
+    except OSError:
         reason = 'herdr_unavailable_or_terminal_missing'
     except (ValueError, TypeError, AttributeError, RecursionError):
         reason = 'invalid_herdr_response'

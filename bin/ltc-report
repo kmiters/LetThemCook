@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 
-from ltc_registry import review_url
+from ltc_registry import ensure_reports, review_url
 from ltc_status import inspect_terminal
 from ltc_workspace import member_for_run
 
@@ -48,11 +48,7 @@ def main():
         status, _ = inspect_terminal(run, run['token'])
         if status['state'] != 'live':
             raise ValueError('Could not verify the live reporting Cook')
-        conn.execute('''CREATE TABLE IF NOT EXISTS cook_reports (
-            id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES cook_runs(id),
-            outcome TEXT NOT NULL, validation TEXT NOT NULL, review_url TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, notified INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(run_id,outcome,validation,review_url))''')
+        ensure_reports(conn)
         report = conn.execute('''SELECT id FROM cook_reports WHERE run_id=? AND
             outcome=? AND validation=? AND review_url=?''', (run['id'], *fields)).fetchone()
         if report:

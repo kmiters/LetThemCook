@@ -1,20 +1,123 @@
 """Conservative evidence that a Cook worktree is safe to remove."""
 import os
 from pathlib import Path
+import stat
 import subprocess
+import time
+from uuid import uuid4
+
+WEEK = 7 * 24 * 60 * 60
+ORIGIN_MARKER = 'ltc-worktree-origin'
 
 
 def git(directory, *args, check=True):
-    return subprocess.run(['git', '-C', str(directory), *args], capture_output=True, check=check)
+    return subprocess.run(['git', '--no-optional-locks', '-C', str(directory), *args],
+                          capture_output=True, check=check, timeout=30)
+
+
+def git_dir(worktree):
+    return Path(os.fsdecode(git(worktree, 'rev-parse', '--absolute-git-dir').stdout).rstrip('\n'))
+
+
+def registered_worktrees(project):
+    listed = git(project, 'worktree', 'list', '--porcelain', '-z').stdout.split(b'\0')
+    return {Path(os.fsdecode(field[9:])) for field in listed if field.startswith(b'worktree ')}
+
+
+def directory_identity(path):
+    info = Path(path).lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f'Expected a real directory at {path}')
+    return [str(path), info.st_dev, info.st_ino]
+
+
+def project_identity(project):
+    project = Path(project).resolve(strict=True)
+    return directory_identity(git_dir(project))
+
+
+def removal_evidence(report, admin, token, discarded):
+    return {
+        'project_admin': project_identity(report['project']),
+        'worktree': directory_identity(report['worktree']),
+        'admin': directory_identity(admin),
+        'origin': token,
+        'discarded': discarded,
+    }
+
+
+def path_is_absent(path):
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def removal_verified(project, evidence):
+    if project_identity(project) != evidence['project_admin']:
+        raise ValueError('Project repository identity changed since cleanup preparation')
+    worktree, admin = evidence['worktree'][0], evidence['admin'][0]
+    tree_absent = path_is_absent(worktree)
+    admin_absent = path_is_absent(admin)
+    if not tree_absent and not admin_absent:
+        # A retry must still pass all the ordinary cleanup checks.
+        if directory_identity(worktree) != evidence['worktree'] or directory_identity(admin) != evidence['admin']:
+            raise ValueError('Worktree or Git worktree identity changed since cleanup preparation')
+        return False
+    if tree_absent and admin_absent and Path(worktree) not in registered_worktrees(project):
+        return True
+    raise ValueError('Worktree removal is partial or the path was reused; inspect the recorded checkout')
+
+
+def record_creation(conn, run_id, worktree):
+    token = uuid4().hex
+    with (git_dir(worktree) / ORIGIN_MARKER).open('x') as marker:
+        marker.write(token)
+    conn.execute('''CREATE TABLE IF NOT EXISTS worktree_origins (
+        run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), created_at INTEGER NOT NULL,
+        token TEXT NOT NULL)''')
+    # Record only after Git has created the checkout and its identity marker.
+    conn.execute('INSERT INTO worktree_origins VALUES (?,?,?)', (run_id, time.time_ns(), token))
+
+
+def verify_retention(worktree, origin, latest_run_at, now_ns):
+    admin = git_dir(worktree)
+    try:
+        marker = (admin / ORIGIN_MARKER).read_text() if origin else None
+    except FileNotFoundError:
+        marker = None
+    if (not origin or marker != origin['token'] or not isinstance(origin['created_at'], int)
+            or not 0 < origin['created_at'] <= now_ns):
+        raise ValueError('Worktree creation time or identity is unverified')
+    cutoff = now_ns - WEEK * 10**9
+    if origin['created_at'] > cutoff:
+        raise ValueError('Worktree is younger than 7 days')
+    if latest_run_at is None or latest_run_at > cutoff:
+        raise ValueError('Worktree has a recent or unverified Cook launch')
+    # Include directories to catch recent deletions. Do not follow links.
+    # Git administrative files catch ref and index activity outside the tree.
+    pending = [Path(worktree), admin]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if max(info.st_mtime_ns, info.st_ctime_ns) > cutoff:
+            raise ValueError('Worktree has filesystem activity within the last 7 days')
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(path) as entries:
+                pending.extend(Path(entry.path) for entry in entries)
+    return admin
 
 
 def inspect(project_path, worktree_path, base):
     project = Path(project_path).resolve(strict=True)
-    worktree = Path(worktree_path).resolve(strict=True)
+    recorded = Path(worktree_path)
+    worktree = recorded.resolve(strict=True)
+    if recorded != worktree:
+        raise ValueError('Recorded worktree path is redirected')
     if project == worktree or not worktree.is_dir():
         raise ValueError('Invalid worktree: refusing to remove the project checkout')
-    listed = git(project, 'worktree', 'list', '--porcelain', '-z').stdout.split(b'\0')
-    registered = [Path(os.fsdecode(x[9:])).resolve() for x in listed if x.startswith(b'worktree ')]
+    registered = {path.resolve() for path in registered_worktrees(project)}
     if worktree not in registered:
         raise ValueError('Worktree is not registered to this project')
     top = os.fsdecode(git(worktree, 'rev-parse', '--show-toplevel').stdout).strip()

@@ -16,6 +16,7 @@ from ltc_harness import EFFORTS, resolve_route
 from ltc_prompt import ROLES, cook_instructions
 from ltc_workspace import check_member_worktree, checked_member_path, member_for_task, member_prompt
 from ltc_registry import connect, cook_reporting_context, ensure_runs, start_run, terminal_name
+from ltc_worktree import record_creation
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -112,8 +113,13 @@ def main():
                 file.write(('\n' if existing and not existing.endswith('\n') else '') + rule + '\n')
         target.parent.mkdir(parents=True, exist_ok=True)
         run(['git', '-C', str(project), 'worktree', 'add', '--detach', str(target), base])
+        if conn is not None:
+            record_creation(conn, run_id, target)
+            conn.commit()
 
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+        if conn is not None:
+            conn.rollback()
         record('failed', detail=str(error))
         raise
 

@@ -1,17 +1,351 @@
 #!/usr/bin/env python3
 """Operate on a Cook only after checking its recorded identity in Herdr."""
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import time
 
-from ltc_worktree import inspect
-from ltc_workspace import member_for_run, member_label_matches
+from ltc_registry import ensure_reports
+from ltc_status import inspect_terminal, terminal_env
+from ltc_worktree import inspect, removal_evidence, removal_verified, verify_retention
+from ltc_workspace import member_for_run
 
 ROOT = Path(__file__).resolve().parent.parent
+ERRORS = (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError)
+
+
+def open_registry(path, *, write=True):
+    db = Path(path).expanduser().resolve()
+    if not db.is_file():
+        raise ValueError('Registry not found')
+    mode = 'rw' if write else 'ro'
+    conn = sqlite3.connect(db.as_uri() + '?mode=' + mode, uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def has_table(conn, table):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+
+
+def get_run(conn, run_id):
+    row = conn.execute('''SELECT cook_runs.*, tasks.status AS task_status, projects.path AS project_path,
+        projects.space AS current_space, registry_identity.token
+        FROM cook_runs JOIN tasks ON tasks.id = cook_runs.task_id
+        JOIN projects ON projects.id = cook_runs.project_id AND tasks.project_id = projects.id
+        CROSS JOIN registry_identity WHERE cook_runs.id = ? AND registry_identity.id = 1''', (run_id,)).fetchone()
+    if row is None:
+        raise ValueError('Run or registry identity not found')
+    return dict(row)
+
+
+def checked_terminal(run, token, *, verify_absent=False):
+    status, terminal = inspect_terminal(run, token, verify_absent=verify_absent)
+    if status['state'] == 'absent':
+        return status
+    if not terminal:
+        raise ValueError(f"Run {run['id']} terminal could not be verified ({status['reason']})")
+    if (terminal.get('labels') or {}).get('ltc.claude.session') != run.get('claude_session_id'):
+        raise ValueError(f"Run {run['id']} terminal conversation identity changed")
+    return status
+
+
+def hc_action(run, action, *args):
+    try:
+        subprocess.run(['hc', action, run['terminal'], *args], env=terminal_env(run), check=True,
+                       capture_output=action != 'send', text=True, timeout=10)
+    except subprocess.CalledProcessError as error:
+        diagnostic = (error.stderr or '').strip()
+        raise ValueError(f"Herdr {action} failed for run {run['id']} (exit {error.returncode})"
+                         + (f': {diagnostic}' if diagnostic else '')) from error
+
+
+def is_closed(conn, run_id):
+    return has_table(conn, 'closed_runs') and conn.execute(
+        'SELECT 1 FROM closed_runs WHERE run_id=?', (run_id,)).fetchone()
+
+
+def removal_boundary(conn, worktree):
+    boundary = 0
+    if has_table(conn, 'closed_runs'):
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(closed_runs)')}
+        # Old close receipts implied removal, including receipts created before
+        # last_run_id existed. Terminal-only receipts never end a lifecycle.
+        last_run = 'COALESCE(c.last_run_id,c.run_id)' if 'last_run_id' in columns else 'c.run_id'
+        if 'terminal_only' in columns:
+            last_run = f'CASE WHEN c.terminal_only=0 THEN {last_run} END'
+        boundary = conn.execute(f'''SELECT COALESCE(MAX({last_run}), 0)
+            FROM closed_runs c JOIN cook_runs r ON r.id=c.run_id WHERE r.worktree=?''', (worktree,)).fetchone()[0]
+    if has_table(conn, 'removed_worktrees'):
+        boundary = max(boundary, conn.execute('SELECT COALESCE(MAX(run_id), 0) FROM removed_worktrees WHERE worktree=?',
+                                              (worktree,)).fetchone()[0])
+    return boundary
+
+
+def pending_legacy_close(conn, worktree):
+    if has_table(conn, 'pending_closes'):
+        return conn.execute('SELECT * FROM pending_closes WHERE worktree=?', (worktree,)).fetchone()
+    return None
+
+
+def ensure_closed(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS closed_runs (
+        run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id),
+        closed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_run_id INTEGER,
+        terminal_only INTEGER NOT NULL DEFAULT 0)''')
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(closed_runs)')}
+    if 'last_run_id' not in columns:
+        conn.execute('ALTER TABLE closed_runs ADD COLUMN last_run_id INTEGER')
+    if 'terminal_only' not in columns:
+        conn.execute('ALTER TABLE closed_runs ADD COLUMN terminal_only INTEGER NOT NULL DEFAULT 0')
+
+
+def run_identity(run, checkout):
+    keys = ('id', 'task_id', 'project_id', 'space', 'token', 'hc_session',
+            'terminal', 'worktree', 'base', 'member_id', 'claude_session_id')
+    return {key: run.get(key) for key in keys} | {'checkout': checkout}
+
+
+def verify_close(conn, run, checkout, *, recovery=False):
+    pending = pending_legacy_close(conn, run['worktree'])
+    status = checked_terminal(run, run['token'], verify_absent=recovery)
+    if pending:
+        identity = json.dumps([run[k] for k in ('id', 'task_id', 'project_id', 'space', 'token',
+                                                'hc_session', 'terminal', 'base')] + [run.get('member_id'), checkout])
+        if pending['identity'] != identity or status['state'] not in ('finished', 'absent'):
+            raise ValueError('Pending legacy close belongs to a different run identity or terminal state')
+    if status['state'] == 'live' and status['agent'] not in ('idle', 'done'):
+        raise ValueError(f"Cook is not verified idle or done (agent state {status['agent'] or 'unknown'})")
+    return status['state'], pending['last_run_id'] if pending else None
+
+
+def finish_close(conn, run, checkout, expected):
+    state, legacy_boundary = verify_close(conn, run, checkout, recovery=True)
+    if legacy_boundary != expected['legacy_boundary']:
+        raise ValueError('Legacy close state changed since preparation')
+    if state == 'live':
+        hc_action(run, 'kill')
+        if checked_terminal(run, run['token'])['state'] != 'finished':
+            raise ValueError('Cook terminal did not finish')
+    if state != 'absent':
+        hc_action(run, 'rm')
+        if checked_terminal(run, run['token'], verify_absent=True)['state'] != 'absent':
+            raise ValueError('Herdr still lists the terminal after removal')
+    conn.execute('INSERT INTO closed_runs (run_id,last_run_id,terminal_only) VALUES (?,?,?)',
+                 (run['id'], legacy_boundary, int(legacy_boundary is None)))
+    if legacy_boundary is not None:
+        conn.execute('DELETE FROM pending_closes WHERE run_id=?', (run['id'],))
+    return {'state': 'closed', 'reconciled': state == 'absent'}
+
+
+def verify_cleanup(conn, run, checkout, *, discard):
+    worktree = run['worktree']
+    boundary = removal_boundary(conn, worktree)
+    if pending_legacy_close(conn, worktree):
+        raise ValueError('An earlier cleanup removed the worktree; finish its legacy terminal close')
+    if run['task_status'] not in (('done', 'cancelled') if discard else ('done',)):
+        raise ValueError('Task is not marked done; user acceptance is required before cleanup')
+    runs = [dict(row) for row in conn.execute(
+        '''SELECT *, (CAST(strftime('%s', created_at) AS INTEGER) + 1) * 1000000000 AS launch_ns
+        FROM cook_runs WHERE worktree=? AND id>? ORDER BY id''', (worktree, boundary))]
+    if runs[-1]['id'] != run['id']:
+        raise ValueError('A newer run exists for this worktree; use the latest run ID')
+    for record in runs:
+        if any(record.get(key) != run.get(key) for key in ('task_id', 'project_id', 'member_id', 'base')):
+            raise ValueError('Worktree run ownership or base is inconsistent')
+        if is_closed(conn, record['id']) or (not record['terminal'] and record['launch_state'] == 'failed'):
+            continue
+        if checked_terminal(record, run['token'])['state'] != 'finished':
+            raise ValueError(f"Run {record['id']} still has a live Cook terminal")
+    report = inspect(checkout, worktree, run['base'])
+    if not report['safe_to_remove'] and not discard:
+        reasons = {
+            'dirty': 'tracked, untracked or ignored changes',
+            'commit_on_main': 'Cook HEAD is not an ancestor of main',
+            'base_in_history': 'recorded base is not an ancestor of Cook HEAD',
+            'changed_paths_match_main': 'changed paths differ from main',
+        }
+        failures = [reason for key, reason in reasons.items() if report[key] == (key == 'dirty')]
+        raise ValueError('Worktree is unsafe to remove: ' + ', '.join(failures))
+    origin = conn.execute('SELECT * FROM worktree_origins WHERE run_id=?', (runs[0]['id'],)).fetchone() \
+        if has_table(conn, 'worktree_origins') else None
+    now_ns = time.time_ns()
+    if origin and runs[-1]['id'] == runs[0]['id']:
+        # The creation receipt was written after the first launch reservation.
+        launch_ns = origin['created_at']
+    else:
+        launch_ns = runs[-1]['launch_ns']
+    admin = verify_retention(worktree, origin, launch_ns, now_ns)
+    discarded = discard and not report['safe_to_remove']
+    return removal_evidence(report, admin, origin['token'], discarded)
+
+
+def remove_worktree(checkout, worktree, *, discarded):
+    command = ['git', '-C', checkout, 'worktree', 'remove']
+    if discarded:
+        command.append('--force')
+    subprocess.run(command + ['--', worktree], check=True, capture_output=True, text=True, timeout=60)
+
+
+def finish_cleanup(conn, run, checkout, expected, *, discard):
+    absent = removal_verified(checkout, expected)
+    if not absent:
+        current = verify_cleanup(conn, run, checkout, discard=discard)
+        if current != expected:
+            raise ValueError('Worktree identity or removal conditions changed since cleanup preparation')
+        remove_worktree(checkout, run['worktree'], discarded=expected['discarded'])
+        if not removal_verified(checkout, expected):
+            raise ValueError('Git still lists the worktree after removal')
+    conn.execute('INSERT INTO removed_worktrees (run_id,worktree) VALUES (?,?)', (run['id'], run['worktree']))
+    return {'state': 'removed', 'removed_worktree': run['worktree'], 'reconciled': absent,
+            'discarded_changes': expected['discarded']}
+
+
+def refusal_reason(error):
+    reason = str(error)
+    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+        diagnostic = error.stderr
+        if isinstance(diagnostic, bytes):
+            diagnostic = os.fsdecode(diagnostic)
+        reason += ': ' + diagnostic.strip()
+    return reason
+
+
+def record_refusal(conn, run, operation, reason, batch_id=None):
+    ensure_reports(conn)
+    outcome = f"Refused {operation} for worktree {run['worktree']}"
+    if batch_id is not None:
+        outcome += f' (weekly cleanup batch {batch_id})'
+    validation = f"Task #{run['task_id']}, run #{run['id']}. Review the current state before retrying. Reason: {reason}"
+    conn.execute('''INSERT OR IGNORE INTO cook_reports(run_id,outcome,validation,review_url)
+        VALUES (?,?,?,'')''', (run['id'], outcome[:4000], validation[:4000]))
+    report_id = conn.execute("""SELECT id FROM cook_reports WHERE run_id=? AND outcome=?
+        AND validation=? AND review_url=''""", (run['id'], outcome[:4000], validation[:4000])).fetchone()[0]
+    conn.execute('UPDATE cook_reports SET notified=0 WHERE id=?', (report_id,))
+    conn.execute('''CREATE TABLE IF NOT EXISTS cleanup_reports (
+        report_id INTEGER PRIMARY KEY REFERENCES cook_reports(id))''')
+    conn.execute('INSERT OR IGNORE INTO cleanup_reports VALUES (?)', (report_id,))
+    return report_id
+
+
+def select_checkout(conn, run):
+    if run['space'] != run['current_space']:
+        raise ValueError('Project Space changed; inspect before acting')
+    member = member_for_run(conn, run)
+    return member['path'] if member else run['project_path']
+
+
+def completed(conn, run, operation):
+    if operation == 'close':
+        if run['task_status'] != 'done':
+            raise ValueError('Task is not marked done; user acceptance is required before closing')
+        if is_closed(conn, run['id']):
+            return {'state': 'already_closed'}
+    elif run['id'] <= removal_boundary(conn, run['worktree']):
+        return {'state': 'already_removed'}
+    return None
+
+
+def pending_operation(conn, run, checkout, operation):
+    if not has_table(conn, 'cleanup_intents'):
+        return None
+    pending = conn.execute('SELECT * FROM cleanup_intents WHERE operation=? AND run_id=?',
+                           (operation, run['id'])).fetchone()
+    if pending and json.loads(pending['identity']) != run_identity(run, checkout):
+        raise ValueError('Pending operation belongs to a different recorded identity')
+    return json.loads(pending['evidence']) if pending else None
+
+
+def prepare_operation(conn, run, checkout, operation, *, discard, plan):
+    if operation == 'close':
+        _, legacy_boundary = verify_close(conn, run, checkout)
+        evidence = {'legacy_boundary': legacy_boundary}
+        ensure_closed(conn)
+    else:
+        evidence = verify_cleanup(conn, run, checkout, discard=discard)
+        if plan:
+            return {'state': 'eligible'}
+        conn.execute('''CREATE TABLE IF NOT EXISTS removed_worktrees (
+            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), worktree TEXT NOT NULL,
+            removed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS cleanup_intents (
+        operation TEXT NOT NULL, run_id INTEGER NOT NULL REFERENCES cook_runs(id),
+        identity TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(operation,run_id))''')
+    conn.execute('INSERT INTO cleanup_intents VALUES (?,?,?,?)',
+                 (operation, run['id'], json.dumps(run_identity(run, checkout)), json.dumps(evidence)))
+    return None
+
+
+def result_for_run(conn, run, result, batch_id):
+    result = {'run_id': run['id'], 'task_id': run['task_id'], 'worktree': run['worktree'], **result}
+    if batch_id is not None:
+        conn.execute('UPDATE cleanup_items SET result=? WHERE batch_id=? AND run_id=?',
+                     (json.dumps(result), batch_id, run['id']))
+    return result
+
+
+def run_operation(conn, run_id, operation, *, discard, plan, batch_id):
+    with conn:
+        conn.execute('BEGIN IMMEDIATE' if not plan else 'BEGIN')
+        run = get_run(conn, run_id)
+        checkout = select_checkout(conn, run)
+        result = completed(conn, run, operation)
+        if result:
+            return result_for_run(conn, run, result, batch_id)
+        pending = pending_operation(conn, run, checkout, operation)
+        if pending is None:
+            result = prepare_operation(conn, run, checkout, operation, discard=discard, plan=plan)
+            if result:
+                return result_for_run(conn, run, result, batch_id)
+        elif plan:
+            if removal_verified(checkout, pending):
+                return result_for_run(conn, run, {'state': 'pending_confirmation'}, batch_id)
+            if verify_cleanup(conn, run, checkout, discard=discard) != pending:
+                raise ValueError('Worktree identity or removal conditions changed since cleanup preparation')
+            return result_for_run(conn, run, {'state': 'eligible'}, batch_id)
+
+    # Commit identity evidence before crossing into Herdr or Git. A fresh
+    # write transaction serializes retries and revalidates after this gap.
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        run = get_run(conn, run_id)
+        checkout = select_checkout(conn, run)
+        result = completed(conn, run, operation)
+        if result:
+            return result_for_run(conn, run, result, batch_id)
+        pending = pending_operation(conn, run, checkout, operation)
+        if pending is None:
+            raise ValueError('Durable operation intent is missing')
+        if operation == 'close':
+            result = finish_close(conn, run, checkout, pending)
+        else:
+            result = finish_cleanup(conn, run, checkout, pending, discard=discard)
+        conn.execute('DELETE FROM cleanup_intents WHERE operation=? AND run_id=?', (operation, run_id))
+        return result_for_run(conn, run, result, batch_id)
+
+
+def perform(conn, run_id, operation, *, discard=False, plan=False, batch_id=None):
+    try:
+        return run_operation(conn, run_id, operation, discard=discard, plan=plan, batch_id=batch_id)
+    except ERRORS as error:
+        # Roll back the receipt, batch item and intent deletion together.
+        # Record the refusal independently of the failed transaction.
+        with conn:
+            conn.execute('BEGIN' if plan else 'BEGIN IMMEDIATE')
+            run = get_run(conn, run_id)
+            result = {'state': 'refused', 'reason': refusal_reason(error)}
+            if not plan:
+                result['report_id'] = record_refusal(conn, run, operation, result['reason'], batch_id)
+            retry_batch = batch_id is not None and isinstance(error, sqlite3.Error)
+            result = result_for_run(conn, run, result, None if retry_batch else batch_id)
+        if retry_batch:
+            raise
+        return result
 
 
 def main():
@@ -21,153 +355,38 @@ def main():
     send = commands.add_parser('send')
     send.add_argument('run_id', type=int)
     send.add_argument('message')
-    close = commands.add_parser('close')
-    close.add_argument('run_id', type=int)
-    close.add_argument('--discard-changes', action='store_true', help='Discard unlanded work only after the user explicitly approves this worktree')
-    check = commands.add_parser('check')
-    check.add_argument('run_id', type=int)
+    for command in ('close', 'check', 'cleanup'):
+        subparser = commands.add_parser(command)
+        subparser.add_argument('run_id', type=int)
+        if command == 'cleanup':
+            subparser.add_argument('--discard-changes', action='store_true',
+                                   help='Discard unlanded work only after the user explicitly approves this worktree')
     args = parser.parse_args()
-    db = Path(args.db).expanduser().resolve()
-    if not db.is_file():
-        raise ValueError('Registry not found')
-    # Serialize cleanup with resume/launch reservations for this registry.
-    # Non-mutating operations use a read-only connection.
-    mode = 'rw' if args.command == 'close' else 'ro'
-    conn = sqlite3.connect(db.as_uri() + '?mode=' + mode, uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
-    if args.command == 'close':
-        conn.execute('BEGIN IMMEDIATE')
-        conn.execute('''CREATE TABLE IF NOT EXISTS closed_runs (
-            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id),
-            closed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )''')
-    row = conn.execute('''SELECT cook_runs.*, tasks.status AS task_status, projects.path AS project_path, registry_identity.token
-        FROM cook_runs JOIN tasks ON tasks.id = cook_runs.task_id
-        JOIN projects ON projects.id = cook_runs.project_id AND tasks.project_id = projects.id
-        CROSS JOIN registry_identity WHERE cook_runs.id = ? AND registry_identity.id = 1''', (args.run_id,)).fetchone()
-    if row is None:
-        raise ValueError('Run or registry identity not found')
-    run = dict(row)
-    member = member_for_run(conn, run)
-    checkout = member['path'] if member else run['project_path']
-    if args.command == 'close':
-        # A verified removal ends the lifetime of this worktree, including its
-        # resumed runs. Old receipts only identify the selected run.
-        columns = {r[1] for r in conn.execute('PRAGMA table_info(closed_runs)')}
-        if 'last_run_id' not in columns:
-            conn.execute('ALTER TABLE closed_runs ADD COLUMN last_run_id INTEGER')
-        boundary = conn.execute('''SELECT COALESCE(MAX(COALESCE(c.last_run_id, c.run_id)), 0)
-            FROM closed_runs c JOIN cook_runs r ON r.id=c.run_id WHERE r.worktree=?''',
-            (run['worktree'],)).fetchone()[0]
-        if run['id'] <= boundary:
-            raise ValueError('This worktree lifecycle has already been closed')
-        siblings = [dict(item) for item in conn.execute(
-            'SELECT * FROM cook_runs WHERE worktree=? AND id>? AND id!=?',
-            (run['worktree'], boundary, run['id']))]
-    address = run['terminal']
-    if not address:
-        raise ValueError('Run has no recorded terminal; inspect the launch before acting')
-    if args.command == 'close' and run['task_status'] not in (('done', 'cancelled') if args.discard_changes else ('done',)):
-        raise ValueError('Task is not marked done; user acceptance is required before closing')
-    if args.command == 'send' and not args.message.strip():
-        raise ValueError('Message must not be empty')
-    env = dict(os.environ, HC_SESSION=run['hc_session'])
-    env.pop('HC_SOCKET', None)
-
-    def checked_terminal(record):
-        if not record['terminal']:
-            raise ValueError('Run has no recorded terminal; cannot verify its state')
-        endpoint_env = dict(os.environ, HC_SESSION=record['hc_session'])
-        endpoint_env.pop('HC_SOCKET', None)
-        output = subprocess.run(['hc', 'get', record['terminal']], env=endpoint_env, text=True, capture_output=True, check=True, timeout=10)
-        terminal = json.loads(output.stdout)
-        labels = terminal.get('labels') or {}
-        identity = {'ltc.registry': run['token'], 'ltc.run': str(record['id']),
-                    'ltc.task': str(record['task_id']), 'ltc.project': str(record['project_id']),
-                    'herdr.space': record['space']}
-        if (terminal.get('address') != record['terminal'] or not member_label_matches(record, labels)
-                or any(labels.get(k) != v for k, v in identity.items())):
-            raise ValueError('Terminal identity does not match the recorded run; no action taken')
-        if terminal.get('state') not in ('live', 'finished'):
-            raise ValueError('Terminal state is unknown; no action taken')
-        return terminal
-
-    terminal = checked_terminal(run)
-    if args.command == 'send':
-        if terminal['state'] != 'live':
-            raise ValueError('Cook terminal is not live')
-        subprocess.run(['hc', 'send', address, args.message], env=env, check=True)
-    elif args.command == 'check':
-        report = inspect(checkout, run['worktree'], run['base'])
-        if member:
-            report['member'] = member['name']
-        print(json.dumps(report, ensure_ascii=False))
-    else:
-        conn.execute('''CREATE TABLE IF NOT EXISTS pending_closes (
-            worktree TEXT PRIMARY KEY, run_id INTEGER NOT NULL, identity TEXT NOT NULL,
-            last_run_id INTEGER NOT NULL, discarded INTEGER NOT NULL)''')
-        identity = json.dumps([run[k] for k in ('id', 'task_id', 'project_id', 'space', 'token',
-                                                 'hc_session', 'terminal', 'base')] + [run.get('member_id'), checkout])
-        pending = conn.execute('SELECT * FROM pending_closes WHERE worktree=?', (run['worktree'],)).fetchone()
-        if pending:
-            if pending['identity'] != identity or terminal['state'] != 'finished':
-                raise ValueError('Pending close belongs to a different run identity or terminal state')
-            last_run, discarded = pending['last_run_id'], bool(pending['discarded'])
+    with closing(open_registry(args.db, write=args.command in ('close', 'cleanup'))) as conn:
+        if args.command in ('close', 'cleanup'):
+            result = perform(conn, args.run_id, args.command, discard=getattr(args, 'discard_changes', False))
+            print(json.dumps(result, ensure_ascii=False))
+            return int(result['state'] == 'refused')
+        run = get_run(conn, args.run_id)
+        member = member_for_run(conn, run)
+        if args.command == 'send':
+            if not args.message.strip():
+                raise ValueError('Message must not be empty')
+            if checked_terminal(run, run['token'])['state'] != 'live':
+                raise ValueError('Cook terminal is not live')
+            hc_action(run, 'send', args.message)
         else:
-            native_status = terminal.get('status')
-            if terminal['state'] == 'live' and isinstance(native_status, dict) and native_status.get('state') in ('working', 'blocked'):
-                raise ValueError('Cook is working or blocked; inspect it before closing')
-            for sibling in siblings:
-                if not sibling['terminal'] and sibling['launch_state'] == 'failed':
-                    continue
-                if checked_terminal(sibling)['state'] != 'finished':
-                    raise ValueError('Another Cook for this worktree is still live; no action taken')
-            report = inspect(checkout, run['worktree'], run['base'])
-            if not report['safe_to_remove'] and not args.discard_changes:
-                print(json.dumps({'error': 'work_not_confirmed_on_main', 'report': report}, ensure_ascii=False), file=sys.stderr)
-                return 1
-            if terminal['state'] == 'live':
-                subprocess.run(['hc', 'kill', address], env=env, check=True)
-                terminal = checked_terminal(run)
-                if terminal['state'] != 'finished':
-                    raise ValueError('Cook terminal did not finish; worktree was not removed')
-            report = inspect(checkout, run['worktree'], run['base'])
-            if not report['safe_to_remove'] and not args.discard_changes:
-                print(json.dumps({'error': 'work_changed_during_close', 'report': report}, ensure_ascii=False), file=sys.stderr)
-                return 1
-            for sibling in siblings:
-                if not sibling['terminal'] and sibling['launch_state'] == 'failed':
-                    continue
-                if checked_terminal(sibling)['state'] != 'finished':
-                    raise ValueError('Another Cook for this worktree is still live; worktree was not removed')
-            remove = ['git', '-C', report['project'], 'worktree', 'remove']
-            if args.discard_changes and not report['safe_to_remove']:
-                remove.append('--force')
-            remove += ['--', report['worktree']]
-            subprocess.run(remove, check=True)
-            last_run = max([run['id'], *(item['id'] for item in siblings)])
-            discarded = bool(args.discard_changes and not report['safe_to_remove'])
-            conn.execute('INSERT INTO pending_closes VALUES (?,?,?,?,?)',
-                         (run['worktree'], run['id'], identity, last_run, discarded))
-            conn.commit()
-            conn.execute('BEGIN IMMEDIATE')
-        # Only the exact, previously verified terminal remains to remove. Do
-        # not inspect, kill, or remove a checkout newly created at the same path.
-        terminal = checked_terminal(run)
-        if terminal['state'] != 'finished':
-            raise ValueError('Terminal state changed; it was not removed')
-        subprocess.run(['hc', 'rm', address], env=env, check=True)
-        conn.execute('DELETE FROM pending_closes WHERE run_id=?', (run['id'],))
-        conn.execute('INSERT INTO closed_runs (run_id,last_run_id) VALUES (?,?)', (run['id'], last_run))
-        conn.commit()
-        print(json.dumps({'closed': run['id'], 'removed_worktree': run['worktree'], 'discarded_changes': discarded}))
-    conn.close()
+            if not is_closed(conn, run['id']):
+                checked_terminal(run, run['token'])
+            report = inspect(member['path'] if member else run['project_path'], run['worktree'], run['base'])
+            if member:
+                report['member'] = member['name']
+            print(json.dumps(report, ensure_ascii=False))
     return 0
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as error:
-        print(f'ltc-cook-control: {error}', file=sys.stderr)
-        sys.exit(1)
+    except ERRORS as error:
+        sys.exit(f'ltc-cook-control: {error}')

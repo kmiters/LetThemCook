@@ -56,6 +56,8 @@ if args[0] == 'run':
     print(json.dumps(data))
 elif args[0] in ('get','kill','rm'):
     path = root / args[1]
+    if args[0] == 'get' and not path.exists():
+        sys.exit(3)
     data = json.loads(path.read_text())
     if args[0] == 'get':
         print(json.dumps(data))
@@ -262,11 +264,14 @@ result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture mo
         self.assertEqual((worktree / 'unfinished').read_text(), 'keep')
         self.assertEqual(self.cli('ltc-db', 'run', 'show', '2')['member'], NAMES[0])
         self.cli('ltc-db', 'task', 'update', '1', '--status', 'done')
-        self.cli('ltc-cook-control', 'close', '2', ok=False)
+        self.assertFalse(self.cli('ltc-cook-control', 'check', '2')['safe_to_remove'])
+        self.assertEqual(self.cli('ltc-cook-control', 'close', '2')['state'], 'closed')
+        self.assertTrue((worktree / 'unfinished').is_file())
         (worktree / 'unfinished').unlink()
-        self.assertTrue(self.cli('ltc-cook-control', 'check', '2')['safe_to_remove'])
-        self.assertEqual(self.cli('ltc-cook-control', 'close', '2')['removed_worktree'], str(worktree))
-        self.assertFalse(worktree.exists())
+        plan = self.cli('ltc-cleanup', 'plan')['results'][0]
+        self.assertEqual(plan['run_id'], 2)
+        self.assertIn('younger than 7 days', plan['reason'])
+        self.assertTrue(worktree.exists())
         self.assertEqual((self.workspace / NAMES[0] / 'source').read_text(), 'unstaged user work')
 
     def test_refuses_redirected_worktree_or_wrong_task_member(self):

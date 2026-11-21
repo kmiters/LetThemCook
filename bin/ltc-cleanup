@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Plan Cook worktree cleanup and run one eligible weekly batch per registry."""
+import argparse
+from contextlib import closing
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+from ltc_cook_control import ERRORS, has_table, open_registry, perform, refusal_reason, removal_boundary
+from ltc_worktree import WEEK
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def candidates(conn):
+    return [row['id'] for row in conn.execute('''SELECT r.id, r.worktree FROM cook_runs r
+        JOIN tasks t ON t.id=r.task_id AND t.project_id=r.project_id
+        WHERE t.status='done' AND r.id=(SELECT MAX(newer.id) FROM cook_runs newer WHERE newer.worktree=r.worktree)
+        ORDER BY r.id''') if row['id'] > removal_boundary(conn, row['worktree'])]
+
+
+def lock_path(db):
+    return db.with_name(db.name + '.cleanup.lock')
+
+
+def last_batch(conn):
+    if has_table(conn, 'cleanup_batches'):
+        return conn.execute('SELECT * FROM cleanup_batches ORDER BY id DESC LIMIT 1').fetchone()
+    return None
+
+
+def next_due(batch):
+    return batch['started_at'] + WEEK if batch and batch['state'] == 'completed' else None
+
+
+def run_batch(conn, db, scheduled):
+    with lock_path(db).open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'state': 'already_running'}
+        return process_batch(conn, scheduled)
+
+
+def process_batch(conn, scheduled):
+    conn.executescript('''
+        CREATE TABLE IF NOT EXISTS cleanup_batches (
+            id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, finished_at INTEGER,
+            state TEXT NOT NULL, error TEXT);
+        CREATE TABLE IF NOT EXISTS cleanup_items (
+            batch_id INTEGER NOT NULL REFERENCES cleanup_batches(id),
+            run_id INTEGER NOT NULL REFERENCES cook_runs(id), result TEXT,
+            PRIMARY KEY(batch_id, run_id));
+        CREATE TABLE IF NOT EXISTS cleanup_schedule (
+            id INTEGER PRIMARY KEY CHECK(id=1), last_tick_at INTEGER NOT NULL);
+    ''')
+    batch = last_batch(conn)
+    now = int(time.time())
+    if scheduled:
+        with conn:
+            conn.execute('''INSERT INTO cleanup_schedule VALUES (1,?)
+                ON CONFLICT(id) DO UPDATE SET last_tick_at=excluded.last_tick_at''', (now,))
+    due = next_due(batch)
+    if due is not None and now < due:
+        return {'state': 'not_due', 'next_due_at': due}
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if batch and batch['state'] != 'completed':
+            batch_id = batch['id']
+            conn.execute("UPDATE cleanup_batches SET state='running', finished_at=NULL, error=NULL WHERE id=?", (batch_id,))
+        else:
+            batch_id = conn.execute("INSERT INTO cleanup_batches(started_at,state) VALUES (?,'running')", (now,)).lastrowid
+            conn.executemany('INSERT INTO cleanup_items(batch_id,run_id) VALUES (?,?)',
+                             ((batch_id, run_id) for run_id in candidates(conn)))
+    try:
+        pending = conn.execute('SELECT run_id FROM cleanup_items WHERE batch_id=? AND result IS NULL ORDER BY run_id',
+                               (batch_id,)).fetchall()
+        for item in pending:
+            perform(conn, item['run_id'], 'cleanup', batch_id=batch_id)
+    except ERRORS as error:
+        with conn:
+            conn.execute("UPDATE cleanup_batches SET state='failed', finished_at=?, error=? WHERE id=?",
+                         (int(time.time()), refusal_reason(error), batch_id))
+        raise
+    with conn:
+        conn.execute("UPDATE cleanup_batches SET state='completed', finished_at=? WHERE id=?",
+                     (int(time.time()), batch_id))
+    return {'state': 'completed', 'batch_id': batch_id, 'results': batch_results(conn, batch_id)}
+
+
+def batch_results(conn, batch_id):
+    return [json.loads(row['result']) if row['result'] else {'run_id': row['run_id'], 'state': 'pending'}
+            for row in conn.execute('SELECT run_id,result FROM cleanup_items WHERE batch_id=? ORDER BY run_id',
+                                    (batch_id,))]
+
+
+def cron_tag(db):
+    return '# ltc-cleanup-' + hashlib.sha256(os.fsencode(db)).hexdigest()[:16]
+
+
+def cron_entry(db):
+    programs = [shutil.which(tool) for tool in ('git', 'hc')]
+    if not all(programs):
+        raise ValueError('git and hc must be on PATH when preparing the cron entry')
+    paths = [str(Path(program).absolute().parent) for program in programs]
+    tool_path = os.pathsep.join(dict.fromkeys([*paths, os.defpath]))
+    argv = [sys.executable, str(Path(__file__).resolve()), '--db', str(db), 'run', '--scheduled']
+    command = 'umask 077; PATH=' + shlex.quote(tool_path) + ' ' + shlex.join(argv)
+    command += ' >> ' + shlex.quote(str(db) + '.cleanup.log') + ' 2>&1'
+    if any(character in command for character in ('%', '\r', '\n')):
+        raise ValueError('Cannot generate a cron entry for paths containing %, CR or LF')
+    return '17 * * * * ' + command + ' ' + cron_tag(db)
+
+
+def cron_status(db):
+    try:
+        result = subprocess.run(['crontab', '-l'], capture_output=True, text=True, timeout=5,
+                                env=dict(os.environ, LC_ALL='C'))
+    except (OSError, subprocess.SubprocessError) as error:
+        return {'state': 'unverified', 'reason': str(error)}
+    if result.returncode:
+        diagnostic = result.stderr.strip().removeprefix('crontab: ')
+        if diagnostic.startswith('no crontab for '):
+            return {'state': 'not_installed'}
+        return {'state': 'unverified', 'reason': diagnostic or f'crontab exited {result.returncode}'}
+    matching = [line.strip() for line in result.stdout.splitlines()
+                if line.strip().endswith(cron_tag(db)) and not line.lstrip().startswith('#')]
+    if not matching:
+        return {'state': 'not_installed'}
+    try:
+        expected = cron_entry(db)
+    except ValueError as error:
+        return {'state': 'unverified', 'reason': str(error)}
+    return {'state': 'installed' if matching == [expected] else 'modified_or_duplicate'}
+
+
+def worker_status(db):
+    try:
+        with lock_path(db).open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        return 'running'
+    return 'idle'
+
+
+def status(conn, db):
+    batch = last_batch(conn)
+    worker = worker_status(db)
+    last = dict(batch) if batch else None
+    if last:
+        last['results'] = batch_results(conn, last['id'])
+        if worker == 'idle' and last['state'] == 'running':
+            last['state'] = 'interrupted'
+    schedule = cron_status(db)
+    tick = conn.execute('SELECT last_tick_at FROM cleanup_schedule WHERE id=1').fetchone() \
+        if has_table(conn, 'cleanup_schedule') else None
+    schedule['last_tick_at'] = tick[0] if tick else None
+    if schedule['state'] == 'installed':
+        schedule['execution'] = ('never_observed' if tick is None else
+                                 'recent' if 0 <= time.time() - tick[0] <= 7200 else 'stale')
+    return {'schedule': schedule, 'worker': worker, 'last_batch': last,
+            'next_due_at': next_due(batch), 'timestamps': 'unix_seconds_utc',
+            'log_path': str(db) + '.cleanup.log'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', default=os.environ.get('LTC_DB', ROOT / '.letthemcook' / 'registry.sqlite3'))
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('schedule', help='Print the entry to install in the owner’s crontab')
+    commands.add_parser('status', help='Verify the cron entry and show the last batch')
+    commands.add_parser('plan', help='Check eligibility without removing worktrees or filing reports')
+    run = commands.add_parser('run', help='Resume an interrupted batch or run a batch if due')
+    run.add_argument('--scheduled', action='store_true', help='Record a cron tick and omit routine idle output')
+    args = parser.parse_args()
+    db = Path(args.db).expanduser().resolve()
+    with closing(open_registry(db, write=args.command == 'run')) as conn:
+        if args.command == 'schedule':
+            print(cron_entry(db))
+            return 0
+        if args.command == 'status':
+            result = status(conn, db)
+        elif args.command == 'plan':
+            result = {'results': [perform(conn, run_id, 'cleanup', plan=True) for run_id in candidates(conn)]}
+        else:
+            result = run_batch(conn, db, args.scheduled)
+            if args.scheduled and result['state'] in ('not_due', 'already_running'):
+                return 0
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except ERRORS as error:
+        sys.exit(f'ltc-cleanup: {refusal_reason(error)}')

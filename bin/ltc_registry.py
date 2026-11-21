@@ -149,6 +149,19 @@ def has_reports(conn):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cook_reports'").fetchone() is not None
 
 
+def ensure_reports(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS cook_reports (
+        id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES cook_runs(id),
+        outcome TEXT NOT NULL, validation TEXT NOT NULL, review_url TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, notified INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(run_id,outcome,validation,review_url))''')
+
+
+def cleanup_report_condition(conn):
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cleanup_reports'").fetchone()
+    return ('EXISTS (SELECT 1 FROM cleanup_reports c WHERE c.report_id=item.id)' if exists else '0')
+
+
 def task_reports(conn, project_id, task_id, *, report_id=None):
     if not has_reports(conn):
         return []

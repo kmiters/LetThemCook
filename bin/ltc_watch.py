@@ -14,7 +14,7 @@ import time
 
 import ltc_lavish_inbox as lavish_inbox
 from ltc_endpoint import chef_binding, verify_callback
-from ltc_registry import has_reports
+from ltc_registry import cleanup_report_condition, has_reports
 from ltc_status import inspect_run, stale_start
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -200,13 +200,15 @@ def read_inbox(conn, project_id, recent):
             JOIN tasks t ON t.id=r.task_id AND t.project_id=r.project_id
             JOIN projects p ON p.id=r.project_id
             WHERE p.id=?"""
-        if not recent:
-            scope += """ AND r.space=p.space AND t.status NOT IN ('done','cancelled')
-                AND NOT EXISTS (SELECT 1 FROM cook_runs newer WHERE newer.project_id=r.project_id
-                    AND newer.worktree=r.worktree AND newer.id>r.id)"""
+        active = """r.space=p.space AND t.status NOT IN ('done','cancelled')
+            AND NOT EXISTS (SELECT 1 FROM cook_runs newer WHERE newer.project_id=r.project_id
+                AND newer.worktree=r.worktree AND newer.id>r.id)"""
 
         def entries(table, flag, extra):
-            where = scope if recent else scope + f' AND item.{flag}=0'
+            where = scope
+            if not recent:
+                eligible = active if table == 'watch_events' else f'({active}) OR {cleanup_report_condition(conn)}'
+                where += f' AND item.{flag}=0 AND ({eligible})'
             if table == 'watch_events':
                 where += ' AND item.project_id=r.project_id'
             order = 'DESC' if recent else 'ASC'
