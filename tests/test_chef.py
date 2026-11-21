@@ -48,6 +48,9 @@ else:
             self.assertIn('tui.fullscreen_transcript=true', argv)
             disabled = {argv[i + 1] for i, opt in enumerate(argv) if opt == '--disable'}
             self.assertTrue({'shell_tool', 'unified_exec', 'plugins', 'apps', 'computer_use'} <= disabled)
+            self.assertTrue({'code_mode', 'code_mode_only'} <= disabled)
+            self.assertNotIn('code_mode_host', disabled)
+            self.assertIn('code_mode_host', [argv[i + 1] for i, opt in enumerate(argv) if opt == '--enable'])
             policy = next(v for v in argv if v.startswith('mcp_servers.ltc_chef='))
             self.assertIn('required=true', policy)
             self.assertIn('default_tools_approval_mode="approve"', policy)

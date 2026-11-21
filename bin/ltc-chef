@@ -181,9 +181,11 @@ def main():
                     for feature in ('shell_tool', 'unified_exec', 'apps', 'plugins', 'computer_use',
                                     'browser_use', 'browser_use_external', 'in_app_browser',
                                     'multi_agent', 'multi_agent_v2', 'request_permissions_tool',
-                                    'code_mode', 'code_mode_only', 'code_mode_host', 'in_app_local_automation',
+                                    'code_mode', 'code_mode_only', 'in_app_local_automation',
                                     'skill_mcp_dependency_install', 'image_generation'):
                         argv.extend(['--disable', feature])
+                    # MCP tool calls use this host even when model-facing code mode is disabled.
+                    argv.extend(['--enable', 'code_mode_host'])
                     if not args.use_codex_display_settings:
                         argv += ['-c', 'tui.fullscreen_transcript=true', '-c', 'tui.collapse_turn_details=true']
                     for option in codex_hook_overrides(project['name'], db, path):
