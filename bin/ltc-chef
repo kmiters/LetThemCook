@@ -43,7 +43,7 @@ def codex_hook_overrides(project, db, root):
         'type': 'command', 'command': chef_hook_command(project, db, root, 'session-start'),
         'timeout': 5, 'additionalContextLimit': 1200,
     }]}
-    completion = {'matcher': '^Bash$', 'hooks': [{
+    completion = {'matcher': '^(Bash|mcp__ltc_chef__.*)$', 'hooks': [{
         'type': 'command', 'command': chef_hook_command(project, db, root, 'post-tool-use'),
         'async': True, 'timeout': 5,
     }]}
@@ -60,7 +60,7 @@ def claude_session_settings(project, db, root, use_native_display):
                        'timeout': 5}],
         }],
         'PostToolUse': [{
-            'matcher': 'Bash',
+            'matcher': '^(Bash|mcp__ltc_chef__.*)$',
             'hooks': [{'type': 'command',
                        'command': chef_hook_command(project, db, root, 'post-tool-use'),
                        'async': True, 'timeout': 5}],
@@ -155,29 +155,44 @@ def main():
                                    'they want to begin. The goal is context only. Wait for their answer '
                                    'before creating a task, dispatching a Cook or changing the checkout.')
                 harness = project['chef_harness']
-                task = []
+                db = Path(args.db).expanduser().resolve()
+                server = {'command': sys.executable, 'args': [
+                    '-I', '-B', '-u', str(ROOT / 'bin/ltc_chef_tools.py'), harness, str(db), project['name'], str(path)]}
                 if harness == 'claude':
                     executable = shutil.which('claude')
                     if not executable:
                         raise ValueError('Claude Code executable was not found on PATH')
                     prompt += '\nRead applicable AGENTS.md and CLAUDE.md files in the assigned checkout.'
-                    settings = claude_session_settings(project['name'], Path(args.db).expanduser().resolve(), path,
+                    settings = claude_session_settings(project['name'], db, path,
                                                        args.use_claude_display_settings)
-                    argv = [executable, '--settings', settings, '--', prompt]
+                    argv = [executable, '--settings', settings, '--tools', 'Read,Grep,Glob',
+                            '--no-chrome', '--disable-slash-commands', '--strict-mcp-config',
+                            '--mcp-config', json.dumps({'mcpServers': {'ltc_chef': server}}),
+                            '--permission-mode', 'dontAsk', '--allowedTools', 'Read,Grep,Glob,mcp__ltc_chef__*',
+                            '--', prompt]
                 elif harness == 'codex':
-                    argv = ['codex', '--no-daemon', '--approve-for-me']
+                    server.update(required=True, default_tools_approval_mode='approve', tool_timeout_sec=180,
+                                  env_vars=['HC_TERMINAL_ID', 'HC_SESSION', 'HC_SOCKET', 'PATH', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+                                            'CHROME_DEVTOOLS_AXI_MCP_PATH', 'CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH'])
+                    argv = [sys.executable, '-I', str(ROOT / 'bin/ltc_chef_codex.py'),
+                            '--no-daemon', '--strict-config', '--sandbox', 'read-only',
+                            '--ask-for-approval', 'never', '-c', 'agents.enabled=false',
+                            '-c', 'mcp_servers.ltc_chef=' + toml_value(server)]
+                    for feature in ('shell_tool', 'unified_exec', 'apps', 'plugins', 'computer_use',
+                                    'browser_use', 'browser_use_external', 'in_app_browser',
+                                    'multi_agent', 'multi_agent_v2', 'request_permissions_tool',
+                                    'code_mode', 'code_mode_only', 'code_mode_host', 'in_app_local_automation',
+                                    'skill_mcp_dependency_install', 'image_generation'):
+                        argv.extend(['--disable', feature])
                     if not args.use_codex_display_settings:
                         argv += ['-c', 'tui.fullscreen_transcript=true', '-c', 'tui.collapse_turn_details=true']
-                    for option in codex_hook_overrides(project['name'], Path(args.db).expanduser().resolve(), path):
+                    for option in codex_hook_overrides(project['name'], db, path):
                         argv.extend(option)
-                    if args.onboarding:
-                        argv += ['--', prompt]
-                    else:
-                        task = ['--task', prompt]
+                    argv += ['--', prompt]
                 else:
                     raise ValueError('Unknown project Chef harness')
                 output = run(['herdr-app', 'do', 'tab.new', '--name', name, '--space', space_id,
-                              '--folder', str(path), '--argv', json.dumps(argv), *task, '--focus', 'false'])
+                              '--folder', str(path), '--argv', json.dumps(argv), '--focus', 'false'])
                 report.update(harness=harness, readiness='Awaiting Chef registration. Review and trust native hooks only if desired. Check hook, workspace trust, or sign-in prompts.')
                 report.update(status='started', result=json.loads(output))
         except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:

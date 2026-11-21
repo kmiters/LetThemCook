@@ -82,7 +82,8 @@ class ChefHookTest(unittest.TestCase):
                                           (task_id,)).fetchone()[0], 1)
 
         for cli in ('codex', 'claude'):
-            completed = self.call_hook('post-tool-use', 'PostToolUse', session=cli, cli=cli, source='')
+            completed = self.call_hook('post-tool-use', 'PostToolUse', session=cli, cli=cli, source='',
+                                       tool_name='mcp__ltc_chef__task_update')
             self.assertEqual(completed['hookSpecificOutput'], {
                 'hookEventName': 'PostToolUse',
                 'additionalContext': (f'LetThemCook recorded task completion for #{task_id}. '

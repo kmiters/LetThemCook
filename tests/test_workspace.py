@@ -132,7 +132,7 @@ else:
         args = json.loads((self.root / 'chef').read_text())
         self.assertEqual(args[args.index('--folder') + 1], str(self.workspace))
         self.assertEqual(args[args.index('--space') + 1], 'sp')
-        prompt = args[args.index('--task') + 1]
+        prompt = json.loads(args[args.index('--argv') + 1])[-1]
         for name in (*NAMES, '--member', '--harness', 'registry.sqlite'):
             self.assertIn(name, prompt)
         self.assertEqual(self.cli('ltc-chef', 'group')[0]['status'], 'already_present')
