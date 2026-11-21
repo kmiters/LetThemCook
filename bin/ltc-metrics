@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Read a privacy-preserving timing baseline from an existing registry."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from ltc_measurements import LIMITATIONS, project_id, project_tasks, summarize
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook/registry.sqlite3')))
+    parser.add_argument('project')
+    args = parser.parse_args()
+    db = Path(args.db).expanduser().resolve(strict=True)
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('BEGIN')
+        tasks = project_tasks(conn, project_id(conn, args.project))
+        snapshot = {'project': args.project, **summarize(list(tasks.values())), 'limitations': LIMITATIONS}
+        print(json.dumps(snapshot, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f'ltc-metrics: {error}', file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Declare prospective cohorts and report observed Cook launch evidence."""
+import argparse
+from collections import defaultdict
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+from ltc_harness import EFFORTS
+from ltc_measurements import LIMITATIONS, project_id, project_tasks, summarize, tables_in
+from ltc_pilot_evidence import FINGERPRINT_VERSION, PROFILE_NAME, fingerprints
+from ltc_prompt import ROLES, cook_instructions
+
+ROOT = Path(__file__).resolve().parent.parent
+EXPERIMENTS = ('prompt', 'routing')
+VARIANTS = ('baseline', 'candidate')
+TASK_CLASSES = ('simple', 'routine', 'complex')
+ARM_FIELDS = ('harness', 'role', 'fingerprint_version', 'prompt_hash', 'routing_hash')
+
+
+def digest(value):
+    if not re.fullmatch(r'[0-9a-f]{64}', value):
+        raise argparse.ArgumentTypeError('expected a lowercase SHA-256 digest')
+    return value
+
+
+def profile_name(value):
+    if not PROFILE_NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError('expected a profile identifier')
+    return value
+
+
+def ensure_schema(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS pilot_arms (
+        id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id),
+        experiment TEXT NOT NULL CHECK(experiment IN ('prompt','routing')),
+        variant TEXT NOT NULL CHECK(variant IN ('baseline','candidate')),
+        harness TEXT NOT NULL, role TEXT NOT NULL, fingerprint_version INTEGER NOT NULL,
+        prompt_hash TEXT NOT NULL, routing_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(project_id, experiment, variant))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS pilot_enrollments (
+        task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+        arm_id INTEGER NOT NULL REFERENCES pilot_arms(id),
+        task_class TEXT NOT NULL CHECK(task_class IN ('simple','routine','complex')),
+        planned_profile TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+
+
+def find_arm(conn, project, experiment, variant):
+    return conn.execute('SELECT * FROM pilot_arms WHERE project_id=? AND experiment=? AND variant=?',
+                        (project, experiment, variant)).fetchone()
+
+
+def declare_arm(conn, project, args):
+    declared = (args.harness, args.role, FINGERPRINT_VERSION, args.prompt_hash, args.routing_hash)
+    existing = find_arm(conn, project, args.experiment, args.variant)
+    if existing:
+        if tuple(existing[key] for key in ARM_FIELDS) != declared:
+            raise ValueError('Variant already exists with different settings; variants are immutable')
+        return {'arm_id': existing['id']}
+
+    other_variant = 'baseline' if args.variant == 'candidate' else 'candidate'
+    other = find_arm(conn, project, args.experiment, other_variant)
+    if other:
+        tested = args.experiment + '_hash'
+        changed = {key for key, value in zip(ARM_FIELDS, declared) if other[key] != value}
+        if changed != {tested}:
+            raise ValueError('Variants must differ only in the tested hash')
+    arm_id = conn.execute('''INSERT INTO pilot_arms
+        (project_id,experiment,variant,harness,role,fingerprint_version,prompt_hash,routing_hash)
+        VALUES (?,?,?,?,?,?,?,?)''', (project, args.experiment, args.variant, *declared)).lastrowid
+    return {'arm_id': arm_id}
+
+
+def enroll_task(conn, project, args):
+    task = conn.execute('SELECT status FROM tasks WHERE id=? AND project_id=?', (args.task, project)).fetchone()
+    if task is None:
+        raise ValueError('Task not found in project')
+    arm = find_arm(conn, project, args.experiment, args.variant)
+    if arm is None:
+        raise ValueError('Pilot variant not found')
+    assignment = (arm['id'], args.task_class, args.profile)
+    existing = conn.execute('SELECT arm_id,task_class,planned_profile FROM pilot_enrollments WHERE task_id=?',
+                            (args.task,)).fetchone()
+    if existing:
+        if tuple(existing) != assignment:
+            raise ValueError('Task is already enrolled; assignment cannot be changed')
+    else:
+        has_run = 'cook_runs' in tables_in(conn) and conn.execute(
+            'SELECT 1 FROM cook_runs WHERE task_id=? LIMIT 1', (args.task,)).fetchone()
+        if task['status'] != 'todo' or has_run:
+            raise ValueError('Enroll only a todo task before its first run')
+        conn.execute('INSERT INTO pilot_enrollments(task_id,arm_id,task_class,planned_profile) VALUES (?,?,?,?)',
+                     (args.task, *assignment))
+    return {'task_id': args.task, 'arm_id': arm['id']}
+
+
+def requested_match(run, task, arm):
+    receipt = run['launch_receipt']
+    if receipt is None or receipt['fingerprint_version'] != arm['fingerprint_version']:
+        return None
+    return (run['harness'] == arm['harness'] and run['role'] == arm['role']
+            and run['member_id'] == task['member_id']
+            and run['profile'] == task['planned_profile']
+            and receipt['prompt_hash'] == arm['prompt_hash']
+            and receipt['routing_hash'] == arm['routing_hash']
+            and receipt['route_matches_mapping'])
+
+
+def cohort_summary(tasks):
+    runs = [run for task in tasks for run in task['runs']]
+    matches = [run['requested_configuration_matches'] for run in runs]
+    return {
+        **summarize(tasks),
+        'attempts_matching_requested_configuration': matches.count(True),
+        'attempts_with_different_requested_configuration': matches.count(False),
+        'attempts_with_unknown_requested_configuration': matches.count(None),
+        'attempts_with_unknown_first_message_delivery': sum(
+            (run['launch_receipt'] or {}).get('first_message_sent') is None for run in runs),
+        'native_resume_requests': sum((run['launch_receipt'] or {}).get('continuation') == 'native' for run in runs),
+    }
+
+
+def cohort_report(conn, project, experiment):
+    if 'pilot_arms' not in tables_in(conn):
+        return []
+    tasks = project_tasks(conn, project)
+    arms = []
+    for row in conn.execute('SELECT * FROM pilot_arms WHERE project_id=? AND experiment=? ORDER BY variant',
+                            (project, experiment)):
+        arm = dict(row)
+        arms.append(arm)
+        enrolled = []
+        strata = defaultdict(list)
+        for entry in conn.execute('''SELECT task_id, task_class, planned_profile, created_at AS enrolled_at
+                FROM pilot_enrollments WHERE arm_id=? ORDER BY task_id''', (arm['id'],)):
+            if entry['task_id'] not in tasks:
+                continue
+            task = tasks[entry['task_id']] | dict(entry)
+            enrolled.append(task)
+            for run in task['runs']:
+                run['requested_configuration_matches'] = requested_match(run, task, arm)
+                if run['profile'] is not None and not PROFILE_NAME.fullmatch(run['profile']):
+                    run['profile'] = None
+            profile = task['planned_profile'] if experiment == 'prompt' else None
+            strata[(task['member_id'], task['task_class'], profile)].append(task)
+        arm['tasks'] = enrolled
+        arm['metrics'] = cohort_summary(enrolled)
+        arm['strata'] = [
+            {'member_id': member, 'task_class': kind, 'fixed_profile': profile, 'metrics': cohort_summary(group)}
+            for (member, kind, profile), group in strata.items()
+        ]
+    return arms
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook/registry.sqlite3')))
+    sub = parser.add_subparsers(dest='command', required=True)
+    arm = sub.add_parser('arm', help='Declare an immutable experiment variant')
+    enroll = sub.add_parser('enroll', help='Assign a task before its first run')
+    report = sub.add_parser('report', help='Show declarations and observed run evidence')
+    for command in (arm, enroll, report):
+        command.add_argument('project')
+        command.add_argument('--experiment', choices=EXPERIMENTS, required=True)
+    for command in (arm, enroll):
+        command.add_argument('--variant', choices=VARIANTS, required=True)
+    arm.add_argument('--harness', choices=EFFORTS, required=True)
+    arm.add_argument('--role', choices=ROLES, default='generic')
+    arm.add_argument('--fingerprint-version', type=int, choices=(FINGERPRINT_VERSION,), required=True)
+    arm.add_argument('--prompt-hash', type=digest, required=True)
+    arm.add_argument('--routing-hash', type=digest, required=True)
+    enroll.add_argument('task', type=int)
+    enroll.add_argument('--class', dest='task_class', choices=TASK_CLASSES, required=True)
+    enroll.add_argument('--profile', type=profile_name, required=True)
+    fingerprint = sub.add_parser('fingerprint', help='Compute the Cook instruction and routing fingerprints')
+    fingerprint.add_argument('--config', default=str(ROOT / 'config.json'))
+    fingerprint.add_argument('--harness', choices=EFFORTS, required=True)
+    fingerprint.add_argument('--role', choices=ROLES, default='generic')
+    args = parser.parse_args()
+    if args.command == 'fingerprint':
+        path = Path(args.config).expanduser().resolve(strict=True)
+        config = json.loads(path.read_text())
+        print(json.dumps(fingerprints(config, args.harness, args.role,
+                                      cook_instructions(config, path.parent, args.role))))
+        return
+
+    db = Path(args.db).expanduser().resolve(strict=True)
+    write = args.command != 'report'
+    mode = 'rw' if write else 'ro'
+    with closing(sqlite3.connect(db.as_uri() + '?mode=' + mode, uri=True, timeout=10)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+        project = project_id(conn, args.project)
+        if write:
+            ensure_schema(conn)
+            result = declare_arm(conn, project, args) if args.command == 'arm' else enroll_task(conn, project, args)
+        else:
+            result = {
+                'project': args.project, 'experiment': args.experiment,
+                'arms': cohort_report(conn, project, args.experiment),
+                'rollout_assessment': None,
+                'limitations': LIMITATIONS + [
+                    'Matching requested inputs does not establish exposure, including on native continuation.',
+                    'Use strata and report all exclusions. Arm metrics are descriptive, with incomplete evidence included.',
+                ],
+            }
+        conn.commit()
+        print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, KeyError, ValueError, sqlite3.Error) as error:
+        print(f'ltc-pilot: {error}', file=sys.stderr)
+        sys.exit(1)

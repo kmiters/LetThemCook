@@ -20,6 +20,8 @@ Registry commands return JSON. Project names, checkout paths and assigned Space 
 
 Run launch states (`starting`, `started`, `delivery_failed`, `failed`, and `unknown`) describe a recorded attempt. Use `ltc-status` for live observations. It shows active tasks and their latest runs, plus other runs whose terminals are live or unverified. Use `--all` for complete history, including finished runs and verified closures. Missing terminals or mismatched identities can appear as unknown. Confirm what happened before retrying or cleaning up. Status and the watcher flag a start without a recorded terminal after five minutes.
 
+Use `ltc-metrics` for the historical timing baseline and `ltc-pilot` for prospective cohort measurement. [Paperclip pilot measurement](metrics-baseline.md)
+
 ## Proactive agent instruction maintenance
 
 The shared Chef prompt calls for this review at every Chef startup or return to the project. It also calls for a review after the user accepts substantive work. Do not run the after-acceptance trigger for an instruction-maintenance task. This review checks evidence and does not edit instructions by itself.

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ltc_endpoint import verify_callback
 from ltc_harness import EFFORTS, resolve_route
+from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs
 from ltc_prompt import ROLES, cook_instructions
 from ltc_workspace import check_member_worktree, checked_member_path, member_for_task, member_prompt
 from ltc_registry import connect, cook_reporting_context, ensure_runs, start_run, terminal_name
@@ -88,16 +89,21 @@ def main():
         prompt += '\nLetThemCook directory: ' + str(ROOT)
     session_id = str(uuid4()) if conn is not None and route.harness == 'claude' else None
     harness_cmd = route.command(prompt, claude_session_id=session_id)
+    measured = False
     if conn is not None:
         run_id = start_run(conn, args.task_id, row[0], args.space, target, base,
                            os.environ.get('HC_SESSION') or 'default', args.name, route, session_id, role=args.role)
+        measured = record_inputs(conn, run_id, args.task_id, config, route, args.role,
+                                 cook_prompt, harness_cmd[-1], 'initial')
         if member:
             conn.execute('UPDATE cook_runs SET member_id = ? WHERE id = ?', (member['id'], run_id))
         conn.commit()
 
-    def record(state, terminal=None, detail=None):
+    def record(state, terminal=None, detail=None, first_message=None):
         if conn is not None:
             conn.execute('UPDATE cook_runs SET launch_state = ?, terminal = ?, detail = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', (state, terminal, detail, run_id))
+            if measured and terminal:
+                record_acknowledgment(conn, run_id, first_message)
             conn.commit()
 
     # Local exclude keeps all nested worktrees out of the main project's Git status.
@@ -138,6 +144,8 @@ def main():
     else:
         cmd += ['--no-parent']
     cmd += ['--', *harness_cmd]
+    if measured:
+        record_dispatch(conn, run_id)
     try:
         launched = run(cmd)
     except (subprocess.CalledProcessError, OSError) as error:
@@ -156,7 +164,8 @@ def main():
     first_message = herdr.get('first_message')
     state = 'delivery_failed' if isinstance(first_message, dict) and first_message.get('sent') is False else 'started'
     try:
-        record(state, terminal=herdr['address'], detail=json.dumps(first_message) if first_message is not None else None)
+        record(state, terminal=herdr['address'], detail=json.dumps(first_message) if first_message is not None else None,
+               first_message=first_message)
     except sqlite3.Error as error:
         print(json.dumps({'error': 'registry_update_failed', 'run_id': run_id, 'worktree': str(target), 'herdr': herdr, 'detail': str(error)}), file=sys.stderr)
         return 1

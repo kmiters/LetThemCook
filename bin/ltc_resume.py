@@ -10,6 +10,7 @@ from pathlib import Path
 from ltc_claude_session import confirm_transcript
 from ltc_endpoint import verify_callback
 from ltc_harness import CookRoute, resolve_route
+from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs
 from ltc_prompt import cook_instructions
 from ltc_workspace import member_for_run, member_label_matches, member_prompt
 from ltc_registry import cook_reporting_context, ensure_runs, format_task, get_brief, start_run, terminal_name
@@ -122,13 +123,17 @@ def main():
     ensure_runs(conn)
     new_id = start_run(conn, run['task_id'], run['project_id'], run['space'], worktree,
                        run['base'], run['hc_session'], name, route, session_id, role=role)
+    measured = record_inputs(conn, new_id, run['task_id'], config, route, role,
+                             prompt_base, harness_cmd[-1], 'native' if native else 'fresh')
     conn.execute('UPDATE cook_runs SET resumed_from=? WHERE id=?', (run['id'], new_id))
     if member:
         conn.execute('UPDATE cook_runs SET member_id = ? WHERE id = ?', (member['id'], new_id))
     conn.commit()
 
-    def record(state, terminal=None, detail=None):
+    def record(state, terminal=None, detail=None, first_message=None):
         conn.execute('UPDATE cook_runs SET launch_state = ?, terminal = ?, detail = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', (state, terminal, detail, new_id))
+        if measured and terminal:
+            record_acknowledgment(conn, new_id, first_message)
         conn.commit()
 
     cmd = ['hc', 'run', '--bg', '--no-notify', '--name', name, '--cwd', str(worktree), '--parent', chef,
@@ -140,6 +145,8 @@ def main():
     if member:
         cmd += ['--label', 'ltc.member=' + str(member['id'])]
     cmd += ['--', *harness_cmd]
+    if measured:
+        record_dispatch(conn, new_id)
     try:
         launch = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
     except (OSError, subprocess.CalledProcessError) as error:
@@ -158,7 +165,7 @@ def main():
     first = herdr.get('first_message')
     state = 'delivery_failed' if isinstance(first, dict) and first.get('sent') is False else 'started'
     try:
-        record(state, herdr['address'], json.dumps(first) if first is not None else None)
+        record(state, herdr['address'], json.dumps(first) if first is not None else None, first)
     except sqlite3.Error as error:
         print(json.dumps({'error': 'registry_update_failed', 'run_id': new_id, 'worktree': str(worktree), 'herdr': herdr, 'detail': str(error)}), file=sys.stderr)
         return 1

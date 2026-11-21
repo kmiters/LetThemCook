@@ -9,7 +9,7 @@ import unittest
 from uuid import UUID
 import sqlite3
 
-from chef_fixture import bind_chef, CHEF_GET
+from chef_fixture import bind_chef
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,16 +53,25 @@ Path(os.environ['TEST_ROOT'], 'argv').write_text(json.dumps([Path(sys.argv[0]).n
 """)
         self.executable('hc', """import json, os, subprocess, sys
 from pathlib import Path
-""" + CHEF_GET + """root = Path(os.environ['TEST_ROOT'])
+if sys.argv[1:] == ['get', 'chef']:
+    print(os.environ['TEST_CHEF'])
+    sys.exit(0)
+root = Path(os.environ['TEST_ROOT'])
 if sys.argv[1] == 'get':
     print((root / 'terminal').read_text())
 else:
     assert sys.argv[1] == 'run'
+    if os.environ.get('TEST_INVALID_RECEIPT'):
+        print('invalid response')
+        sys.exit(0)
     separator = sys.argv.index('--')
     argv = sys.argv[1:separator]
     labels = dict(argv[i+1].split('=', 1) for i, arg in enumerate(argv) if arg == '--label')
     subprocess.run(sys.argv[separator+1:], cwd=argv[argv.index('--cwd')+1], check=True)
     terminal = {'address': 'test-' + labels['ltc.run'], 'state': 'finished', 'labels': labels}
+    if 'TEST_FIRST_MESSAGE' in os.environ:
+        terminal['first_message'] = {'sent': json.loads(os.environ['TEST_FIRST_MESSAGE']),
+                                     'detail': 'fixture-message-private'}
     (root / 'terminal').write_text(json.dumps(terminal))
     print(json.dumps(terminal))
 """)
@@ -116,6 +125,78 @@ else:
                 '--task-id', '1', '--name', 'direct', ok=False))
         self.assertEqual(self.call('ltc-db', 'run', 'list'), [])
         self.assertFalse((self.project / '.letthemcook').exists())
+
+    def enroll_pilot_task(self, harness):
+        Path(self.config_path).write_text(json.dumps(self.config))
+        hashes = self.call('ltc-pilot', 'fingerprint', '--config', self.config_path, '--harness', harness)
+        self.call('ltc-pilot', 'arm', 'p', '--experiment', 'prompt', '--variant', 'baseline', '--harness', harness,
+                  '--fingerprint-version', str(hashes['fingerprint_version']),
+                  '--prompt-hash', hashes['prompt_hash'], '--routing-hash', hashes['routing_hash'])
+        self.call('ltc-pilot', 'enroll', 'p', '1', '--experiment', 'prompt', '--variant', 'baseline',
+                  '--class', 'routine', '--profile', 'routine')
+
+    def pilot_arm(self):
+        return self.call('ltc-pilot', 'report', 'p', '--experiment', 'prompt')['arms'][0]
+
+    def test_pilot_records_launch_report_and_changed_resume_through_cli(self):
+        self.enroll_pilot_task('codex')
+        self.env['TEST_FIRST_MESSAGE'] = 'true'
+        launched = self.launch('--harness', 'codex', '--profile', 'routine')
+        argv_prompt = json.loads((self.root / 'argv').read_text())[-1]
+        terminal_file = self.root / 'terminal'
+        terminal = json.loads(terminal_file.read_text())
+        terminal_file.write_text(json.dumps(terminal | {'state': 'live'}))
+        self.env['HC_TERMINAL_ID'] = terminal['address']
+        self.call('ltc-report', '--outcome', 'Decision needed: fixture-report-private',
+                  '--validation', 'fixture-check-private')
+        self.env['HC_TERMINAL_ID'] = 'chef'
+        terminal_file.write_text(json.dumps(terminal))
+
+        self.config['profiles']['routine']['model'] = 'different-model'
+        Path(self.config_path).write_text(json.dumps(self.config))
+        self.env['TEST_FIRST_MESSAGE'] = 'false'
+        self.call('ltc-resume', str(launched['run_id']), '--config', self.config_path)
+        self.call('ltc-db', 'task', 'update', '1', '--status', 'done')
+        arm = self.pilot_arm()
+        task = arm['tasks'][0]
+        first, second = task['runs']
+        self.assertTrue(first['requested_configuration_matches'])
+        self.assertFalse(second['requested_configuration_matches'])
+        self.assertFalse(second['launch_receipt']['route_matches_mapping'])
+        self.assertEqual(first['launch_receipt']['argv_prompt_bytes'], len(argv_prompt.encode('utf-8')))
+        self.assertTrue(first['launch_receipt']['first_message_sent'])
+        self.assertFalse(second['launch_receipt']['first_message_sent'])
+        self.assertIsNone(first['observed_model'])
+        self.assertEqual(second['resumed_from'], first['run_id'])
+        self.assertEqual(second['launch_receipt']['continuation'], 'fresh')
+        self.assertEqual(second['launch_state'], 'delivery_failed')
+        self.assertIsNotNone(task['first_marked_done_at'])
+        self.assertEqual([run['report_count'] for run in task['runs']], [1, 0])
+        self.assertEqual(arm['metrics']['timings']['dispatch_to_herdr_ack']['count'], 2)
+        self.assertEqual(arm['metrics']['timings']['herdr_ack_to_first_report']['count'], 1)
+        self.assertEqual(arm['metrics']['timings']['first_report_to_first_marked_done']['count'], 1)
+        exported = json.dumps(arm)
+        for private in (self.brief, str(self.root), 'fixture-report-private', 'fixture-check-private',
+                        'fixture-message-private', terminal['address']):
+            self.assertNotIn(private, exported)
+
+    def test_pilot_distinguishes_missing_ack_from_unknown_delivery_and_native_resume(self):
+        self.enroll_pilot_task('claude')
+        launched = self.launch('--harness', 'claude', '--profile', 'routine')
+        self.call('ltc-resume', str(launched['run_id']), '--config', self.config_path)
+        self.env['TEST_INVALID_RECEIPT'] = '1'
+        self.launch('malformed-response', '--harness', 'claude', '--profile', 'routine', ok=False)
+        arm = self.pilot_arm()
+        first, native, unknown = arm['tasks'][0]['runs']
+        self.assertIsNotNone(first['launch_receipt']['terminal_acknowledged_at'])
+        self.assertIsNone(first['launch_receipt']['first_message_sent'])
+        self.assertIsNone(native['launch_receipt']['first_message_sent'])
+        self.assertEqual(native['launch_receipt']['continuation'], 'native')
+        self.assertNotIn(launched['claude_session_id'], json.dumps(arm))
+        self.assertEqual(unknown['launch_state'], 'unknown')
+        self.assertIsNotNone(unknown['launch_receipt']['dispatch_requested_at'])
+        self.assertIsNone(unknown['launch_receipt']['terminal_acknowledged_at'])
+        self.assertEqual(arm['metrics']['uncertain_launches'], 1)
 
     def test_dispatch_and_resume_reject_stale_callbacks(self):
         launch = self.launch('first')
