@@ -31,7 +31,9 @@ for (const query of ['', '?renderer=shared']) {
     choose('period','week')
     return results
   })
-  check(JSON.stringify(states).includes('Brak historii'), 'missing history')
+  check(states.some(([model, , price, , status, detail]) => model === '["Claude Code"]'
+    && price === 'Brak wyceny' && status.includes('Niepełne dane') && detail.includes('brak ustalonej sumy')),
+    'absent source has unknown coverage')
   check(JSON.stringify(states).includes('Brak wyceny'), 'unpriced model')
   check(JSON.stringify(states).includes('Częściowa wycena'), 'partial price')
   arms.push(states)
@@ -64,8 +66,12 @@ check(await page.eval(() => {
     day.value = days[i].value
     day.dispatchEvent(new Event('change'))
     const total = document.querySelector('#day-total').textContent
-    return row.cells[0].scope === 'row' && row.cells[0].textContent === day.value &&
-      total.includes(row.cells[1].textContent + ' tokenów · ' + row.cells[2].textContent)
+    const [volume, coverage] = row.cells[1].textContent.split(' · ')
+    const [price, partial, duplicate] = row.cells[2].textContent.split(' · ')
+    const matchesVolume = volume === 'Niepełne dane' ? total.includes('brak ustalonej sumy') :
+      total.startsWith(volume + ' tokenów · ' + price)
+    return row.cells[0].scope === 'row' && row.cells[0].textContent === day.value && matchesVolume &&
+      (!coverage || total.includes(coverage)) && (!partial || total.includes(partial)) && !duplicate
   })
 }), 'daily table vs chart detail')
 await page.eval(() => {

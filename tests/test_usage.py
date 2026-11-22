@@ -81,6 +81,7 @@ class UsageTest(unittest.TestCase):
         path = self.codex / 'history.jsonl'
         self.append(path, line('session_meta', {'id':'child', 'forked_from_id':'parent'}),
                     snap(1000,300,'2026-10-24T21:50:00Z'),
+                    line('event_msg', {'type':'thread_settings_applied', 'thread_id':'child'}),
                     snap(1010,10,'2026-10-24T21:59:59Z'),
                     snap(1010,10,'2026-10-24T22:00:00Z'),
                     snap(1025,15,'2026-10-24T22:00:01Z'),
@@ -91,13 +92,163 @@ class UsageTest(unittest.TestCase):
         self.append(path, snap(512,4,'2026-10-25T23:00:00Z'))
         self.assertEqual(self.index.snapshot()['rows'][-1]['day'], '2026-10-26')
 
+    def test_mixed_codex_copies_from_task_90(self):
+        count = usage(40, 8, 2, 7, 0)
+        meta = line('session_meta', {'id': 'thread-a'})
+        turn = line('turn_context', {'turn_id': 'a', 'model': 'gpt-6.2-sol'})
+        snapshot = line('event_msg', {'type': 'token_count', 'info': {
+            'total_token_usage': count, 'last_token_usage': count}})
+        response = line('token_usage_record', {'response_id': 'r1', 'turn_id': 'a', 'usage': count})
+        rollout, archive = self.codex / 'rollout.jsonl', self.codex / 'archive.jsonl'
+        self.append(rollout, meta, turn, response)
+        self.append(archive, meta, turn, snapshot)
+        result = self.index.snapshot()
+        self.assertEqual(result['rows'][0]['fresh'], 30)
+        self.assertEqual(result['rows'][0]['assumed_write_tokens'], 2)
+        self.assertEqual(result['sources']['Codex']['gaps'], {'2026-10-25': ['mixed_codex']})
+        response['payload']['thread_token_usage'] = count
+        self.append(archive, response)
+        result = self.index.snapshot()
+        self.assertEqual(tuple(result['rows'][0][key] for key in FIELDS), (30, 8, 2, 7, 0))
+        self.assertEqual(result['sources']['Codex']['gaps'], {})
+        self.assertEqual(result['rows'], UsageIndex(self.index.roots).snapshot()['rows'])
+
+    def test_linked_legacy_prefix_and_unpriced_sparse_observation(self):
+        meta = line('session_meta', {'id': 'thread'})
+        path = self.codex / 'legacy.jsonl'
+
+        def snapshot(total, last, hour):
+            return line('event_msg', {'type': 'token_count', 'info': {
+                'total_token_usage': usage(total, 0, 0, total, 0),
+                'last_token_usage': usage(last, 0, 0, last, 0)}}, f'2026-10-25T{hour}:00:00Z')
+
+        self.append(path, meta, line('turn_context', {'turn_id': 'a', 'model': 'gpt-6.2-sol'}),
+                    snapshot(10, 10, '01'), snapshot(35, 4, '02'))
+        self.append(self.codex / 'resumed.jsonl', meta, line('token_usage_record', {
+            'response_id': 'new', 'thread_id': 'thread', 'model': 'gpt-6.2-astra',
+            'usage': usage(12, 0, 0, 12, 0), 'thread_token_usage': usage(47, 0, 0, 47, 0)},
+            '2026-10-25T03:00:00Z'))
+        result = self.index.snapshot()
+        rows = {row['model']: row for row in result['rows']}
+        self.assertEqual({model: row['fresh'] for model, row in rows.items()},
+                         {'Model nieznany': 25, 'gpt-6.2-sol': 10, 'gpt-6.2-astra': 12})
+        self.assertIsNone(rows['Model nieznany']['usd'])
+        self.assertEqual(result['sources']['Codex']['gaps'], {})
+        self.append(self.codex / 'fork.jsonl', line('session_meta', {'id': 'fork', 'forked_from_id': 'thread'}),
+                    meta, snapshot(10, 10, '01'), snapshot(35, 4, '02'))
+        fork = self.index.snapshot()
+        self.assertEqual(fork['rows'], result['rows'])
+        self.assertEqual(fork['sources']['Codex']['gaps'], {'2026-10-25': ['legacy_fork']})
+
+    def test_legacy_overlapping_observations_across_copies(self):
+        meta = line('session_meta', {'id': 'legacy'})
+
+        def snapshot(total, last, hour):
+            return line('event_msg', {'type': 'token_count', 'info': {
+                'total_token_usage': usage(total, 0, 0, total, 0),
+                'last_token_usage': usage(last, 0, 0, last, 0)}}, f'2026-10-25T{hour}:00:00Z')
+
+        a = self.codex / 'a.jsonl'
+        self.append(a, meta, snapshot(10, 10, '01'), snapshot(20, 10, '02'))
+        self.append(self.codex / 'copied-tail.jsonl', meta, snapshot(20, 10, '02'))
+        result = self.index.snapshot()
+        self.assertEqual(result['rows'][0]['fresh'], 20)
+        self.assertEqual(result['sources']['Codex']['gaps'], {})
+        self.append(self.codex / 'sparse.jsonl', meta, snapshot(10, 10, '01'), snapshot(30, 5, '03'))
+        result = self.index.snapshot()
+        self.assertEqual(result['rows'][0]['fresh'], 10)
+        self.assertEqual(result['sources']['Codex']['gaps'], {'2026-10-25': ['snapshot_conflict']})
+
+    def test_claude_task_90_replay_growth_then_conflict(self):
+        def block(key, model, inp, out, stamp=STAMP, **extra):
+            return {'type': 'assistant', 'timestamp': stamp, 'sessionId': 'session',
+                    'message': {'id': key, 'model': model, 'content': SECRET,
+                                'usage': {'input_tokens': inp, 'output_tokens': out}}, **extra}
+
+        a, b = self.claude / 'a.jsonl', self.claude / 'b.jsonl'
+        sonnet, haiku = 'claude-sonnet-5-5', 'claude-haiku-5-5'
+        early = block('m1', sonnet, 25, 2)
+        later = '2026-10-25T01:00:00Z'
+        self.append(a, early, block('m1', sonnet, 25, 9, later), block('m2', haiku, 39, 3, later))
+        self.append(b, early)
+        result = self.index.snapshot()
+        rows = {row['model']: row for row in result['rows']}
+        self.assertEqual((rows[sonnet]['fresh'], rows[sonnet]['output'], rows[sonnet]['usd']), (25, 9, None))
+        self.assertIsNotNone(rows[haiku]['usd'])
+        self.assertEqual(result['sources']['Claude Code']['gaps'], {'2026-10-25': ['stream_incomplete']})
+        self.append(b, block('m1', haiku, 20, 12, later))
+        result = self.index.snapshot()
+        self.assertEqual([(row['model'], row['fresh'], row['output']) for row in result['rows']], [(haiku, 39, 3)])
+        self.assertEqual(result['sources']['Claude Code']['gaps'], {'2026-10-25': ['response_conflict']})
+        self.assertNotIn(SECRET, repr(self.index.files))
+        self.assertEqual(result['rows'], UsageIndex(self.index.roots).snapshot()['rows'])
+        b.unlink()
+        self.assertEqual(len(self.index.snapshot()['rows']), 2)
+
+    def test_claude_conflicting_request_or_cache_and_missing_id(self):
+        def block(key, request='request', ttl='5m'):
+            return {'type': 'assistant', 'timestamp': STAMP, 'sessionId': 'same', 'requestId': request,
+                    'message': {'id': key, 'model': 'claude-sonnet-5-5', 'usage': {
+                        'input_tokens': 2, 'output_tokens': 1, 'cache_creation_input_tokens': 10,
+                        'cache_creation': {f'ephemeral_{ttl}_input_tokens': 10}}}}
+
+        a, b = self.claude / 'a.jsonl', self.claude / 'b.jsonl'
+        self.append(a, block('cache'), block('request'), block(None), block('known', ttl='1h'))
+        self.append(b, block('cache', ttl='1h'), block('request', request='other'), block(None))
+        result = self.index.snapshot()
+        self.assertEqual(result['sources']['Claude Code']['gaps'],
+                         {'2026-10-25': ['missing_identity', 'response_conflict']})
+        (row,) = result['rows']
+        self.assertEqual((row['write'], row['usd']['write'], row['assumed_write_tokens']), (10, .00004, 0))
+
+    def test_codex_unknown_context_and_identity_do_not_create_price(self):
+        path = self.codex / 'unknown.jsonl'
+        self.append(path, line('session_meta', {'id': 'one'}),
+                    line('turn_context', {'turn_id': 'unrelated', 'model': 'gpt-6.2-sol'}),
+                    self.response('m1'), self.response(None))
+        result = self.index.snapshot()
+        (row,) = result['rows']
+        self.assertEqual((row['model'], row['fresh'], row['usd']), ('Model nieznany', 38, None))
+        self.assertEqual(result['sources']['Codex']['gaps'], {'2026-10-25': ['missing_identity']})
+
+    def test_claude_progression_across_files_requires_shared_request(self):
+        path, tail = self.claude / 'original.jsonl', self.claude / 'tail.jsonl'
+        initial = {'type': 'assistant', 'timestamp': STAMP, 'sessionId': 'one',
+                   'message': {'id': 'm1', 'model': 'claude-sonnet-5-5',
+                               'usage': {'input_tokens': 25, 'output_tokens': 2}}}
+        later = dict(initial, timestamp='2026-10-25T01:00:00Z',
+                     message=dict(initial['message'], usage={'input_tokens': 25, 'output_tokens': 9}))
+        self.append(path, initial)
+        self.append(tail, later)
+        result = self.index.snapshot()
+        self.assertEqual(result['rows'], [])
+        self.assertEqual(result['sources']['Claude Code']['gaps'], {'2026-10-25': ['response_conflict']})
+        for file, row in [(path, initial), (tail, later)]:
+            file.write_text(json.dumps(dict(row, requestId='same')) + '\n')
+        result = self.index.snapshot()
+        self.assertEqual(result['rows'][0]['output'], 9)
+        self.assertEqual(result['sources']['Claude Code']['gaps'], {'2026-10-25': ['stream_incomplete']})
+
+    def test_reported_zero_and_missing_counters_are_distinct(self):
+        path = self.claude / 'partial.jsonl'
+        row = {'type': 'assistant', 'timestamp': STAMP, 'message': {
+            'id': 'zero', 'model': 'claude-sonnet-5-5', 'usage': {'input_tokens': 0, 'output_tokens': 0}}}
+        self.append(path, row)
+        row['message'].update(id='partial', usage={'input_tokens': 0})
+        self.append(path, row)
+        result = self.index.snapshot()
+        self.assertEqual(result['rows'][0]['usd'], dict.fromkeys(('fresh', 'read', 'write', 'output'), 0))
+        self.assertEqual(result['sources']['Claude Code']['gaps'], {'2026-10-25': ['invalid_record']})
+
     def test_partial_append_resume_rotation_and_disappearance(self):
         path = self.codex / 'tail.jsonl'
         self.append(path, self.response('a'))
         with path.open('ab') as f:
             partial = json.dumps(self.response('b')).encode()
             f.write(partial[:30])
-        self.assertEqual(self.index.snapshot()['rows'][0]['output'], 8)
+        pending = self.index.snapshot()
+        self.assertEqual(pending['rows'][0]['output'], 8)
+        self.assertEqual(pending['sources']['Codex']['undated_gaps'], ['pending_tail'])
         with patch('ltc_usage.FileState.parse', side_effect=AssertionError('reread')):
             self.assertEqual(self.index.snapshot()['rows'][0]['output'], 8)
         with path.open('ab') as f:
@@ -105,6 +256,7 @@ class UsageTest(unittest.TestCase):
         snapshot = self.index.snapshot()
         self.assertEqual(snapshot['rows'][0]['output'],16)
         self.assertEqual(snapshot['sources']['Codex']['skipped'],1)
+        self.assertEqual(snapshot['sources']['Codex']['undated_gaps'], ['invalid_record'])
         self.assertEqual(snapshot['rows'],UsageIndex(self.index.roots).snapshot()['rows'])
         path.rename(self.codex / 'rotated.jsonl')
         self.append(path, self.response('b'),self.response('c'))

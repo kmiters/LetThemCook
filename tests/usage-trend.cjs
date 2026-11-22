@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const {shift, shiftMonths, periodBounds, periodSummary, periodSum, zero, add, cost, partiallyPriced} = require('../usage/usage.js');
+const {shift, shiftMonths, periodBounds, periodSummary, periodSum, zero, cost, partiallyPriced, missingVolume} = require('../usage/usage.js');
 
 assert.deepEqual(periodBounds('2026-10-26','day'), ['2026-10-26','2026-10-26']);
 assert.deepEqual(periodBounds('2026-10-26','week'), ['2026-10-20','2026-10-26']);
@@ -42,4 +42,13 @@ assert.equal(total.fresh, 100);
 assert.equal(total.output, 20);
 assert.equal(cost(total), .25);
 assert.equal(partiallyPriced(total), true);
-console.log('Period checks passed (calendar boundaries, zero, missing history, partial and absent pricing, date arithmetic).');
+const gap = {...zero(), coverage_gap:true};
+assert.equal(missingVolume(gap), true);
+assert.equal(cost(gap), null);
+assert.equal(cost({...zero(), unpriced_observations:1}), null);
+const partialCoverage = periodSum(new Map([['2026-10-25', priced], ['2026-10-26', gap]]),
+                                  '2026-10-25', '2026-10-26');
+assert.equal(cost(partialCoverage), .25);
+assert.equal(partialCoverage.coverage_gap, true);
+assert.equal(missingVolume(partialCoverage), false);
+console.log('Period checks passed (calendar boundaries, missing coverage, zero, partial and absent pricing).');
