@@ -156,7 +156,6 @@ emit('turn.completed')
     def test_existing_registry_defaults_off_and_legacy_contracts_are_unchanged(self):
         self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name LIKE 'cook_review_%'"), [])
         self.assertEqual(self.run_json('ltc-db', 'project', 'review', 'app')['mode'], 'off')
-        self.assertNotEqual(self.command('ltc-cook', 'app', '1', '--role', 'reviewer').returncode, 0)
         self.start_cook()
         self.assertNotIn('--source-tree', (self.root / 'launch-argv').read_text())
         report = self.report()
@@ -167,6 +166,21 @@ emit('turn.completed')
         self.assertEqual(self.reviewer_calls(), [])
         self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name LIKE 'cook_review_%'"), [])
         self.assertEqual(self.authorize(report['report_id']).returncode, 0)
+
+    def test_reviewer_cook_reports_findings_without_creating_an_independent_review(self):
+        self.set_mode('required')
+        code, launch = self.cook('1', '--role', 'reviewer')
+        self.assertEqual(code, 0, launch)
+        self.assertEqual(launch['role'], 'reviewer')
+        self.cook_env = self.env | {'HC_TERMINAL_ID': 't1'}
+        self.worktree = self.tree()
+        self.acknowledge(launch['launch']['delivery'])
+        tree = subprocess.check_output([self.git, '-C', self.worktree, 'write-tree'], text=True).strip()
+        self.assertIn('implementation Cook run', self.report(tree, ok=False))
+        report = self.run_json('ltc-report', '--outcome', 'Review findings', '--validation', 'Inspected the diff',
+                               env=self.cook_env, cwd=self.worktree)
+        self.assertEqual(self.review(report['report_id'])['state'], 'snapshot_missing')
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name='cook_review_attempts'"), [])
 
     def test_required_review_via_chef_tool_uses_verified_tree_and_current_profile(self):
         self.fake_reviewer()

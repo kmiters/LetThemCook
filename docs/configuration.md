@@ -95,9 +95,9 @@ The harness's instruction hierarchy and tool permissions still apply. Project an
 
 New Chef tabs load [prompts/chef.md](../prompts/chef.md) by default. For Cooks, `ltc-cook --config PATH` and `ltc --config PATH` select a JSON file. Its `prompts.cook` path is relative to that file. `ltc-resume --config PATH` likewise selects the current Cook prompt and supplies the profile mapping for historical runs. Changes take effect at launch.
 
-The optional `--role` flag selects instructions independently of the profile and harness. Use `designer` when success depends on the user's path, layout or interactions. Use `developer` for implementation, diagnosis or tests. Use `generic` (the default) for other work. Generic receives the configured Cook base and shared rules. A specialist also receives its role file.
+The optional `--role` flag selects instructions independently of the profile and harness. Use `designer` when success depends on the user's path, layout or interactions. Use `developer` for implementation, diagnosis or tests. Use `reviewer` to inspect assigned changes, run focused checks and report findings to the Chef. Use `generic` (the default) for other work. Generic receives the configured Cook base and shared rules. A specialist also receives its role file. A reviewer Cook uses the standard Cook tool permissions for its harness.
 
-Existing configs can use either shipped role file without changes. To replace one, set `prompts.roles.designer` or `prompts.roles.developer` to a path relative to the config. Supply the same `--config PATH` on resume to reuse custom instructions.
+Existing configs can use the shipped role files without changes. To replace one, set `prompts.roles.designer`, `prompts.roles.developer` or `prompts.roles.reviewer` to a path relative to the config. Resume uses the recorded role. Supply the same `--config PATH` on resume to reuse custom instructions.
 
 ### Roll out shared rules to existing projects
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from ltc_registry import BRIEF_FIELDS, cleanup_report_condition, format_task, has_reports
 
-ROLES = ('generic', 'designer', 'developer')
+ROLES = ('generic', 'designer', 'developer', 'reviewer')
 PROMPTS = Path(__file__).resolve().parent.parent / 'prompts'
 SHORT = PROMPTS / 'short-v1'
 

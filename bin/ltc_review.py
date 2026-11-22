@@ -19,7 +19,7 @@ from ltc_finalization import ancestor, exact_oid, managed_identity, oid
 from ltc_harness import toml_value
 from ltc_launch import task_lock
 from ltc_registry import cleanup_report_condition, format_task, get_brief, has_reports
-from ltc_review_records import ensure_attempts, latest_attempt, policy, reviewer_route, submitted_tree
+from ltc_review_records import SOURCE_ROLES, ensure_attempts, latest_attempt, policy, reviewer_route, submitted_tree
 from ltc_worktree import git, verify_managed_tree
 
 
@@ -50,7 +50,7 @@ SCHEMA = {
 
 
 def verify_source(conn, run, tree):
-    if run.get('role', 'generic') not in ('generic', 'designer', 'developer') or is_closed(conn, run['id']):
+    if run.get('role', 'generic') not in SOURCE_ROLES or is_closed(conn, run['id']):
         raise ValueError('Review requires an open implementation Cook run')
     checkout = select_checkout(conn, run)
     identity = managed_identity(conn, run, checkout)
@@ -307,7 +307,7 @@ def review(db, project, report_id, *, status=False, retry=False):
                 phase = 'Git snapshot verification'
                 checkout = verify_source(conn, run, tree)
                 diff = capture_diff(checkout, run['base'], tree)
-                instructions = (ROOT / 'prompts/cook-reviewer.md').read_text(encoding='utf-8')
+                instructions = (ROOT / 'prompts/independent-reviewer.md').read_text(encoding='utf-8')
                 evidence = evidence_payload(conn, run, report, tree, diff)
                 digest = sha256((instructions + '\0' + evidence).encode()).hexdigest()
                 with conn:

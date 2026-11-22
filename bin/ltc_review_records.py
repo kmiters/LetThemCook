@@ -10,6 +10,7 @@ HARNESSES = ('codex', 'claude')
 DEFAULT_PROFILE = 'routine'
 DEFAULT_HARNESS = 'claude'
 CONFIG = Path(__file__).resolve().parent.parent / 'config.json'
+SOURCE_ROLES = ('generic', 'designer', 'developer')
 
 
 def reviewer_route(profile, harness):

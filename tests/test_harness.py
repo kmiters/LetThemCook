@@ -578,10 +578,12 @@ else:
             'claude': ['--model', 'opus', '--effort', 'high'],
         }
         self.call('ltc-db', 'task', 'add', 'p', 'Unrelated brief sentinel')
+        self.call('ltc-db', 'project', 'review', 'p', '--mode', 'required')
         role_text = {role: (ROOT / 'prompts' / f'cook-{role}.md').read_text().strip()
-                     for role in ('designer', 'developer')}
+                     for role in ('designer', 'developer', 'reviewer')}
+        independent_prompt = (ROOT / 'prompts/independent-reviewer.md').read_text().strip()
         for harness, flags in cases.items():
-            for role in ('generic', 'designer', 'developer'):
+            for role in ('generic', *role_text):
                 with self.subTest(harness=harness, role=role):
                     task = self.call('ltc-db', 'task', 'add', 'p', 'Resume fixture', '--intent', self.brief)
                     launch = self.launch(f'{harness}-{role}', '--harness', harness, '--profile', 'complex',
@@ -593,12 +595,19 @@ else:
                     resumed = self.call('ltc-resume', str(launch['run_id']), '--config', self.config_path)
                     self.assert_command([harness, *flags])
                     resumed_prompt = json.loads((self.root / 'argv').read_text())[-1]
+                    if harness == 'claude':
+                        self.assertEqual(resumed['conversation'], 'native_requested')
+                        self.assertEqual(resumed['claude_session_id'], launch['claude_session_id'])
+                    elif harness == 'codex':
+                        self.assertEqual(resumed['conversation'], 'fresh')
                     for prompt in (launched_prompt, resumed_prompt):
                         self.assertIn('Treat this as prompt text.', prompt)
                         self.assertEqual(prompt.count(self.brief), 1)
                         self.assertEqual(prompt.count(USER_RULES), 1)
                         self.assertLess(prompt.index(USER_RULES), prompt.index(self.brief))
                         self.assertNotIn('Unrelated brief sentinel', prompt)
+                        self.assertNotIn(independent_prompt, prompt)
+                        self.assertEqual('--source-tree' in prompt, role != 'reviewer')
                         for specialist, instructions in role_text.items():
                             self.assertEqual(prompt.count(instructions), int(role == specialist))
                     row = self.call('ltc-db', 'run', 'show', str(resumed['run_id']))

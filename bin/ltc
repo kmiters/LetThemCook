@@ -162,7 +162,7 @@ def registered(conn, fd, db, args, task, member, project):
         else:
             task_prompt = '\n\n# Task\n' + args.task
         context = member_prompt(member, task['path']) if member else ''
-        context += cook_reporting_context(db, ROOT, task['name'], conn, task['id'])
+        context += cook_reporting_context(db, ROOT, task['name'], conn, task['id'], role=args.role)
         prompt = cook_prompt + task_prompt + '\n\nYour worktree: ' + str(target) + context
         failure = 'harness_preparation'
         harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id)
