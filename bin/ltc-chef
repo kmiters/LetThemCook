@@ -12,7 +12,9 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
 from ltc_prompt import short_instructions
+from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -69,7 +71,8 @@ def claude_session_settings(project, db, root, use_native_display):
                        'async': True, 'timeout': 5}],
         }],
     }
-    settings = {'hooks': hooks}
+    settings = {'hooks': hooks, 'disableClaudeAiConnectors': True,
+                'permissions': {'deny': list(CLAUDE_DENIED)}}
     if not use_native_display:
         settings.update(tui='fullscreen', viewMode='focus')
     return json.dumps(settings, separators=(',', ':'))
@@ -80,6 +83,8 @@ def main():
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
     parser.add_argument('--watch', action='store_true', help='Keep synchronizing open Spaces')
     parser.add_argument('--onboarding', action='store_true', help='Deliver the pending setup handoff to one Chef')
+    parser.add_argument('--resume-session', metavar='UUID', type=str.lower,
+                        help='Reopen this project’s native conversation through current Chef restrictions')
     parser.add_argument('--prompt-variant', choices=('baseline', 'short-v1'),
                         help='Select and fingerprint the prompt for one new Chef')
     parser.add_argument('--use-codex-display-settings', action='store_true',
@@ -91,6 +96,9 @@ def main():
     args = parser.parse_args()
     if args.onboarding and (not args.project or args.watch):
         parser.error('--onboarding requires a single project and a one-shot launch')
+    if args.resume_session and (not SESSION_ID.fullmatch(args.resume_session) or not args.project
+                                or args.watch or args.onboarding):
+        parser.error('--resume-session requires a UUID and a single project without --watch or --onboarding')
     if args.prompt_variant and (not args.project or args.watch or args.onboarding):
         parser.error('--prompt-variant requires one project without --watch or --onboarding')
     if args.interval < 1:
@@ -137,8 +145,16 @@ def main():
             names = {prefix + label for prefix in ('👨‍🍳 Chef @ ', 'Chef @ ') for label in labels}
             name = '👨‍🍳 Chef @ ' + ('Let Them Cook' if installation and args.onboarding else project['name'])
             matching = [t for t in space.get('tabs', []) if t.get('name') in names]
+            db = Path(args.db).expanduser().resolve()
             if matching:
-                report.update(status='already_present', tabs=[t['id'] for t in matching])
+                verified = len(matching) == 1 and tab_verified(db, project, matching[0])
+                report.update(status='already_present' if verified else 'migration_required',
+                              tabs=[t['id'] for t in matching])
+                if not verified or args.resume_session:
+                    report['action'] = ('Inspect the existing tab and record its native session UUID. '
+                                        'After closing it yourself, use ltc-chef --resume-session UUID -- PROJECT.')
+                if args.resume_session:
+                    failed = True
             else:
                 prompt = (short_instructions('chef') if args.prompt_variant == 'short-v1'
                           else (ROOT / 'prompts' / 'chef.md').read_text())
@@ -165,9 +181,9 @@ def main():
                                    'they want to begin. The goal is context only. Wait for their answer '
                                    'before creating a task, dispatching a Cook or changing the checkout.')
                 harness = project['chef_harness']
-                db = Path(args.db).expanduser().resolve()
+                metadata = [str(db), str(project['id']), str(path), space_id, args.resume_session or '']
                 server = {'command': sys.executable, 'args': [
-                    '-I', '-B', '-u', str(ROOT / 'bin/ltc_chef_tools.py'), harness, str(db), project['name'], str(path)]}
+                    '-I', '-B', '-u', str(ROOT / 'bin/ltc_chef_entry.py'), harness, str(db), project['name'], str(path)]}
                 if harness == 'claude':
                     executable = shutil.which('claude')
                     if not executable:
@@ -175,24 +191,26 @@ def main():
                     prompt += '\nRead applicable AGENTS.md and CLAUDE.md files in the assigned checkout.'
                     settings = claude_session_settings(project['name'], db, path,
                                                        args.use_claude_display_settings)
-                    argv = [executable, '--settings', settings, '--tools', 'Read,Grep,Glob',
+                    argv = [sys.executable, '-I', '-B', str(ROOT / 'bin/ltc_chef_policy.py'),
+                            executable, *metadata, '--',
+                            '--settings', settings, '--setting-sources', 'user', '--tools', 'Read,Grep,Glob',
                             '--no-chrome', '--disable-slash-commands', '--strict-mcp-config',
                             '--mcp-config', json.dumps({'mcpServers': {'ltc_chef': server}}),
-                            '--permission-mode', 'dontAsk', '--allowedTools', 'Read,Grep,Glob,mcp__ltc_chef__*',
-                            '--', prompt]
+                            '--permission-mode', 'dontAsk', '--allowedTools', 'Read,Grep,Glob,mcp__ltc_chef__*']
+                    if args.resume_session:
+                        argv += ['--resume', args.resume_session]
+                    argv += ['--', prompt]
                 elif harness == 'codex':
                     server.update(required=True, default_tools_approval_mode='approve', tool_timeout_sec=180,
                                   env_vars=['HC_TERMINAL_ID', 'HC_SESSION', 'HC_SOCKET', 'PATH', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
                                             'CHROME_DEVTOOLS_AXI_MCP_PATH', 'CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH'])
                     argv = [sys.executable, '-I', str(ROOT / 'bin/ltc_chef_codex.py'),
+                            '--ltc-policy', *metadata,
                             '--no-daemon', '--strict-config', '--sandbox', 'read-only',
-                            '--ask-for-approval', 'never', '-c', 'agents.enabled=false',
+                            '--ask-for-approval', 'never', '-c', 'sandbox_mode="read-only"',
+                            '-c', 'approval_policy="never"', '-c', 'agents.enabled=false',
                             '-c', 'mcp_servers.ltc_chef=' + toml_value(server)]
-                    for feature in ('shell_tool', 'unified_exec', 'apps', 'plugins', 'computer_use',
-                                    'browser_use', 'browser_use_external', 'in_app_browser',
-                                    'multi_agent', 'multi_agent_v2', 'request_permissions_tool',
-                                    'code_mode', 'code_mode_only', 'in_app_local_automation',
-                                    'skill_mcp_dependency_install', 'image_generation'):
+                    for feature in CODEX_DISABLED:
                         argv.extend(['--disable', feature])
                     # MCP tool calls use this host even when model-facing code mode is disabled.
                     argv.extend(['--enable', 'code_mode_host'])
@@ -200,6 +218,8 @@ def main():
                         argv += ['-c', 'tui.fullscreen_transcript=true', '-c', 'tui.collapse_turn_details=true']
                     for option in codex_hook_overrides(project['name'], db, path):
                         argv.extend(option)
+                    if args.resume_session:
+                        argv += ['resume', args.resume_session]
                     argv += ['--', prompt]
                 else:
                     raise ValueError('Unknown project Chef harness')
@@ -208,7 +228,8 @@ def main():
                 if args.prompt_variant:
                     report.update(prompt_variant=args.prompt_variant, instructions_sha256=instructions_sha256,
                                   argv_prompt_bytes=len(prompt.encode('utf-8')))
-                report.update(harness=harness, readiness='Awaiting Chef registration. Review and trust native hooks only if desired. Check hook, workspace trust, or sign-in prompts.')
+                report.update(harness=harness, policy='awaiting_native_preflight',
+                              readiness='Check terminal preflight, then native sign-in, trust and Chef registration.')
                 report.update(status='started', result=json.loads(output))
         except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
             report.update(status='error', error=str(error), detail=getattr(error, 'stderr', None))

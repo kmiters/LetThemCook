@@ -146,7 +146,7 @@ class OnboardingTest(unittest.TestCase):
             if harness == 'codex':
                 self.assertEqual(Path(argv[2]).name, 'ltc_chef_codex.py')
             else:
-                self.assertEqual(Path(argv[0]).name, harness)
+                self.assertEqual(Path(argv[4]).name, harness)
             self.assertNotIn('--task', launch)
             self.assertEqual(argv[-2], '--')
             return argv[-1]
@@ -180,7 +180,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(len(self.call('ltc-db', 'project', 'list')), 2)
         self.assertEqual(self.call('ltc-db', 'task', 'list'), [])
         self.assertEqual(self.call('ltc-db', 'run', 'list'), [])
-        self.assertEqual(self.call('ltc-chef', 'LetThemCook')[0]['status'], 'already_present')
+        self.assertEqual(self.call('ltc-chef', 'LetThemCook')[0]['status'], 'migration_required')
         self.assertNotIn('messages', self.core.read_text())
 
     def test_codex_conversation(self):

@@ -137,7 +137,7 @@ else:
         prompt = json.loads(args[args.index('--argv') + 1])[-1]
         for name in (*NAMES, '--member', '--harness', 'registry.sqlite'):
             self.assertIn(name, prompt)
-        self.assertEqual(self.cli('ltc-chef', 'group')[0]['status'], 'already_present')
+        self.assertEqual(self.cli('ltc-chef', 'group')[0]['status'], 'migration_required')
         self.assertFalse((self.workspace / '.git').exists())
         self.cli('ltc-db', 'project', 'add', 'duplicate', self.workspace / NAMES[0], ok=False)
         self.cli('ltc-db', 'project', 'update', 'group', '--path', self.workspace / NAMES[0], ok=False)

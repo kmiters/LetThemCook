@@ -70,10 +70,35 @@ else:
             self.assertEqual(args[args.index('--space') + 1], 'sp1')
             self.assertEqual(args[args.index('--folder') + 1], str(project.resolve()))
             second = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
-            self.assertEqual(json.loads(second.stdout)[0]['status'], 'already_present')
+            self.assertEqual(json.loads(second.stdout)[0]['status'], 'migration_required')
+            terminal = {'address': 'chef-fixture', 'cwd': str(project), 'created_ms': 1, 'state': 'live'}
+            (root / 'tabs').write_text(json.dumps([{'id': 'tab1', 'name': '👨‍🍳 Chef @ app',
+                                                   'terminals': [{'terminal': 'chef-fixture'}]}]))
+            hc = root / 'hc'
+            hc.write_text('#!/usr/bin/env python3\nimport os\nprint(os.environ["FAKE_TERMINAL"])\n')
+            hc.chmod(0o755)
+            verified_env = dict(env, HC_TERMINAL_ID='chef-fixture', FAKE_TERMINAL=json.dumps(terminal))
+            subprocess.run(['python3', '-c',
+                            'from ltc_chef_policy import Path, record; import sys; '
+                            'record(Path(sys.argv[1]), 1, Path(sys.argv[2]), "sp1", "codex", None)',
+                            str(db.resolve()), str(project.resolve())],
+                           env=dict(verified_env, PYTHONPATH=str(ROOT / 'bin'), PYTHONDONTWRITEBYTECODE='1'),
+                           check=True)
+            current, = json.loads(subprocess.check_output(cmd, env=verified_env))
+            self.assertEqual(current['status'], 'already_present')
+            terminal['created_ms'] = 2
+            reused, = json.loads(subprocess.check_output(cmd, env=dict(verified_env, FAKE_TERMINAL=json.dumps(terminal))))
+            self.assertEqual(reused['status'], 'migration_required')
+            resume = '619b8d99-b05b-4b04-9740-927fff06c91d'
+            still_open = subprocess.run(cmd + ['--resume-session', resume, 'app'], env=verified_env,
+                                        text=True, capture_output=True)
+            self.assertEqual(still_open.returncode, 1)
+            self.assertIn('--resume-session UUID', json.loads(still_open.stdout)[0]['action'])
             (root / 'tabs').write_text(json.dumps([{'id': 'legacy', 'name': 'Chef @ app'}]))
             legacy = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
-            self.assertEqual(json.loads(legacy.stdout)[0], {'project': 'app', 'space': 'sp1', 'status': 'already_present', 'tabs': ['legacy']})
+            migration, = json.loads(legacy.stdout)
+            self.assertEqual((migration['status'], migration['tabs']), ('migration_required', ['legacy']))
+            self.assertIn('--resume-session UUID', migration['action'])
             (root / 'tabs').write_text('[]')
             subprocess.run(cmd + ['--use-codex-display-settings', 'app'], env=env, check=True, capture_output=True)
             args = json.loads((root / 'args').read_text())
@@ -85,7 +110,7 @@ else:
             # Persist the preference while Codex is live. Sync must leave its tab alone.
             registry = [str(ROOT / 'bin/ltc-db'), '--db', str(db)]
             subprocess.run(registry + ['project', 'update', 'app', '--chef-harness', 'claude'], check=True, capture_output=True)
-            self.assertEqual(json.loads(subprocess.check_output(cmd, env=env))[0]['status'], 'already_present')
+            self.assertEqual(json.loads(subprocess.check_output(cmd, env=env))[0]['status'], 'migration_required')
             (root / 'claude').symlink_to('/usr/bin/false')
             (root / 'tabs').write_text('[]')
             (root / 'args').unlink()
@@ -97,8 +122,8 @@ else:
                     time.sleep(.05)
                 args = json.loads((root / 'args').read_text())
                 argv = json.loads(args[args.index('--argv') + 1])
-                self.assertEqual(argv[0], str(root / 'claude'))
-                settings = json.loads(argv[2])
+                self.assertEqual(argv[4], str(root / 'claude'))
+                settings = json.loads(argv[argv.index('--settings') + 1])
                 self.assertEqual(settings['tui'], 'fullscreen')
                 self.assertEqual(settings['viewMode'], 'focus')
                 self.assertEqual(settings['hooks']['SessionStart'][0]['matcher'], 'startup|resume')
@@ -121,13 +146,13 @@ else:
             finally:
                 watcher.terminate()
                 watcher.communicate(timeout=5)
-            self.assertEqual(json.loads(subprocess.check_output(cmd, env=env))[0]['status'], 'already_present')
+            self.assertEqual(json.loads(subprocess.check_output(cmd, env=env))[0]['status'], 'migration_required')
 
             (root / 'tabs').write_text('[]')
             subprocess.run(cmd + ['--use-claude-display-settings', 'app'], env=env, check=True, capture_output=True)
             args = json.loads((root / 'args').read_text())
             argv = json.loads(args[args.index('--argv') + 1])
-            settings = json.loads(argv[2])
+            settings = json.loads(argv[argv.index('--settings') + 1])
             self.assertNotIn('tui', settings)
             self.assertNotIn('viewMode', settings)
             self.assertIn('SessionStart', settings['hooks'])
@@ -149,7 +174,7 @@ else:
             self.assertIn('Project name: app', short_argv[-1])
             guide = (ROOT / 'prompts/short-v1/events.md').read_bytes()
             self.assertIn(sha256(guide).hexdigest(), short_argv[-1])
-            self.assertEqual(json.loads(subprocess.check_output(variant, env=env))[0]['status'], 'already_present')
+            self.assertEqual(json.loads(subprocess.check_output(variant, env=env))[0]['status'], 'migration_required')
 
     def test_old_database_is_migrated(self):
         import sqlite3

@@ -11,7 +11,15 @@ bin/ltc-db project update my-app --chef-harness claude
 bin/ltc-chef my-app
 ```
 
-Run `bin/ltc-chef` to sync all registered projects, or `bin/ltc-chef my-app` for one. Existing Chef tabs are reused by name, including the legacy name. Harness changes apply only when a fresh tab is created. If a stopped tab remains, inspect it before closing it and retrying.
+Run `bin/ltc-chef` to sync all registered projects, or `bin/ltc-chef my-app` for one. Sync reuses an existing Chef tab after matching its live terminal and current policy receipt. The legacy tab name is recognized. A missing or outdated receipt, a stopped terminal, or a harness change yields `migration_required`. Sync leaves the tab and its history in place. A newly created tab reports `awaiting_native_preflight` until its terminal verifies the profile.
+
+To migrate a conversation, identify its native session UUID in Codex or Claude Code and close its old tab after saving any pending work. Keep the project configured for the conversation's original harness. Start the conversation through the current Chef launcher:
+
+```sh
+bin/ltc-chef --resume-session UUID -- my-app
+```
+
+The launcher checks that the stored session belongs to the registered checkout and reapplies the current profile before native resume. The original conversation remains in native history. When changing harnesses, start a fresh Chef with `bin/ltc-chef my-app`; the earlier transcript remains available in its original CLI. A blocked preflight prints the reason in the terminal. Check that terminal before retrying.
 
 For ongoing Space synchronization, run `bin/ltc-chef --watch` in a persistent terminal. It runs the same sync every 15 seconds. Use `--interval SECONDS` to change the cadence. Restart it if it exits. This loop discovers open Spaces and checks for Chef tabs. Use the [project watcher](operations.md#cook-watcher) for Cook supervision.
 
@@ -27,18 +35,30 @@ Claude Code receives hook definitions and display defaults through per-launch `-
 
 ### Chef permissions
 
-A fresh Chef tab uses the project-bound `ltc_chef` MCP server. The Chef calls `bind` and `status`, creates a task with `task_add`, and sends its ID to `dispatch`. The server runs the installation’s registered-task launcher, which creates the worktree and starts the Cook with its configured permissions. The Chef can read files, review diffs, verify a board or task link with `board`, track reports, manage reviews and send follow-ups. After explicit user acceptance, it authorizes the exact commit and local integration through the Cook, then verifies the result with `check`. Project build and test commands run in the Cook worktree.
+A guarded Chef tab uses the project-bound `ltc_chef` MCP server. The Chef calls `bind` and `status`, creates a task with `task_add`, and sends its ID to `dispatch`. The server runs the installation’s registered-task launcher, which creates the worktree and starts the Cook with its configured permissions. The Chef can read files, review diffs, verify a board or task link with `board`, track reports, manage reviews and send follow-ups. After explicit user acceptance, it authorizes the exact commit and local integration through the Cook, then verifies the result with `check`. The same role boundary applies to the Boss when acting as LetThemCook's Chef.
 
 | Chef harness | Per-session enforcement |
 | --- | --- |
-| Codex | The launcher selects the read-only sandbox and `never` escalation. It disables the model’s shell tools, apps, plugins, computer use and native subagents. In the actual terminal, a preflight inventories configured MCP servers and disables each other server. It checks the resulting inventory before starting Codex. It also inspects ancestor project config files for servers that may become active after workspace trust. A project server missing from the active inventory, an unreadable inventory, a conflicting `ltc_chef` definition, unsupported restriction or required server startup failure blocks normal operation. Reading project TOML requires Python 3.11+. |
-| Claude Code | The built-in tool list is `Read,Grep,Glob`. Strict MCP configuration selects the LTC server. Chrome integration and slash-command skills are disabled. `dontAsk` denies calls that would require permission. If the server is unavailable, the Chef can still read and report the blocker. |
+| Codex | The launcher selects a read-only sandbox and `never` escalation. It disables shell tools, apps, plugins, computer use and native subagents. Before startup or managed resume it verifies the exclusive MCP inventory, effective feature overrides, and sandbox and approval mode through a local app-server probe. It also inspects ancestor project config for servers that may become active after workspace trust. A project server missing from the active inventory, an unreadable inventory, a conflicting `ltc_chef` definition, unsupported restriction or unavailable required server blocks normal operation. Reading project TOML requires Python 3.11+. |
+| Claude Code | The built-in tool list is `Read,Grep,Glob`. User and managed settings still apply. The launch disables project and local settings, Claude.ai connectors, Chrome integration and slash-command skills. It sets explicit deny rules for editing, execution and delegation tools. Before startup or managed resume it checks effective `dontAsk`, the deny rules, connector settings and the exclusive connected Chef MCP through Claude's stream-json control interface. |
 
 Routine supervision calls are preapproved for the LTC server in this launch. Native sign-in, workspace trust, hook review and administrator policy still apply. Host-side supervision can write registry records, Git worktree metadata and review snapshots at the destinations chosen by the LTC helpers. The Chef selects a named operation and its validated fields. The server verifies the registry, project and live Chef binding. It accepts task and run IDs only from that project. A missing tool or failed identity check has no shell fallback. The user’s acceptance and separate authorization for destructive or external actions remain workflow decisions.
 
 These controls govern tools available to the launched model. The LTC server scopes task and run access and checks paths for its own reads. Claude’s native `Read` can read host-readable files outside the assigned project. The operator’s interactive `!` shell launched a child process and wrote to the fixture repository in both tested CLIs with Chef launch restrictions in place. The separate Codex diagnostic sandbox with `sandbox_mode="read-only"` blocked writes by a shell and its child on macOS.
 
-The controls rely on the installed CLI, Git configuration, LTC helpers, Herdr and already trusted hooks. Anyone who can change the host configuration, run another CLI or replace these programs has the host account’s access. The launch cannot retrofit an existing tab or a conversation resumed outside LTC. After changing harness versions, managed policies or tool sources, verify the effective tools in a fresh tab. A Chef can still put code in conversation text or a task brief. The Chef instructions require it to describe the change and let the Cook author it.
+The controls rely on the installed CLI, Git configuration, LTC helpers, Herdr and host administration. The operator controls native shell modes, settings changes and conversations opened outside the launcher. Reopen through `ltc-chef` after changing a harness version, managed policy or tool source. A Chef can still put code in conversation text or a task brief. The Chef instructions require it to describe the change and let the Cook author it. Tool refusals appear in the conversation or terminal. The Chef relays the affected operation and refusal to the user.
+
+### Approved Chef tests
+
+The `verify_test` tool accepts a named `test_profile` and, for a workspace, a registered `member`. The registry operator approves profiles in `DATABASE.chef-tests/PROJECT_ID.json` or `DATABASE.chef-tests/PROJECT_ID-MEMBER_ID.json`. Use project and member IDs from `ltc-db project show`. Example manifest:
+
+```json
+{"unit": {"paths": ["app.py", "tests"], "test_dir": "tests"}}
+```
+
+On macOS the adapter copies the selected regular tracked entries from one resolved HEAD commit into a temporary directory. Approve paths that contain no secrets. An isolated Python interpreter starts with a fresh environment and applies deny-by-default Seatbelt before loading code from the snapshot. The child can read the disposable snapshot and system and Python runtime paths. Seatbelt permits writes inside scratch and denies networking and child processes. The runner limits snapshot size, test wall time, CPU time, open files, individual file size and returned output. It returns the commit, result and captured output, then removes scratch. It supports standard-library Python unittest discovery. Unsupported hosts, missing profiles, unavailable isolation, dependencies, uncommitted changes and other test or build commands belong with the Cook.
+
+Onboarding integrations should treat `migration_required` as an operator handoff and leave that terminal untouched. A matching title or watcher binding alone does not establish the current Chef policy. Keep `ltc_chef_entry.py` as the guarded MCP entry point when extending the supervision catalog. It attaches `verify_test` to the same project and live binding checks as other operations.
 
 For a **Whatsup** request the Chef calls `whatsup` in the user's language. The server pins the summarizer to the launched Chef harness and calls the installed `ltc-whatsup` for the assigned registry and project. Long reports have continuation cursors so the Chef can return every task, link and footer from one snapshot. The full report requires the installation's all-task Whatsup renderer with kanban and token links. `token_usage` returns the existing host-wide usage dashboard link.
 
