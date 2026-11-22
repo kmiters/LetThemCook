@@ -4,11 +4,19 @@
 
 ## What you need
 
-- Herdr Desktop running with a local Space, plus `herdr-app` and `hc` on your PATH. LTC launches Chefs in local Spaces. Its scripts use Bash and Python 3 on a Unix-like host. The local checks used macOS with Python 3.9.6 and `hc` 0.1.21. [Herdr Desktop](https://github.com/herdrdev/herdr-app/) · [Herdr Core](https://herdr.dev/core/)
-- Git and a checkout with a committed `HEAD`. The Cook launcher needs permission to create a worktree in that checkout and update its local Git exclude file.
+- Herdr Desktop running locally, plus `herdr-app` and `hc` on your PATH. LTC launches Chefs in local Spaces. Onboarding uses Bash and Python 3.9 or newer on a Unix-like host. [Herdr Desktop](https://herdr.dev/) · [Herdr Core](https://herdr.dev/core/)
+- Git 2.31 or newer for onboarding. An existing checkout needs a committed `HEAD`. The Cook launcher needs permission to create a worktree in that checkout and update its local Git exclude file.
 - A CLI with access to its provider. Codex is the default for both roles. The Chef needs a CLI supporting the per-session restrictions (checked with 0.171.0). The Cook uses `--no-daemon` and `--approve-for-me`. You can choose Claude Code for either role or Pi for a Cook. If you use Claude as Chef and want to work without Codex, ask it to dispatch Cooks with the Claude harness or use a Cook config that defaults to Claude. Check that the selected executable is available in the relevant Herdr environment. [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference) · [Claude Code quickstart](https://code.claude.com/docs/en/quickstart) · [Pi quickstart](https://docs.pi.dev/latest/quickstart)
 
 Fresh Chefs use read and supervision tools. Codex Cooks use `--approve-for-me`. Claude Code and Pi Cooks use their applicable permissions. [Chef permissions](configuration.md#chef-permissions) Worktrees isolate Git changes. Access to files and tools is governed by the harness and host.
+
+After installing LetThemCook, run the preflight on the device where Herdr will run. Use `claude` in place of `codex` to check Claude Code.
+
+```sh
+bin/ltc-onboard preflight --harness codex
+```
+
+Preflight reports versions, local Desktop reachability and installation guidance for missing or incompatible dependencies. Read the returned `status` and `dependencies`. Tailscale and Chrome are optional for project onboarding. A reachable window and an available CLI still require local socket access from the Boss and any native trust or sign-in in the Chef's tab. Preflight checks the Mac's installed Google Chrome app without launching it. If Python itself is missing on macOS and you use Homebrew, run `brew install python` first. [Python downloads](https://www.python.org/downloads/)
 
 ## Register your first project
 
@@ -24,15 +32,28 @@ codex "Set up LetThemCook"
 
 For Claude Code, run `claude "Set up LetThemCook"` after changing folders. Complete any sign-in in the CLI and review the checkout path before trusting the folder. If the CLI opens an empty chat after sign-in, say “Set up LetThemCook”. The same message works in an existing conversation in this checkout. Starting either CLI without a message opens its usual conversation.
 
-Your agent opens **Chef @ Let Them Cook** in Herdr. Open that tab and complete any native sign-in or folder trust prompt yourself. Once connected, the Chef asks “What would you like to cook up?” and “Which folder is your project in?” It asks follow-up questions in English too. You can answer in your own language. Give it your goal and the path to an existing Git checkout with a first commit. It finds or opens a local Space and tells you which project Chef tab to open. Your goal travels with the handoff. The project Chef asks whether to begin.
+Your agent opens **Chef @ Let Them Cook** in Herdr. This is the Boss, the Chef responsible for LetThemCook and project onboarding. Open that tab and complete any native sign-in or folder trust prompt yourself. Once connected, the Chef asks “What would you like to cook up?” and “Which folder is your project in?” It asks follow-up questions in English too. You can answer in your own language. Give it your goal and the path to an existing Git checkout with a first commit. It finds or opens a local Space and tells you which project Chef tab to open. Your goal travels with the handoff. The project Chef asks whether to begin.
 
 If setup stops partway through, return to the conversation that opened the tab and ask it to retry. Existing registrations and tabs can be reused, including a tab named **Chef @ LetThemCook** from an earlier installation. A tab that's waiting for trust or login becomes ready only after its Chef registers in Herdr.
 
 ### For the agent running setup
 
-From this checkout, run `bin/ltc-onboard root --harness codex` or `bin/ltc-onboard root --harness claude`, using the current CLI unless the user chose another. Pass the conversation language with `--language` (for example, `--language Polish`) for the root Chef’s greeting. Use this installation’s default registry or the configured `LTC_DB`. The helper checks the checkout, first commit, local Herdr window and CLI, and registers this installation. Python 3, Git, Bash, Herdr Desktop and its `hc` CLI must be available. If a dependency is missing, explain the specific next step and resume after it is available. Keep sign-in, trust and global settings under the user's control.
+From this checkout, run `bin/ltc-onboard preflight --harness codex` or `bin/ltc-onboard preflight --harness claude`, using the current CLI unless the user chose another. If a required dependency is missing, explain the step in its `next` field and resume when available. With a reachable desktop and the required tools available, run `bin/ltc-onboard root --harness codex` or `bin/ltc-onboard root --harness claude`. Pass the conversation language with `--language` (for example, `--language Polish`) for the root Chef’s greeting. Use this installation’s default registry or the configured `LTC_DB`. Keep sign-in, trust and global settings under the user's control.
 
 Use the returned Space and tab names in the user's language. On `awaiting_registration`, direct them to the tab for startup and any native prompts. On `bound`, relay the handoff status. For ambiguous Spaces, offer their friendly names and folders, then use the selected ID internally with `--space`. The separate root Chef collects the goal and project folder after it binds. Leave watcher binding to that Chef. Setup authorizes local registration and launch only. Git initialization, commits, global configuration changes and Cook dispatch each need their own user request.
+
+### Add or create a local project
+
+In the Boss conversation, ask to add an existing checkout or create a new local project. Give the goal and absolute folder path. The Boss uses `onboard_project` or `create_project` in its verified local session. The tools run the commands below with the same registry as `root`. `project` is an alias for `add`. Set `--harness codex` or `--harness claude` when a new project needs a different CLI from the Boss. A registered project uses its saved harness.
+
+```sh
+bin/ltc-onboard add --goal 'Review the existing app' -- /absolute/path/to/app
+bin/ltc-onboard create --goal 'Build a local prototype' --confirm-init -- /absolute/path/to/new-app
+```
+
+For `create`, agree on the new path and get approval for Git initialization and an empty first commit before passing `--confirm-init`. The destination must be a new folder under an existing directory outside Git. It starts on `main` with no remote. Use your own Git identity and signing configuration. If the commit fails, resolve the Git error and repeat the same `create` command. If you add files or stage work while setup is paused, commit that work yourself before using `add`.
+
+After interruption, reopen the same local Herdr Desktop and repeat the same command. Onboarding keeps its progress in the registry and reuses the saved project, verified Space and observed Chef tab. If it cannot confirm the outcome of a request, first inspect the local Desktop and confirm the previous request has finished. Use `--space ID` to select an existing matching Space when asked. Use `--retry-missing space` or `--retry-missing chef` only after confirming the corresponding resource is absent. A registered Space ID that is missing requires reopening that Space or an explicit reassignment through manual registration. If a reboot restores a Chef tab as a shell, inspect the tab and resolve it in Herdr before authorizing another launch. Onboarding runs when invoked after login and Desktop startup.
 
 ### Manual registration
 

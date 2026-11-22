@@ -122,12 +122,16 @@ Path('app.py').write_text('Cook change')
             ('task_update', {'task_id': task['id'], 'title': 'changed'}),
             ('dispatch', {'task_id': task['id']}), ('resume', {'run_id': 999}),
             ('onboard_project', {'folder': str(other), 'goal': 'other project'}),
+            ('create_project', {'folder': str(self.root / 'new'), 'goal': 'new project', 'confirm_init': True}),
         ]:
             with self.subTest(tool=tool, fields=fields):
                 self.assertTrue(self.call(tool, **fields)['isError'])
         self.assertEqual(original.read_text(), 'base')
         self.assertEqual(self.registry('task', 'show', str(task['id']))['title'], 'untouched')
         self.assertFalse((other / '.letthemcook').exists())
+        self.assertFalse((self.root / 'new').exists())
+        names = {tool['name'] for tool in self.rpc('tools/list')['tools']}
+        self.assertTrue({'onboard_project', 'create_project'}.isdisjoint(names))
         self.env['HC_SOCKET'] = 'unexpected'
         self.assertTrue(self.call('task_add', title='x')['isError'])
         self.env.pop('HC_SOCKET')
