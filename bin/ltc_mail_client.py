@@ -120,13 +120,12 @@ def pending(db, mailbox):
     return result
 
 
-def wait(db, mailbox, seconds, *, handler=None):
+def wait(db, mailbox, seconds):
     if type(seconds) is not int or not 0 <= seconds <= 30:
         raise BrokerError('invalid_request')
     deadline = time.monotonic() + seconds
     while True:
-        found = handler({'operation': 'pending'}) if handler else pending(db, mailbox)
-        if found:
+        if pending(db, mailbox):
             return {'mail_pending': True}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -158,13 +157,12 @@ def definition(name):
     }}
 
 
-def tool_call(db, mailbox, name, args, *, handler=None):
+def tool_call(db, mailbox, name, args):
     schema = definition(name)['inputSchema']
     if (not isinstance(args, dict)
             or not set(schema['required']) <= args.keys() <= schema['properties'].keys()):
         raise BrokerError('invalid_request')
     operation = MAIL_TOOLS[name]
     if operation == 'wait':
-        return wait(db, mailbox, args.get('seconds', 30), handler=handler)
-    request = {'operation': operation, **args}
-    return handler(request) if handler is not None else call(db, mailbox, request)
+        return wait(db, mailbox, args.get('seconds', 30))
+    return call(db, mailbox, {'operation': operation, **args})

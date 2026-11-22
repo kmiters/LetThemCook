@@ -90,11 +90,8 @@ def reserve(conn, run_id, delivery, name, repository, command, generation, route
 
 
 def ack_prompt(root, db, delivery):
-    from ltc_cook_isolation import enabled, override_prompt
     from ltc_mail_client import configured as mail_configured
 
-    if enabled(db):
-        return override_prompt()
     command = shlex.join([str(root / 'bin/ltc-launch-ack'), '--db', str(db), delivery])
     instructions = ('\n\nBefore editing, acknowledge that you received this brief by running this command '
                     'from the assigned worktree:\n' + command)
@@ -330,11 +327,6 @@ class Launch:
         return terminal
 
     def start_terminal(self, command):
-        from ltc_cook_isolation import is_wrapped
-
-        # Host-only harness hooks belong to the ordinary launch path. The
-        # isolated launch has no host registry, Python or session paths.
-        isolated_command = command if is_wrapped(command) else None
         labels = labels_for(self.run, self.saved, self.token)
         cmd = ['hc', 'run', '--json', '--bg', '--no-notify', '--name', self.saved['display_name'], '--cwd', str(self.target)]
         for key, value in labels.items():
@@ -346,7 +338,7 @@ class Launch:
             self.conn.commit()
         self.save(stage='terminal_requested', terminal_intent_at=time.time())
         try:
-            terminal = json.loads(self.call([*cmd, '--', *(isolated_command or command)], env=terminal_env(self.run)))
+            terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
         except FileNotFoundError:
             # exec did not start. A later attempt may safely call Herdr.
             self.save(stage='git_ready', terminal_intent_at=None)

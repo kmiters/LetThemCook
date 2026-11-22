@@ -314,18 +314,8 @@ class Broker:
         """Signal deliverable mail without exposing metadata or taking a lease."""
         with self.transaction() as conn:
             recipient = self.authenticate(conn, credential)
-            return self.has_pending(conn, recipient['address'], recipient['generation'])
-
-    @staticmethod
-    def has_pending(conn, address, generation):
-        return conn.execute(f'SELECT 1 FROM messages m WHERE {READY} LIMIT 1',
-                            (address, int(time.time()), generation)).fetchone() is not None
-
-    def pending_address(self, address):
-        """Trusted wait adapter. The host verifies the live recipient first."""
-        with self.transaction() as conn:
-            principal = conn.execute('SELECT generation FROM principals WHERE address=?', (address,)).fetchone()
-            return bool(principal and self.has_pending(conn, address, principal['generation']))
+            return conn.execute(f'SELECT 1 FROM messages m WHERE {READY} LIMIT 1',
+                                (recipient['address'], int(time.time()), recipient['generation'])).fetchone() is not None
 
     def acknowledge(self, credential, message_id, receipt):
         check(message_id, IDENTIFIER)

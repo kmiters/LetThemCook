@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Narrow Cook API over the filesystem channel mounted for this run."""
+"""Narrow Cook API over the private filesystem channel for this run."""
 import argparse
 import json
 import os
@@ -9,11 +9,15 @@ import time
 from uuid import uuid4
 
 
-CHANNEL = Path('/ltc-channel')
 LIMIT = 120000
 
 
-def call(operation, arguments, *, channel=CHANNEL):
+def call(operation, arguments, *, channel=None):
+    if channel is None:
+        scope = os.environ.get('LTC_COOK_CHANNEL')
+        if not scope or not Path(scope).is_absolute():
+            raise ValueError('bridge_unavailable')
+        channel = Path(scope)
     key = uuid4().hex
     request = channel / ('request-' + key)
     staging = channel / ('staging-' + key)

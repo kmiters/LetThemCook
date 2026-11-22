@@ -1,32 +1,25 @@
-#!/usr/bin/env python3
-"""Run one Cook in a restrictive container and proxy fixed host operations."""
+"""Scope-checked host operations for a Cook's private bridge channel."""
 from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
-import shutil
-import signal
 import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
-import time
 from uuid import uuid4
 
-BIN = Path(__file__).resolve().parent
-sys.path.insert(0, str(BIN))
 from ltc_cook_control import get_run, is_closed, open_registry
-from ltc_cook_isolation import container_command, host_broker, host_storage, image_for
 from ltc_launch import lookup, matches
 from ltc_message_binding import bind_cook
 from ltc_message_broker import BrokerError, OPERATIONS, unique_object
 from ltc_status import terminal_env
 from ltc_workspace import member_for_run
-from ltc_worktree import directory_identity, git, git_dir
+from ltc_worktree import directory_identity, git_dir
 
 
+BIN = Path(__file__).resolve().parent
 REQUEST = re.compile(r'request-([a-f0-9]{32})')
 LIMIT = 120000
 
@@ -66,6 +59,10 @@ class CookBridge:
         self.broker = broker
         self.worktree = worktree
         self.mailbox = None
+
+    @classmethod
+    def bind(cls, db, delivery, broker, worktree):
+        return cls(db, delivery, verified_run(db, delivery, worktree), broker, worktree)
 
     def host_tool(self, tool, args):
         result = subprocess.run([sys.executable, str(BIN / tool), '--db', str(self.db), *args],
@@ -147,71 +144,3 @@ def serve_one(channel, bridge):
         except FileNotFoundError:
             pass
     return True
-
-
-def run_container(argv, channel, bridge):
-    fd = os.open(channel, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        process = subprocess.Popen(argv)
-        try:
-            while process.poll() is None:
-                if not serve_one(fd, bridge):
-                    time.sleep(0.1)
-            return process.returncode
-        finally:
-            if process.poll() is None:
-                try:
-                    # Stop only the random container created by this launcher.
-                    subprocess.run([*argv[:3], 'stop', '--time=2', argv[argv.index('--name') + 1]],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-                finally:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-    finally:
-        os.close(fd)
-
-
-def main():
-    database, delivery, image, separator, harness_program, *args = sys.argv[1:]
-    db = Path(database).resolve(strict=True)
-    worktree = Path.cwd().resolve(strict=True)
-    if not os.geteuid() or separator != '--' or image_for(db) != image:
-        raise ValueError('Isolated Cook policy changed before launch')
-    run = verified_run(db, delivery, worktree)
-    harness = run['harness'] or 'codex'
-    if Path(harness_program).name != harness or not args or args[-2:-1] != ['--']:
-        raise ValueError('Unexpected registered Cook harness')
-    common = Path(os.fsdecode(git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout).strip())
-    common = common.resolve(strict=True)
-    if any(db.parent.is_relative_to(mount) for mount in (worktree, common)):
-        raise ValueError('Refusing an isolation mount that contains protected host storage')
-    docker = shutil.which('docker')
-    if docker is None:
-        raise ValueError('Docker is required for the isolated Cook profile')
-    storage = host_storage(db)
-    broker = host_broker(db)
-    bridge = CookBridge(db, delivery, run, broker, worktree)
-    with (tempfile.TemporaryDirectory(prefix='run-', dir=storage) as channel,
-          tempfile.TemporaryDirectory(prefix='docker-', dir=storage) as docker_config):
-        name = 'ltc-cook-' + uuid4().hex
-        argv = container_command(docker, Path(docker_config), image, name, worktree, common,
-                                 Path(channel), harness, args)
-        return run_container(argv, Path(channel), bridge)
-
-
-def terminate(_signum, _frame):
-    raise KeyboardInterrupt
-
-
-if __name__ == '__main__':
-    signal.signal(signal.SIGTERM, terminate)
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(130)
-    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-        sys.exit(f'ltc-isolated-cook: {error}')

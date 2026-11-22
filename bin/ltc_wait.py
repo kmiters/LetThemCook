@@ -12,7 +12,6 @@ import sys
 import time
 
 import ltc_mail_client as mail
-import ltc_cook_isolation as isolation
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_registry import cleanup_report_condition, has_reports
 
@@ -127,7 +126,7 @@ def registry_busy(error):
                                            'database schema is locked')
 
 
-def wait(conn, db, project, args, *, mailbox=None, host_broker=None, now=time.monotonic, sleep=time.sleep):
+def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=time.sleep):
     address = os.environ.get('HC_TERMINAL_ID')
     if not address:
         raise ValueError('Run from the bound Chef terminal')
@@ -161,8 +160,7 @@ def wait(conn, db, project, args, *, mailbox=None, host_broker=None, now=time.mo
             mail_unavailable = False
             if mailbox is not None:
                 try:
-                    mail_pending = (host_broker.pending_address(mailbox) if host_broker is not None
-                                    else mail.pending(db, mailbox))
+                    mail_pending = mail.pending(db, mailbox)
                 except mail.BrokerError:
                     mail_unavailable = True
             if busy or feedback:
@@ -221,11 +219,9 @@ def main():
         project = conn.execute('SELECT id, path FROM projects WHERE name=?', (args.project,)).fetchone()
         if project is None:
             raise ValueError('Project is not registered')
-        isolated = isolation.enabled(db)
         mailbox = (mail.chef_address(Path(project['path']).resolve(), project['id'], root)
-                   if isolated or mail.configured(db) else None)
-        host_broker = isolation.host_broker(db) if isolated else None
-        print(json.dumps(wait(conn, db, project['id'], args, mailbox=mailbox, host_broker=host_broker)), flush=True)
+                   if mail.configured(db) else None)
+        print(json.dumps(wait(conn, db, project['id'], args, mailbox=mailbox)), flush=True)
 
 
 if __name__ == '__main__':

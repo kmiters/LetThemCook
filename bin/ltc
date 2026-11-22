@@ -165,10 +165,7 @@ def registered(conn, fd, db, args, task, member, project):
         context += cook_reporting_context(db, ROOT, task['name'])
         prompt = cook_prompt + task_prompt + '\n\nYour worktree: ' + str(target) + context
         failure = 'harness_preparation'
-        from ltc_cook_isolation import wrap
-
-        harness_cmd = wrap(db, delivery,
-                           route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id))
+        harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id)
         failure = 'git_preflight'
         base = existing['base'] if existing else resolve_base(project, args.base)
         repository = project_identity(project)
