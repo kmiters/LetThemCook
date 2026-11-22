@@ -78,6 +78,24 @@ class BoardTest(unittest.TestCase):
         with patch.dict(sys.modules, ltc_workspace=workspace), closing(connect(self.db)) as conn:
             self.assertEqual(select_project(conn, None, self.root)['name'], 'app')
 
+    def test_classic_board_and_ticket_show_role_for_checkout(self):
+        self.registry('project', 'add', 'Kitchen Tools', BIN.parent)
+        with closing(connect(self.db)) as conn:
+            self.assertIn('this project’s Boss', lookup(conn, '/projects/2')[1][0])
+        self.registry('task', 'add', 'app', 'App task')
+        self.registry('task', 'add', 'Kitchen Tools', 'Installation task')
+        with closing(connect(self.db)) as conn:
+            for route, caption in (('/projects/1', 'Chef @ app'), ('/projects/1/tasks/1', 'Chef @ app'),
+                                   ('/projects/2', 'Boss @ Let Them Cook'),
+                                   ('/projects/2/tasks/2', 'Boss @ Let Them Cook')):
+                with self.subTest(route=route):
+                    self.assertIn(caption, lookup(conn, route)[1][0])
+                    shared, _ = lookup(conn, route, shared=True)[1]
+                    model = json.loads(re.search(r'<script id="board-model" type="application/json">(.*?)</script>',
+                                                 shared).group(1))
+                    self.assertEqual(model['supervisorLabel'], caption)
+                    self.assertEqual(model['supervisor'], caption.split(' @ ', 1)[0])
+
     def test_foreground_open_and_stable_url_after_restart(self):
         marker = self.root / 'opened'
         browser = self.root / 'test-browser'

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Register a checkout and start its Chef in the selected Herdr Space.
+# Register a checkout and start its assigned agent in the selected Herdr Space.
 set -euo pipefail
 if [ "$#" -lt 3 ] || [ "${1:-}" = "--help" ]; then
   echo "Usage: ltc-project NAME CHECKOUT SPACE_ID [DESCRIPTION] [--member NAME ...] [--chef-harness codex|claude]" >&2
@@ -26,6 +26,6 @@ while [ "$#" -gt 0 ]; do
 done
 "$root/bin/ltc-db" "${register_args[@]}"
 if ! "$root/bin/ltc-chef" "$name"; then
-  echo "Project was registered, but Chef did not start. Fix the error and retry: $root/bin/ltc-chef $name" >&2
+  echo "Project was registered. Resolve the launch error and retry: $root/bin/ltc-chef $name" >&2
   exit 1
 fi

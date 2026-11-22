@@ -6,8 +6,9 @@ type Project = { id: string; name: string }
 type Listing = Project & { description: string; total: number }
 type Ticket = { id: string; title: string; updated: string; excerpt: string; outcome: string; member: string | null }
 type Lane = Exclude<Status, 'cancelled'>
-type Board = { view: 'board'; project: Project; total: number; description: string; space: string | null; lanes: Record<Lane, Ticket[]> }
-type Detail = { view: 'task'; project: Project; id: string; status: Status; updated: string; member: string | null
+type Supervision = { supervisor: 'Boss' | 'Chef'; supervisorLabel: string }
+type Board = Supervision & { view: 'board'; project: Project; total: number; description: string; space: string | null; lanes: Record<Lane, Ticket[]> }
+type Detail = Supervision & { view: 'task'; project: Project; id: string; status: Status; updated: string; member: string | null
   sections: { title: string; markup: string }[]
   reports: { run: string; created: string; outcome: string; validation: string; url: string | null }[] }
 type Catalog = { view: 'projects'; projects: Listing[] }
@@ -28,7 +29,7 @@ function Projects({ projects }: Catalog) {
 }
 
 function Lanes({ model }: { model: Board }) {
-  return <>{!model.total && <EmptyState>Tasks saved by this project’s Chef will appear here.</EmptyState>}
+  return <>{!model.total && <EmptyState>Tasks saved by this project’s {model.supervisor} will appear here.</EmptyState>}
     <div className="lanes">{(Object.keys(model.lanes) as Lane[]).map(status => {
       const tasks = model.lanes[status]
       return <section className="lane" key={status}><h2><Badge status={status}/><span>{tasks.length}</span></h2>
@@ -72,8 +73,8 @@ export function BoardPilot({ model }: { model: BoardModel }) {
     kicker={model.view === 'task' ? <a href={projectPath(model.project) + shared}>← {model.project.name} board</a>
       : model.view === 'board' ? 'Project board' : undefined}
     description={model.view === 'board' ? <>{model.description && <>{model.description}<br/></>}
-      Chef @ {model.project.name}{model.space && ' / Space ' + model.space}</>
-      : model.view === 'task' ? <>#{model.id} · Chef @ {model.project.name}{model.member && ' / ' + model.member}
+      {model.supervisorLabel}{model.space && ' / Space ' + model.space}</>
+      : model.view === 'task' ? <>#{model.id} · {model.supervisorLabel}{model.member && ' / ' + model.member}
         {' · Updated ' + model.updated + ' UTC'}</> : undefined}
     controls={model.view === 'task' ? (Object.hasOwn(labels, model.status) ? <Badge status={model.status}/> : model.status)
       : model.view === 'board' ? <span className="registered"><strong>{model.total}</strong> registered tasks</span> : null}

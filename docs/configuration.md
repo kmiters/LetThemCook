@@ -4,14 +4,14 @@
 
 ## Chef launch settings
 
-A project stores its choice of `codex` or `claude` for the Chef. The choice applies when creating a new tab. Either Chef can dispatch any supported Cook harness.
+A project stores its choice of `codex` or `claude` for its supervisor using `--chef-harness`. The LetThemCook checkout launches as **Boss @ Let Them Cook**. Other registered checkouts launch as **Chef @ PROJECT**. Each can dispatch any supported Cook harness.
 
 ```sh
 bin/ltc-db project update my-app --chef-harness claude
 bin/ltc-chef my-app
 ```
 
-Run `bin/ltc-chef` to sync all registered projects, or `bin/ltc-chef my-app` for one. Sync reuses an existing Chef tab after matching its live terminal and current policy receipt. The legacy tab name is recognized. A missing or outdated receipt, a stopped terminal, or a harness change yields `migration_required`. Sync leaves the tab and its history in place. A newly created tab reports `awaiting_native_preflight` until its terminal verifies the profile.
+Run `bin/ltc-boss` for the LetThemCook checkout, `bin/ltc-chef my-app` for a named project, or `bin/ltc-chef` to sync all registered projects. Sync reuses a tab after matching its live terminal and current policy receipt. It recognizes legacy Chef tab names for the installation and preserves their history. A missing or outdated receipt, a stopped terminal, or a harness change yields `migration_required`. A newly created tab reports `awaiting_native_preflight` until its terminal verifies the profile.
 
 To migrate a conversation, identify its native session UUID in Codex or Claude Code and close its old tab after saving any pending work. Keep the project configured for the conversation's original harness. Start the conversation through the current Chef launcher:
 
@@ -19,7 +19,7 @@ To migrate a conversation, identify its native session UUID in Codex or Claude C
 bin/ltc-chef --resume-session UUID -- my-app
 ```
 
-The launcher checks that the stored session belongs to the registered checkout and reapplies the current profile before native resume. The original conversation remains in native history. When changing harnesses, start a fresh Chef with `bin/ltc-chef my-app`; the earlier transcript remains available in its original CLI. A blocked preflight prints the reason in the terminal. Check that terminal before retrying.
+For the Boss, run `bin/ltc-boss --resume-session UUID` after closing the old tab. The launcher checks that the stored session belongs to the registered checkout and reapplies the current profile before native resume. When changing harnesses, start a fresh tab. The earlier transcript remains available in its original CLI. A blocked preflight prints the reason in the terminal. Check that terminal before retrying.
 
 For ongoing Space synchronization, run `bin/ltc-chef --watch` in a persistent terminal. It runs the same sync every 15 seconds. Use `--interval SECONDS` to change the cadence. Restart it if it exits. This loop discovers open Spaces and checks for Chef tabs. Use the [project watcher](operations.md#cook-watcher) for Cook supervision.
 
@@ -35,7 +35,7 @@ Claude Code receives hook definitions and display defaults through per-launch `-
 
 ### Chef permissions
 
-A guarded Chef tab uses the project-bound `ltc_chef` MCP server. The Chef calls `bind` and `status`, creates a task with `task_add`, and sends its ID to `dispatch`. The server runs the installation’s registered-task launcher, which creates the worktree and starts the Cook with its configured permissions. The Chef can read files, review diffs, verify a board or task link with `board`, track reports, manage reviews and send follow-ups. After explicit user acceptance, the Chef records the managed result and target with `cook_authorize` and relays the authorization to the Cook. The Chef verifies the actual integration with `check` and calls `cook_finalize` after marking the task done. The same role boundary applies to the Boss when acting as LetThemCook's Chef.
+A guarded Boss or Chef tab uses the project-bound `ltc_chef` MCP server. The supervisor calls `bind` and `status`, creates a task with `task_add`, and sends its ID to `dispatch`. The server runs the installation’s registered-task launcher, which creates the worktree and starts the Cook with its configured permissions. The supervisor can read files, review diffs, verify a board or task link with `board`, track reports, manage reviews and send follow-ups. After explicit user acceptance, the supervisor records the managed result and target with `cook_authorize` and relays the authorization to the Cook. The supervisor verifies integration with `check` and calls `cook_finalize` after marking the task done.
 
 | Chef harness | Per-session enforcement |
 | --- | --- |

@@ -4,11 +4,11 @@
 
 ## What you need
 
-- Herdr Desktop running locally, plus `herdr-app` and `hc` on your PATH. LTC launches Chefs in local Spaces. Onboarding uses Bash and Python 3.9 or newer on a Unix-like host. [Herdr Desktop](https://herdr.dev/) · [Herdr Core](https://herdr.dev/core/)
+- Herdr Desktop running locally, plus `herdr-app` and `hc` on your PATH. LTC launches the Boss and project Chefs in local Spaces. Onboarding uses Bash and Python 3.9 or newer on a Unix-like host. [Herdr Desktop](https://herdr.dev/) · [Herdr Core](https://herdr.dev/core/)
 - Git 2.31 or newer for onboarding. An existing checkout needs a committed `HEAD`. The Cook launcher needs permission to create a worktree in that checkout and update its local Git exclude file.
 - A CLI with access to its provider. Codex is the default for both roles. The Chef needs a CLI supporting the per-session restrictions (checked with 0.171.0). The Cook uses `--no-daemon` and `--approve-for-me`. You can choose Claude Code for either role or Pi for a Cook. If you use Claude as Chef and want to work without Codex, ask it to dispatch Cooks with the Claude harness or use a Cook config that defaults to Claude. Check that the selected executable is available in the relevant Herdr environment. [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference) · [Claude Code quickstart](https://code.claude.com/docs/en/quickstart) · [Pi quickstart](https://docs.pi.dev/latest/quickstart)
 
-Fresh Chefs use read and supervision tools. Codex Cooks use `--approve-for-me`. Claude Code and Pi Cooks use their applicable permissions. [Chef permissions](configuration.md#chef-permissions) Worktrees isolate Git changes. Access to files and tools is governed by the harness and host.
+The Boss and project Chefs use read and supervision tools. Codex Cooks use `--approve-for-me`. Claude Code and Pi Cooks use their applicable permissions. [Chef permissions](configuration.md#chef-permissions) Worktrees isolate Git changes. Access to files and tools is governed by the harness and host.
 
 After installing LetThemCook, run the preflight on the device where Herdr will run. Use `claude` in place of `codex` to check Claude Code.
 
@@ -16,7 +16,7 @@ After installing LetThemCook, run the preflight on the device where Herdr will r
 bin/ltc-onboard preflight --harness codex
 ```
 
-Preflight reports versions, local Desktop reachability and installation guidance for missing or incompatible dependencies. Read the returned `status` and `dependencies`. Tailscale and Chrome are optional for project onboarding. A reachable window and an available CLI still require local socket access from the Boss and any native trust or sign-in in the Chef's tab. Preflight checks the Mac's installed Google Chrome app without launching it. If Python itself is missing on macOS and you use Homebrew, run `brew install python` first. [Python downloads](https://www.python.org/downloads/)
+Preflight reports versions, local Desktop reachability and installation guidance for missing or incompatible dependencies. Read the returned `status` and `dependencies`. Tailscale and Chrome are optional for project onboarding. A reachable window and an available CLI still require local socket access from the Boss and any native trust or sign-in in the tab being opened. Preflight checks the Mac's installed Google Chrome app without launching it. If Python itself is missing on macOS and you use Homebrew, run `brew install python` first. [Python downloads](https://www.python.org/downloads/)
 
 ## Register your first project
 
@@ -32,15 +32,15 @@ codex "Set up LetThemCook"
 
 For Claude Code, run `claude "Set up LetThemCook"` after changing folders. Complete any sign-in in the CLI and review the checkout path before trusting the folder. If the CLI opens an empty chat after sign-in, say “Set up LetThemCook”. The same message works in an existing conversation in this checkout. Starting either CLI without a message opens its usual conversation.
 
-Your agent opens **Chef @ Let Them Cook** in Herdr. This is the Boss, the Chef responsible for LetThemCook and project onboarding. Open that tab and complete any native sign-in or folder trust prompt yourself. Once connected, the Chef asks “What would you like to cook up?” and “Which folder is your project in?” It asks follow-up questions in English too. You can answer in your own language. Give it your goal and the path to an existing Git checkout with a first commit. It finds or opens a local Space and tells you which project Chef tab to open. Your goal travels with the handoff. The project Chef asks whether to begin.
+Your agent opens **Boss @ Let Them Cook** in Herdr. The Boss supervises LetThemCook and handles project onboarding. Open that tab and complete any native sign-in or folder trust prompt yourself. Once connected, the Boss asks “What would you like to cook up?” and “Which folder is your project in?” It asks follow-up questions in English too. You can answer in your own language. Give it your goal and the path to an existing Git checkout with a first commit. It finds or opens a local Space and tells you which project Chef tab to open. Your goal travels with the handoff. The project Chef asks whether to begin.
 
-If setup stops partway through, return to the conversation that opened the tab and ask it to retry. Existing registrations and tabs can be reused, including a tab named **Chef @ LetThemCook** from an earlier installation. A tab that's waiting for trust or login becomes ready only after its Chef registers in Herdr.
+If setup stops partway through, return to the conversation that opened the tab and ask it to retry. Existing registrations and tabs can be reused, including earlier Boss tabs named **Chef @ LetThemCook** or **Chef @ Let Them Cook**. A tab that's waiting for trust or login becomes ready only after its agent registers in Herdr.
 
 ### For the agent running setup
 
-From this checkout, run `bin/ltc-onboard preflight --harness codex` or `bin/ltc-onboard preflight --harness claude`, using the current CLI unless the user chose another. If a required dependency is missing, explain the step in its `next` field and resume when available. With a reachable desktop and the required tools available, run `bin/ltc-onboard root --harness codex` or `bin/ltc-onboard root --harness claude`. Pass the conversation language with `--language` (for example, `--language Polish`) for the root Chef’s greeting. Use this installation’s default registry or the configured `LTC_DB`. Keep sign-in, trust and global settings under the user's control.
+From this checkout, run `bin/ltc-onboard preflight --harness codex` or `bin/ltc-onboard preflight --harness claude`, using the current CLI unless the user chose another. If a required dependency is missing, explain the step in its `next` field and resume when available. With a reachable desktop and the required tools available, run `bin/ltc-onboard root --harness codex` or `bin/ltc-onboard root --harness claude`. Pass the conversation language with `--language` (for example, `--language Polish`) for the Boss’s greeting. Use this installation’s default registry or the configured `LTC_DB`. Keep sign-in, trust and global settings under the user's control.
 
-Use the returned Space and tab names in the user's language. On `awaiting_registration`, direct them to the tab for startup and any native prompts. On `bound`, relay the handoff status. For ambiguous Spaces, offer their friendly names and folders, then use the selected ID internally with `--space`. The separate root Chef collects the goal and project folder after it binds. Leave watcher binding to that Chef. Local setup includes project registration, Chef launch, and the two user login recovery jobs on macOS. Git initialization, commits, global configuration changes and Cook dispatch each need their own user request.
+Use the returned Space and tab names in the user's language. On `awaiting_registration`, direct them to the tab for startup and any native prompts. On `bound`, relay the handoff status. For ambiguous Spaces, offer their friendly names and folders, then use the selected ID internally with `--space`. The Boss collects the goal and project folder after it binds. The Boss binds its watcher. Local setup includes project registration, Boss launch, and the two user login recovery jobs on macOS. Git initialization, commits, global configuration changes and Cook dispatch each need their own user request.
 
 ### Resume after Mac restart
 

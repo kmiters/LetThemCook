@@ -171,8 +171,9 @@ class ChefResumeTest(unittest.TestCase):
                 self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0'), NATIVE)
                 with self.assertRaisesRegex(ValueError, 'attempted this boot'):
                     ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0')
-                with self.assertRaisesRegex(ValueError, 'Chef-like tab'):
-                    ltc_login.resume_at_login(self.db, self.scope, dict(self.space, tabs=[{'name': 'Chef @ other'}]), '2.0')
+                for name in ('Chef @ other', 'Boss @ Let Them Cook'):
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Another Boss or Chef tab'):
+                        ltc_login.resume_at_login(self.db, self.scope, dict(self.space, tabs=[{'name': name}]), '2.0')
                 self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '2.0'), NATIVE)
 
     def test_launcher_resumes_exact_native_id_through_existing_policy(self):

@@ -8,6 +8,11 @@ import sqlite3
 import subprocess
 import sys
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ltc_supervisor import supervisor_role
+
 
 def inventory(executable, overrides=()):
     # mcp list can contain credentials. Never print it, including on failure.
@@ -67,8 +72,6 @@ def main():
     if [s['name'] for s in effective if s['enabled']] != ['ltc_chef']:
         raise ValueError('Cannot confirm exclusive Chef MCP configuration')
     if metadata:
-        sys.dont_write_bytecode = True
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
         from ltc_chef_policy import guarded_launch
 
         policy_end = next(i for i, arg in enumerate(argv) if arg in ('--', 'resume', 'exec'))
@@ -82,4 +85,4 @@ if __name__ == '__main__':
         main()
     except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration,
             sqlite3.Error, subprocess.SubprocessError) as error:
-        sys.exit(f'Chef startup blocked before Codex launch: {error}')
+        sys.exit(f'{supervisor_role(Path.cwd())} startup blocked before Codex launch: {error}')

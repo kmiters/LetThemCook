@@ -273,7 +273,7 @@ def execute(name, args, db, project, root, harness, pages):
         if name in ('close', 'cleanup'):
             require_split_cleanup(BIN)
         if name in BOSS_ONBOARDING and root != BIN.parent:
-            raise ValueError('Only the installation Chef can register projects')
+            raise ValueError('Only the LetThemCook Boss can register projects')
         if name == 'diff':
             directory, base = root, 'HEAD'
             if 'run_id' in args:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Connect a checkout and hand its first conversation to its own Chef."""
+"""Set up the Boss and hand each new project's first conversation to its Chef."""
 import argparse
 from contextlib import closing
 import fcntl
@@ -18,11 +18,12 @@ from ltc_onboarding_preflight import INSTALL, cli_version, git_supported, inspec
 from ltc_prompt import with_user_rules
 from ltc_registry import connect
 from ltc_services import configure_branch, profile
+from ltc_supervisor import (INSTALLATION, INSTALLATION_NAME, is_supervisor_tab, supervisor_role,
+                            supervisor_tab, supervisor_tab_names)
 from ltc_workspace import git_paths, matching_project_ids
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = INSTALLATION
 BIN = ROOT / 'bin'
-CHEF_PREFIXES = ('Chef @ ', '👨‍🍳 Chef @ ')
 
 
 def run(*argv):
@@ -146,7 +147,7 @@ def select_space(conn, state, spaces, projects, project, path, label, choice, re
         matches = [s for s in exact if s.get('name') == pending]
     elif not pending and not exact:
         matches = [s for s in available if not s.get('folder') and s.get('name') in (label, path.name)
-                   and not any((t.get('name') or '').startswith(CHEF_PREFIXES) for t in s['tabs'])]
+                   and not any(is_supervisor_tab(t) for t in s['tabs'])]
     if choice:
         matches = [s for s in matches if s['id'] == choice]
         if not matches:
@@ -156,8 +157,8 @@ def select_space(conn, state, spaces, projects, project, path, label, choice, re
         raise ValueError('Choose among the matching local Spaces: ' + json.dumps(choices, ensure_ascii=False))
     if matches:
         space = matches[0]
-        if any((t.get('name') or '').startswith(CHEF_PREFIXES) for t in space['tabs']) and not choice:
-            raise ValueError(f'Space {space["id"]} already has a Chef tab. Inspect its ownership before choosing it with --space.')
+        if any(is_supervisor_tab(t) for t in space['tabs']) and not choice:
+            raise ValueError(f'Space {space["id"]} already has a Boss or Chef tab. Inspect its ownership before choosing it with --space.')
         record(conn, path, 'space_receipt', space['id'])
         return space
     if exact or any(space_folder(s) == path and s['id'] in used for s in local):
@@ -227,8 +228,9 @@ def receive(conn, name):
     return {'goal': handoff[0]}
 
 
-def deliver(conn, db, project, space, installation, attempted, retry):
+def deliver(conn, db, project, space, attempted, retry):
     pid, name = project['id'], project['name']
+    role = supervisor_role(project['path'])
     try:
         binding = chef_binding(conn, pid)
     except ValueError:
@@ -241,12 +243,11 @@ def deliver(conn, db, project, space, installation, attempted, retry):
             pass
     bound_tab = next((t for t in space['tabs'] if binding and any(
         item.get('terminal') == binding[0] for item in t.get('terminals', []))), None)
-    labels = {name, 'Let Them Cook'} if installation else {name}
-    names = {prefix + label for prefix in CHEF_PREFIXES for label in labels}
+    names = supervisor_tab_names(role, name)
     tabs = [t for t in space['tabs'] if t.get('name') in names or t is bound_tab]
-    foreign_tab = any((t.get('name') or '').startswith(CHEF_PREFIXES) and t not in tabs for t in space['tabs'])
+    foreign_tab = any(is_supervisor_tab(t) and t not in tabs for t in space['tabs'])
     if foreign_tab or len(tabs) > 1 or (live and tabs and not bound_tab):
-        raise ValueError('Uncertain Chef identity. Inspect the existing Chef tabs in the saved Space before retrying.')
+        raise ValueError(f'Uncertain {role} identity. Inspect the Boss and Chef tabs in the saved Space before retrying.')
     result = {'project': name, 'folder': project['path'], 'space': space.get('name') or space['id'], 'space_id': space['id']}
     path = Path(project['path'])
     if live or tabs:
@@ -254,8 +255,8 @@ def deliver(conn, db, project, space, installation, attempted, retry):
             record(conn, path, 'chef_space', space['id'])
         result['tab'] = tabs[0]['name'] if tabs else binding[0]
     else:
-        uncertain = ('Uncertain Chef launch. Inspect the saved local Space and retry to reconcile. '
-                     'Use --retry-missing chef only after verifying that the Chef terminal is absent.')
+        uncertain = (f'Uncertain {role} launch. Inspect the saved local Space and retry to reconcile. '
+                     f'Use --retry-missing chef only after verifying that the {role} terminal is absent.')
         if (binding or attempted == space['id']) and not retry:
             raise ValueError(uncertain)
         record(conn, path, 'chef_space', space['id'])
@@ -268,31 +269,32 @@ def deliver(conn, db, project, space, installation, attempted, retry):
         if launch['status'] == 'started':
             new_tab = launch['result'].get('tab')
             conn.execute('UPDATE onboarding_handoffs SET notified=? WHERE project_id=?', (new_tab, pid))
-            result['tab'] = '👨‍🍳 Chef @ ' + ('Let Them Cook' if installation else name)
+            result['tab'] = supervisor_tab(role, name)
         else:
             tab = next((t for t in space['tabs'] if t['id'] in launch['tabs']), None)
             result['tab'] = tab['name'] if tab else launch['tabs'][0]
     if not live:
         return dict(result, status='awaiting_registration',
-                    next='Open the Chef tab. Complete native sign-in or workspace trust there if asked. Retry setup to check the binding.')
+                    next=f'Open the {role} tab. Complete native sign-in or workspace trust there if asked. Retry setup to check the binding.')
     result['status'] = 'bound'
     received, notified = conn.execute('SELECT received,notified FROM onboarding_handoffs WHERE project_id=?', (pid,)).fetchone()
     target = bound_tab['id'] if bound_tab else binding[0]
     if received or notified == target:
-        return dict(result, next='Continue the conversation with this Chef.')
-    # Older or manually launched Chefs have no onboarding prompt. Wake only an idle, verified Chef.
+        return dict(result, next=f'Continue the conversation with this {role}.')
+    # Older or manually launched agents have no onboarding prompt. Wake only a verified idle agent.
     command = shlex.join([str(BIN / 'ltc-onboard'), '--db', str(db), 'receive', '--', name])
-    instruction = (f'Read {ROOT / "prompts/onboarding-root.md"} and guide the user through setup.'
-                   if installation else 'Greet the user with the saved goal and ask whether to begin before doing any work.')
+    instruction = (f'You are the Boss. Use Boss as your role and refer to the actual Herdr tab by its current name. '
+                   f'Read {ROOT / "prompts/onboarding-root.md"} and guide the user through setup.'
+                   if role == 'Boss' else 'Greet the user with the saved goal and ask whether to begin before doing any work.')
     message = with_user_rules(
         f'Continue the requested LetThemCook setup. From your bound terminal run {command}. {instruction}')
     try:
         subprocess.run(['hc', 'send', '--if', 'idle', binding[0], message], check=True, timeout=5,
                        capture_output=True, env=dict(os.environ, HC_SESSION=binding[1]))
     except (subprocess.SubprocessError, OSError):
-        return dict(result, next='The handoff is saved. Retry setup when the Chef is idle to deliver it.')
+        return dict(result, next=f'The handoff is saved. Retry setup when the {role} is idle to deliver it.')
     conn.execute('UPDATE onboarding_handoffs SET notified=? WHERE project_id=?', (target, pid))
-    return dict(result, next='Continue the conversation with this Chef.')
+    return dict(result, next=f'Continue the conversation with this {role}.')
 
 
 def setup(args, db):
@@ -310,7 +312,7 @@ def setup(args, db):
     creating = args.action == 'create'
     path = ROOT if installation else project_path(args.folder, creating)
     if not installation and path == ROOT:
-        raise ValueError('Choose the project you want to work on. This folder already hosts the setup Chef.')
+        raise ValueError('Choose the project you want to work on. This folder already hosts the Boss.')
     if not creating:
         checkout(path)
     registry = [BIN / 'ltc-db', '--db', str(db), 'project']
@@ -343,7 +345,7 @@ def setup(args, db):
         if settings:
             run('git', '-C', path, 'show-ref', '--verify', 'refs/heads/' + args.service_branch)
         space = select_space(conn, state, spaces, projects, project, path,
-                             'Let Them Cook' if installation else name, args.space, args.retry_missing == 'space')
+                             INSTALLATION_NAME if installation else name, args.space, args.retry_missing == 'space')
         if not project:
             project = json.loads(run(*registry, 'add', '--space', space['id'], '--chef-harness', harness, '--', name, str(path)))
         elif not project['space']:
@@ -351,7 +353,7 @@ def setup(args, db):
         if settings:
             configure_branch(conn, db, project['id'], None, args.service_branch, settings)
         save_handoff(conn, project['id'], '' if installation else args.goal, args.language if installation else None)
-        result = deliver(conn, db, project, space, installation, state['chef_space'], args.retry_missing == 'chef')
+        result = deliver(conn, db, project, space, state['chef_space'], args.retry_missing == 'chef')
         if sys.platform == 'darwin':
             conn.commit()
             try:
@@ -367,7 +369,7 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True)
     root = sub.add_parser('root')
     root.add_argument('--harness', required=True, choices=('claude', 'codex'))
-    root.add_argument('--language', help='Greeting language for the setup Chef')
+    root.add_argument('--language', help='Greeting language for the Boss')
     add = sub.add_parser('add', aliases=['project'], help='Add an existing local Git checkout')
     create = sub.add_parser('create', help='Create and onboard a new local Git checkout')
     create.add_argument('--confirm-init', action='store_true', help='Approve git init and the empty initial commit')

@@ -10,6 +10,11 @@ import subprocess
 import sys
 import time
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ltc_supervisor import supervisor_role
+
 
 # Version 2 marks launches that carry the installation-wide user rules.
 VERSION = 2
@@ -194,7 +199,7 @@ def guarded_launch(harness, executable, metadata, policy_args, cli_args):
             claude_history(root, resume)
         claude_probe(executable, policy_args)
     record(Path(database).resolve(strict=True), int(project), root, space, harness, resume)
-    print(f'Chef policy verified ({harness}, {"resume" if resume else "startup"}). '
+    print(f'{supervisor_role(root)} policy verified ({harness}, {"resume" if resume else "startup"}). '
           'Use project reads, registered Cook dispatch and approved verify_test profiles. '
           'Operator shell and host permissions still apply.', file=sys.stderr, flush=True)
     os.execv(executable, [executable, *cli_args])
@@ -210,4 +215,4 @@ if __name__ == '__main__':
         guarded_launch('claude', executable, metadata, argv[:policy_end], argv)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration,
             sqlite3.Error, subprocess.SubprocessError) as error:
-        sys.exit(f'Chef startup blocked before Claude launch: {error}')
+        sys.exit(f'{supervisor_role(Path.cwd())} startup blocked before Claude launch: {error}')

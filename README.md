@@ -1,8 +1,8 @@
 # LetThemCook
 
-![The Boss gives an Order to the project's Chef, who coordinates Cooks to prepare a Dish.](docs/let-them-cook.png)
+![LetThemCook illustration showing project tasks, coordination, and implementation.](docs/let-them-cook.png)
 
-Give a coding task to your project's **Chef** in Herdr Desktop. The Chef keeps track of the **Order**, assigns a **Cook** to work in a separate working copy, and brings the **Dish** back for review. You’re the **Boss**. You decide when the result is ready to land.
+Give a coding task to your project's **Chef** in Herdr Desktop. The Chef keeps track of the **Order**, assigns a **Cook** to work in a separate working copy, and brings the **Dish** back for review. The **Boss** supervises work on LetThemCook itself and helps you onboard other projects. You decide when work starts and when the result is ready to land.
 
 ## Place your first order
 
@@ -16,8 +16,8 @@ codex "Set up LetThemCook"
 
 For Claude Code, use `claude "Set up LetThemCook"` as the last command. Follow the CLI’s sign-in prompts and review the folder it asks you to trust. If you arrive at an empty conversation, or your agent was already open in the checkout, say **“Set up LetThemCook.”**
 
-1. Your agent connects this installation to Herdr and tells you where to find **Chef @ Let Them Cook**. Open that tab and complete any sign-in or folder trust prompt there.
-2. The Chef asks “What would you like to cook up?” and “Which folder is your project in?” Give it your goal and the path to a Git project with at least one commit.
+1. Your agent connects this installation to Herdr and tells you where to find **Boss @ Let Them Cook**. Open that tab and complete any sign-in or folder trust prompt there.
+2. The Boss asks “What would you like to cook up?” and “Which folder is your project in?” Give it your goal and the path to a Git project with at least one commit.
 3. Open **Chef @ your-project**. After it connects, it picks up your goal and asks whether to begin. When you’re ready, tell it to go ahead.
 
 Here are a few things you can say to your Chef.
