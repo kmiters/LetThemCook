@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from ltc_launch import lookup, matches, measured_run, terminal_receipt
-from ltc_status import terminal_env
+from ltc_status import HERDR_ACCESS_RECOVERY, core_lock_access_denied, terminal_env
 from ltc_workspace import member_for_run
 from ltc_worktree import directory_identity, git_dir
 
@@ -54,5 +54,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except subprocess.CalledProcessError as error:
+        message = HERDR_ACCESS_RECOVERY if core_lock_access_denied(error) else str(error)
+        sys.exit(f'ltc-launch-ack: {message}')
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         sys.exit(f'ltc-launch-ack: {error}')
