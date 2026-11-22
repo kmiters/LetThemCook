@@ -11,8 +11,9 @@ import tempfile
 from urllib.parse import quote, urlsplit
 
 from ltc_registry import review_url
-from ltc_service_http import GATE_HEADER
-from ltc_services import managed_board_origin
+from ltc_service_board import registry_identity
+from ltc_service_http import GATE_HEADER, PROBE_PATH
+from ltc_services import managed_board_origin, managed_registry_links
 
 
 SUMMARY_MODELS = {'codex': 'gpt-6-luna', 'claude': 'haiku'}
@@ -134,21 +135,25 @@ def board_url(launcher, db, project):
 
 def tailnet_board_url(db, project):
     origin = managed_board_origin(db)
-    if not origin:
-        return None
-    target = urlsplit(origin)
     path = f"/projects/{project['id']}"
+    if guarded_route(origin, path, (200, 403)):
+        return origin.rstrip('/') + path
+    return None
+
+
+def guarded_route(origin, path, statuses):
+    if not origin:
+        return False
+    target = urlsplit(origin)
     connect = HTTPSConnection if target.scheme == 'https' else HTTPConnection
     try:
         with closing(connect(target.hostname, target.port, timeout=2)) as client:
             # Preserve the explicit port in Host, including ports 80 and 443.
             client.request('HEAD', path, headers={'Host': target.netloc})
             with client.getresponse() as response:
-                if response.status in (200, 403) and response.getheader(GATE_HEADER) == '1':
-                    return origin.rstrip('/') + path
+                return response.status in statuses and response.getheader(GATE_HEADER) == '1'
     except (OSError, HTTPException):
-        pass
-    return None
+        return False
 
 
 def plain_markdown(value):
@@ -202,17 +207,36 @@ def preview_link(url, label):
     return f'[{label}](<{target}>)'
 
 
-def usage_url(launcher):
+def local_usage_url(launcher, db, identity, *, port=None):
+    args = [str(launcher), '--link', '--attribution-db', str(db), '--require-registry', identity]
+    if port is not None:
+        args += ['--port', str(port)]
     try:
-        result = subprocess.run([str(launcher), '--link'], stdin=subprocess.DEVNULL, capture_output=True,
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, check=True, timeout=10)
         url = result.stdout.strip()
         parsed = urlsplit(url)
-        if parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' and parsed.port and url == f'http://127.0.0.1:{parsed.port}/':
+        if (parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' and parsed.port
+                and url == f'http://127.0.0.1:{parsed.port}/' and preview_state(url) == 'verified'):
             return url
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None
+
+
+def usage_url(launcher, db):
+    remote, local = managed_registry_links(db, 'usage')
+    if guarded_route(remote, PROBE_PATH, (204, 403)):
+        return remote
+    try:
+        identity = registry_identity(db)
+    except ValueError:
+        return None
+    if local:
+        verified = local_usage_url(launcher, db, identity, port=urlsplit(local).port)
+        if verified == local:
+            return verified
+    return local_usage_url(launcher, db, identity)
 
 
 def open_tasks(tasks):
@@ -246,12 +270,10 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
     summaries, _ = summarize(runs, harness, language) if harness else ({}, None)
     tailnet = tailnet_board_url(db, project)
     url = tailnet or board_url(launcher, db, project)
-    usage = usage_url(Path(launcher).with_name('ltc-usage'))
+    usage = usage_url(Path(launcher).with_name('ltc-usage'), db)
     candidates = {link for links in task_urls.values() for link in links.values() if review_url(link)}
     if url and not tailnet:
         candidates.add(url)
-    if usage:
-        candidates.add(usage)
     with ThreadPoolExecutor(max_workers=8) as pool:
         urls = sorted(candidates)
         states = dict(zip(urls, pool.map(preview_state, urls)))
@@ -308,6 +330,6 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
         label = preview_link(service['url'], label) if service.get('url') else label
         lines.append(f'- **Branch service** · {label} · {phase}')
     lines.extend(('', service_link(url, 'Project kanban', states.get(url))))
-    if states.get(usage) == 'verified':
+    if usage:
         lines.append(service_link(usage, 'Dashboard', 'verified'))
     return '\n'.join(lines)

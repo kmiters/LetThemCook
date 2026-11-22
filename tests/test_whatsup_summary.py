@@ -169,7 +169,9 @@ class WhatsupSummaryTest(unittest.TestCase):
         states = {board: 'access denied', dashboard: 'unavailable', review: 'access denied'}
         with patch.object(summary, 'request_summary') as model, \
              patch.object(summary, 'board_url', return_value=board), \
-             patch.object(summary, 'usage_url', return_value=dashboard), \
+             patch.object(summary, 'managed_registry_links', return_value=(None, dashboard)), \
+             patch.object(summary, 'registry_identity', return_value='a' * 64), \
+             patch.object(summary.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, dashboard, '')), \
              patch.object(summary, 'preview_state', side_effect=states.__getitem__):
             markdown = summary.render_summary(report, 'codex', 'Polish', REGISTRY, BOARD, task_urls=links)
         model.assert_not_called()

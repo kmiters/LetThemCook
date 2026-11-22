@@ -184,6 +184,48 @@ Check the URL in `status` from an approved second device and confirm that an
 unapproved account is denied. Stopping the board withdraws only its managed
 route and process. The existing local board remains available on its port.
 
+## Registry usage dashboard over Tailnet
+
+The same manager can restore a separate Usage dashboard and private
+foreground Serve route after restart. The dashboard reads this host's
+aggregate usage and uses the selected registry for attribution. Set
+`reviewer_logins` to a list containing only the exact login of the current
+Tailscale user. Restrict the dedicated Tailnet port to that account in the
+Tailnet policy. Use an unused loopback port so the existing local dashboard
+can keep its listener.
+
+```json
+{
+  "port": 30170,
+  "tailnet": "approved-tailnet",
+  "http_port": 23107,
+  "reviewer_logins": ["owner@example.com"]
+}
+```
+
+Include a distinct `https_port` to prefer HTTPS when the node can issue a
+certificate. Specifying `http_port` opts into HTTP over the encrypted
+Tailnet tunnel. After approval, use the stable LetThemCook checkout and
+the existing manager for this registry.
+
+```sh
+bin/ltc-services --db "$registry" usage --profile usage-tailnet.json
+bin/ltc-services --db "$registry" status
+bin/ltc-services --db "$registry" stop usage
+```
+
+The `usage` observation shows the private URL once the route passes
+verification. If only loopback is available, it shows `local_url` and the
+route failure. Re-queue after verifying a deliberate registry replacement.
+Use `--retry` after resolving a failure that exhausted the retry budget.
+
+For live verification, open the status URL on a second device signed in
+to the approved account. Confirm the dashboard loads, the usage API and
+font return HTTP 200, and the same URL fails with Tailscale disconnected
+or from an already available unapproved account. Confirm Whatsup shows
+the private link, the board still responds on its original URL, and the
+dashboard URL works again after an approved manager restart.
+
 ## Login and recovery
 
 On macOS, normal root setup and project onboarding from the stable LetThemCook

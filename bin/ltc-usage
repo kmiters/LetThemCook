@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from ltc_service_board import registry_identity
+from ltc_service_usage import REGISTRY_HEADER
 from ltc_usage import UsageIndex, source_roots
 
 ASSETS = Path(__file__).resolve().parent.parent / 'usage'
@@ -34,6 +36,13 @@ def load_panel(directory):
     return files
 
 
+def current_registry(db):
+    try:
+        return registry_identity(db)
+    except ValueError:
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -44,6 +53,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get_all('Host') != [f'127.0.0.1:{self.server.server_port}']:
             self.send_error(403)
+            return
+        expected = getattr(self.server, 'required_registry', None)
+        if expected and current_registry(self.server.registry) != expected:
+            self.send_error(503)
             return
         if self.path == '/favicon.ico':
             self.send_response(204)
@@ -64,6 +77,9 @@ class Handler(BaseHTTPRequestHandler):
             body, mime = str(os.getpid()).encode(), 'text/plain'
         elif self.path == '/api/usage':
             body, mime = json.dumps(self.server.index.snapshot(), separators=(',', ':')).encode(), 'application/json'
+            if expected and current_registry(self.server.registry) != expected:
+                self.send_error(503)
+                return
         elif self.path in ROUTES:
             name, mime = ROUTES[self.path]
             body = (ASSETS / name).read_bytes()
@@ -75,6 +91,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('X-LTC-Renderer', renderer)
         if self.path == '/health':
             self.send_header('X-LTC-Usage', self.server.identity)
+            registered = getattr(self.server, 'registry_identity', None)
+            if registered and registered == current_registry(self.server.registry):
+                self.send_header(REGISTRY_HEADER, registered)
         self.send_header('Content-Type', mime + '; charset=utf-8' if mime.startswith(('text/', 'application/json')) else mime)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
@@ -85,13 +104,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
-def listener(port, identity):
+def listener(port, identity, required_registry=None):
     client = HTTPConnection('127.0.0.1', port, timeout=2)
     try:
         client.request('GET', '/health')
         response = client.getresponse()
         advertised = response.getheader('X-LTC-Usage', '')
-        if response.status == 200 and (advertised == identity or (
+        registry_matches = (required_registry is None
+                            or response.headers.get_all(REGISTRY_HEADER) == [required_registry])
+        if response.status == 200 and registry_matches and (advertised == identity or (
                 identity is None and re.fullmatch(r'[0-9a-f]{64}', advertised))):
             pid = int(response.read(32))
             if pid > 0:
@@ -114,18 +135,23 @@ def main():
     modes.add_argument('--link', action='store_true', help='Print the URL of an existing Usage listener')
     parser.add_argument('--attribution-db', type=Path, default=os.environ.get('LTC_USAGE_DB') or None,
                         help='Read verified project attribution from this registry')
+    parser.add_argument('--require-registry', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('port must be between 1 and 65535')
     roots = source_roots()
     paths = [Path(__file__).resolve(), *(p.resolve() for group in roots.values() for p in group)]
     registry = (args.attribution_db or ASSETS.parent / '.letthemcook/registry.sqlite3').expanduser().resolve()
+    required = args.require_registry
+    registered = current_registry(registry)
+    if required is not None and (not (args.serve or args.link) or registered != required):
+        raise ValueError('Dashboard registry identity does not match')
     identity = sha256(os.fsencode(os.pathsep.join(map(str, [*paths, registry])))).hexdigest()
     url = f'http://127.0.0.1:{args.port}/'
     if args.link:
         # With default settings the dashboard is host-wide. Its serving checkout
         # and counter roots can differ from those of this Whatsup invocation.
-        if not listener(args.port, identity if args.attribution_db else None):
+        if not listener(args.port, identity if args.attribution_db and not required else None, required):
             raise ValueError('Dashboard is unavailable')
         print(url)
         return
@@ -138,6 +164,9 @@ def main():
                 server.panel = None
             server.index = UsageIndex(roots, attribution_db=registry)
             server.identity = identity
+            server.registry = registry
+            server.registry_identity = registered
+            server.required_registry = required
             print(url, flush=True)
             server.serve_forever()
         return

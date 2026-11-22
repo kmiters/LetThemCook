@@ -25,6 +25,7 @@ from ltc_service_runtime import (
     Endpoint, HOST, Owned, check_listener, http_ok, listeners, route_entries,
     tailnet_config, tailnet_node, verified_route,
 )
+from ltc_service_usage import UsageBackend
 from ltc_workspace import (
     checked_member_path, git_paths, has_members_table, member_for_run, members_for, select_member,
 )
@@ -34,6 +35,7 @@ from ltc_worktree import directory_identity, git, git_dir, registered_worktrees,
 ERRORS = (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException)
 RETRIES = 3
 OPEN = {'todo', 'in_progress', 'blocked'}
+REGISTRY_BACKENDS = {'board': BoardBackend, 'usage': UsageBackend}
 
 
 def registry(path, *, readonly=False):
@@ -82,8 +84,8 @@ def endpoint_settings(data):
         raise ValueError('startup_seconds must be an integer from 1 to 60')
 
 
-def tailnet_settings(data, *, board=False):
-    label = 'A board' if board else 'A visual preview'
+def tailnet_settings(data, *, kind='preview'):
+    label = {'board': 'A board', 'usage': 'A dashboard', 'preview': 'A visual preview'}[kind]
     if not isinstance(data.get('tailnet'), str) or not data['tailnet'].strip():
         raise ValueError(f'{label} requires the approved Tailscale tailnet name')
     ports = tailnet_ports(data)
@@ -92,7 +94,7 @@ def tailnet_settings(data, *, board=False):
         raise ValueError(f'{label} requires dedicated Tailnet ports distinct from the loopback port')
     if len(set(ports)) != len(ports):
         raise ValueError('HTTP and HTTPS need different Tailnet ports')
-    if board or {'http_port', 'reviewer_logins', 'interactive'} & data.keys():
+    if kind in REGISTRY_BACKENDS or {'http_port', 'reviewer_logins', 'interactive'} & data.keys():
         reviewers = data.get('reviewer_logins')
         if (not isinstance(reviewers, list) or not reviewers
                 or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._%+!&'=/-]+@[A-Za-z0-9.-]+", value)
@@ -101,14 +103,16 @@ def tailnet_settings(data, *, board=False):
             raise ValueError('Provide explicit, unique Tailscale reviewer_logins')
 
 
-def board_spec(db, path):
+def registry_service_spec(db, path, kind):
     data = json.loads(path.read_text())
     supported = {'port', 'tailnet', 'https_port', 'http_port', 'reviewer_logins', 'startup_seconds'}
     if not isinstance(data, dict) or set(data) - supported:
-        raise ValueError('Invalid board profile keys')
+        raise ValueError(f'Invalid {kind} profile keys')
     endpoint_settings(data)
-    tailnet_settings(data, board=True)
-    return {'kind': 'board', 'project': None, 'path': str(db),
+    tailnet_settings(data, kind=kind)
+    if kind == 'usage' and len(data['reviewer_logins']) != 1:
+        raise ValueError('Dashboard requires exactly one approved Tailscale login')
+    return {'kind': kind, 'project': None, 'path': str(db),
             'identity': registry_identity(db), 'profile': data}
 
 
@@ -298,7 +302,7 @@ def queue(conn, key, spec, *, retry=False):
                 raise ValueError(f"Local endpoint conflicts with {row['key']}")
             if set(tailnet_ports(current)).intersection(tailnet_ports(previous)):
                 raise ValueError(f"Tailnet port conflicts with {row['key']}")
-            if 'board' in (spec['kind'], previous_spec['kind']) and (
+            if REGISTRY_BACKENDS.keys() & {spec['kind'], previous_spec['kind']} and (
                     current['port'] in tailnet_ports(previous) or previous['port'] in tailnet_ports(current)):
                 raise ValueError(f"Local and Tailnet ports conflict with {row['key']}")
         conn.execute('''INSERT INTO services (key, spec, generation, enabled) VALUES (?, ?, 1, 1)
@@ -336,35 +340,43 @@ def status_rows(conn):
         yield result
 
 
-def managed_board_origin(db):
-    """Read the latest verified private board route for this registry."""
+def managed_registry_links(db, kind):
+    """Read fresh links for a registry-scoped service."""
     try:
         path = service_db(db)
         if not path.is_file():
-            return None
+            return None, None
         with closing(registry(path, readonly=True)) as store:
-            row = store.execute("SELECT * FROM services WHERE key='board' AND enabled=1").fetchone()
+            row = store.execute("SELECT * FROM services WHERE key=? AND enabled=1", (kind,)).fetchone()
         if not row or not row['observation']:
-            return None
+            return None, None
         observation = json.loads(row['observation'])
-        if not fresh_observation(row, observation) or observation.get('state') != 'ready':
-            return None
+        if not fresh_observation(row, observation) or observation.get('state') not in ('ready', 'local_only'):
+            return None, None
         spec = json.loads(row['spec'])
-        if spec['kind'] != 'board' or spec['project'] is not None or spec['path'] != str(db):
-            return None
+        if (spec['kind'] != kind or spec['project'] is not None or spec['path'] != str(db)
+                or spec['identity'] != registry_identity(db)):
+            return None, None
+        local = observation.get('local_url')
+        local_port = spec['profile'].get('port')
+        if type(local_port) is not int or not 1024 <= local_port <= 65535 or local != f'http://{HOST}:{local_port}/':
+            local = None
         url = observation.get('url')
-        if not review_url(url or ''):
-            return None
+        if observation['state'] != 'ready' or not review_url(url or ''):
+            return None, local
         parsed = urlsplit(url)
         host, port = parsed.hostname, parsed.port
         if (re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net', host)
                 and port and url == f'{parsed.scheme}://{host}:{port}/'
-                and spec['profile'].get(f'{parsed.scheme}_port') == port
-                and spec['identity'] == registry_identity(db)):
-            return url
+                and spec['profile'].get(f'{parsed.scheme}_port') == port):
+            return url, local
+        return None, local
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError, IndexError):
-        pass
-    return None
+        return None, None
+
+
+def managed_board_origin(db):
+    return managed_registry_links(db, 'board')[0]
 
 
 def project_observations(db, project, valid_runs):
@@ -524,7 +536,7 @@ class Manager:
 
     def share(self, service, spec):
         settings = spec['profile']
-        is_board = spec.get('kind') == 'board'
+        registry_backend = spec.get('kind') in REGISTRY_BACKENDS
         node = tailnet_node(self.tailscale, settings['tailnet'])
         service.https_eligible = node.has_https
         scheme = 'https' if node.has_https and 'https_port' in settings else 'http'
@@ -533,11 +545,11 @@ class Manager:
         port = settings[f'{scheme}_port']
         origin = f'{scheme}://{node.name}:{port}'
         reviewers = settings.get('reviewer_logins')
-        interactive = None if is_board else settings.get('interactive')
+        interactive = None if registry_backend else settings.get('interactive')
         if scheme == 'http' and interactive and not interactive.get('allow_http'):
             raise ValueError('HTTPS unavailable and interactive HTTP is not authorized for this preview')
-        if is_board and not reviewers:
-            raise ValueError('Tailnet board requires verified reviewer logins')
+        if registry_backend and not reviewers:
+            raise ValueError('Registry service requires verified reviewer logins')
         if (scheme == 'http' or interactive) and not reviewers:
             raise ValueError('Tailnet HTTP requires verified reviewer logins')
         if reviewers and (not node.native_tunnel or (scheme == 'http' and not node.address)):
@@ -557,18 +569,18 @@ class Manager:
         if service.route is None:
             if list(route_entries(tailnet_config(self.tailscale), port)):
                 raise ValueError(f'Tailscale Serve or Funnel already uses port {port}')
-            if (is_board or scheme == 'http') and any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
+            if (registry_backend or scheme == 'http') and any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
                 raise ValueError(f'Local TCP listener already uses Tailnet port {port}')
             if service.route_starts >= RETRIES:
                 raise ValueError('Tailscale Serve retry limit reached; fix the issue and queue the service again')
             service.route_starts += 1
             endpoint = service.endpoint
-            local_port = service.backend.port if is_board else endpoint.port
+            local_port = service.backend.port if registry_backend else endpoint.port
             target = f'http://{HOST}:{local_port}'
             if reviewers:
                 options = {'interactive': interactive} if interactive else {}
-                if is_board:
-                    options['board'] = service.backend
+                if registry_backend:
+                    options['registry_backend'] = service.backend
                 service.gate = endpoint = PreviewGate(origin, reviewers, local_port, **options)
                 target = endpoint.target
             log = self.runtime / f'{digest(spec)}.serve.log'
@@ -594,11 +606,12 @@ class Manager:
         service.route_url = f'{origin}/'
         return service.route_url
 
-    def reconcile_board(self, row, service, spec, observation):
+    def reconcile_registry_service(self, row, service, spec, observation):
+        kind = spec['kind']
         settings = spec['profile']
         db = Path(self.source.execute('PRAGMA database_list').fetchone()[2])
         if str(db) != spec['path'] or registry_identity(db) != spec['identity']:
-            raise ValueError('Board registry identity changed; confirm it and queue the board again')
+            raise ValueError(f'{kind.capitalize()} registry identity changed; confirm it and queue the {kind} again')
         if service.generation != row['generation']:
             service.close()
             service.generation = row['generation']
@@ -611,13 +624,13 @@ class Manager:
                 raise
         else:
             if service.starts >= RETRIES:
-                raise ValueError('Board retry limit reached; fix the issue and queue the board again')
+                raise ValueError(f'{kind.capitalize()} retry limit reached; fix the issue and queue the {kind} again')
             port = settings['port']
             if any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
-                raise ValueError(f'Local TCP listener already uses board port {port}')
+                raise ValueError(f'Local TCP listener already uses {kind} port {port}')
             service.starts += 1
-            log = self.runtime / f'{digest(spec)}.board.log'
-            service.backend = BoardBackend.start(spec, port, log, self.lock)
+            log = self.runtime / f'{digest(spec)}.{kind}.log'
+            service.backend = REGISTRY_BACKENDS[kind].start(spec, port, log, self.lock)
             deadline = time.monotonic() + settings['startup_seconds']
             while True:
                 try:
@@ -625,7 +638,7 @@ class Manager:
                     break
                 except ERRORS as error:
                     if not service.backend.worker.alive() or time.monotonic() >= deadline:
-                        raise ValueError(f'Board failed readiness: {error}; see {log}') from error
+                        raise ValueError(f'{kind.capitalize()} failed readiness: {error}; see {log}') from error
                     time.sleep(0.15)
         result = {**observation, 'state': 'ready', 'pid': service.backend.worker.process.pid,
                   'local_url': f'http://{HOST}:{service.backend.port}/'}
@@ -648,8 +661,8 @@ class Manager:
                                        (row['key'], row['generation']))
             return observation
 
-        if spec['kind'] == 'board':
-            return self.reconcile_board(row, service, spec, observation)
+        if spec['kind'] in REGISTRY_BACKENDS:
+            return self.reconcile_registry_service(row, service, spec, observation)
         if is_preview:
             tree, identity = preview_source(self.source, spec['project'], spec['task'], spec['run'])
             if [str(tree), identity] != [spec['path'], spec['identity']]:

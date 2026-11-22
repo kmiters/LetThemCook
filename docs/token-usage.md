@@ -1,8 +1,10 @@
-# Local token usage dashboard
+# Token usage dashboard
 
 From your LetThemCook checkout, run `bin/ltc-usage` and open the printed link on the same computer. The default is [the local token dashboard](http://127.0.0.1:30169/). The command starts a detached Python 3 listener or reuses the matching one and prints its PID. It never opens a browser. The task board and registry run independently.
 
 Bookmark the link. After a reboot or a stop, run the same command from the checkout that contains the dashboard. The fixed loopback port preserves the URL. If another application already owns port 30169, the launcher leaves it alone. Choose a free port with `bin/ltc-usage --port NUMBER` and keep using that number. For a foreground listener, run `bin/ltc-usage --serve` and stop it with Ctrl-C. To stop a detached listener, check its printed PID with `ps -p PID -o command=`, confirm the checkout path and `ltc-usage --serve --port NUMBER`, then run `kill PID`.
+
+For access from another device on the same Tailscale account, use the [managed Tailnet dashboard](project-services.md#registry-usage-dashboard-over-tailnet). Its link is available in service status and Whatsup.
 
 ## Period filters and history
 
@@ -30,7 +32,7 @@ The index is private to the process and disappears when it stops. The launcher w
 
 **Zużycie według projektu** partitions local observed tokens and observation counts for the current period, source and model. **Nieprzypisane** includes reconciled volume with insufficient or conflicting project evidence. The coverage line uses observed totals as its denominator. Source gaps can hide additional volume of unknown size. The latest source time is UTC and describes the newest counter used in the selection. Daily buckets follow the host's local calendar and the earliest observation timestamp for each deduplicated response.
 
-Usage opens the registry read-only and refreshes evidence on the same schedule as counters. `--attribution-db DATABASE` selects it explicitly. The default is `LTC_USAGE_DB` or `.letthemcook/registry.sqlite3` in the checkout containing Usage. Usage settings are independent of the project and registry selected for task commands. The registry path participates in listener identity. Stop an older owned listener before upgrading on the same port. Whatsup uses `ltc-usage --link` to find a running dashboard on `LTC_USAGE_PORT` or the default port. With default attribution settings it can link to the host-wide dashboard started from another checkout. When there is no verified dashboard link, Whatsup omits the footer entry. `--port` overrides `LTC_USAGE_PORT`.
+Usage opens the registry read-only and refreshes evidence on the same schedule as counters. `--attribution-db DATABASE` selects it explicitly. The default is `LTC_USAGE_DB` or `.letthemcook/registry.sqlite3` in the checkout containing Usage. Usage settings are independent of the project and registry selected for task commands. The registry path participates in listener identity. Stop an older owned listener before upgrading on the same port. Whatsup prefers the live private route for its registry, then the managed loopback endpoint, then a running loopback dashboard on `LTC_USAGE_PORT` or the default port. Each fallback must identify the same registry. If none passes verification, Whatsup omits the dashboard link. The footer contains only the link.
 
 ### Registry contract for #95 and later producers
 
