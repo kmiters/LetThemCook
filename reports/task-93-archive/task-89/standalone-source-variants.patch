@@ -1,0 +1,37 @@
+diff --git a/panels/REPORT.md b/panels/REPORT.md
+index 7d6ee1ac0869c21174c67d6cd2ecebef2a1ec3b4..fb81562bfcb0d5632c76de046bd38230e85e64d2 100644
+--- a/panels/REPORT.md
++++ b/panels/REPORT.md
+@@ -7 +7 @@
+-The report builds on the prepared local commits for #84 (foundation), #87 (Usage) and #88 (board), through `8d48ac7`. These stages await product review. The report uses their lockfile, tokens and shared primitives. It adds a neutral Badge variant and labels Cards with their existing heading ID. The foundation preview and real reports use the same generated template. A full panel build rebuilds the dependent distributions.
++This worktree starts from `87a262a`. Tasks #84 (foundation), #87 (Usage) and #88 (board) are pending acceptance. The local build uses the #84 lockfile, tokens and New York static report design, with the compatible shared primitives from the #87/#88 proposals. The report adds a neutral Badge variant, labels Cards with their existing heading ID and uses report-specific layout CSS. Only the build inputs needed for these sources are included. Neither build nor runtime reads another worktree. On acceptance, reconcile the shared files and the report build/test commands with whichever panel changes have been accepted.
+@@ -13 +13 @@ npm ci
+-npm run build
++npm run build:report
+@@ -32,6 +31,0 @@ The headless check opens both local files, verifies actual HTTP blocking with a
+-
+-### Review evidence for #89
+-
+-The completed offline Chrome run covered both renderers at 1100 px in light mode, 320 px in dark mode, and 640 px with 200% document zoom. It found no extra resource loads, horizontal overflow or axe violations. Both links showed visible keyboard focus. Each renderer's p90 largest contentful paint was 40 ms across ten cold opens. Regenerating both HTML files on the combined #84/#87/#88 base produced byte-for-byte matches with those reviewed files.
+-
+-The final change to the headless test compares each renderer's computed light and dark card colors. The earlier successful run checked the dark color against fixed RGB values. The new comparison remains unverified. Automatic permission approval for the additional Chrome run timed out before reaching a decision. The Chef directed the Cook to retain the completed run. The wrapper confirmed session shutdown, including all 20 cold-open sessions. The sandbox denied the separate process-list read, so helper PID exit could not be confirmed independently.
+diff --git a/panels/package.json b/panels/package.json
+index ff6b4aac97cfce523eee1d0941fbe42aa504584d..f7076081a8cdfdce969ce0168a8875450247055f 100644
+--- a/panels/package.json
++++ b/panels/package.json
+@@ -11,6 +11,3 @@
+-    "build": "python3 scripts/statuses.py && tsc --noEmit && npm run build:foundation && npm run build:usage && npm run build:board",
+-    "build:foundation": "vite build && npm run build:report && node --import tsx scripts/package.tsx",
+-    "build:usage": "node --import tsx scripts/build-usage-pilot.tsx",
+-    "build:board": "node --import tsx scripts/build-board-pilot.ts",
+-    "test": "node --import tsx --test src/components.test.tsx src/board-pilot.test.tsx src/report.test.tsx",
+-    "build:report": "node --import tsx scripts/build-report.tsx"
++    "build": "npm run build:report",
++    "build:report": "tsc --noEmit && node --import tsx scripts/build-report.tsx",
++    "test": "node --import tsx --test src/report.test.tsx"
+diff --git a/panels/src/report.test.tsx b/panels/src/report.test.tsx
+index 22b78fd562292237b04c8f8460b92fc31b50e998..999d59ac96834463a2d27b75014e767121bc8d72 100644
+--- a/panels/src/report.test.tsx
++++ b/panels/src/report.test.tsx
+@@ -14 +13,0 @@ test('the distributed document is the shared component tree with the current sem
+-  assert.equal(read('dist/report.template.html'), read('../reports/panel/report.template.html'))

@@ -1,0 +1,32 @@
+"""Run the unmodified launcher interface in an isolated copy with a corrupt pack."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from subprocess import Popen, check_output, PIPE
+import shutil, socket, os, sys
+root = Path.cwd()
+with TemporaryDirectory(prefix='ltc-87-rollback-') as tmp:
+    path = Path(tmp)
+    (path/'bin').mkdir()
+    for name in ['ltc-usage','ltc_usage.py','ltc_usage_prices.py']:
+        shutil.copy2(root/'bin'/name, path/'bin'/name)
+    shutil.copytree(root/'usage', path/'usage', ignore=shutil.ignore_patterns('chart'))
+    (path/'usage/panel/panel.css').write_text('damaged')
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1',0))
+        port=probe.getsockname()[1]
+    launcher = str(path/'bin/ltc-usage')
+    proc=Popen([launcher,'--serve','--port',str(port)],stdout=PIPE,stderr=PIPE,text=True)
+    try:
+        url=proc.stdout.readline().strip()
+        assert url == f'http://127.0.0.1:{port}/'
+        for _ in range(2):
+            assert check_output([launcher,'--port',str(port)],text=True).strip()==url
+        assert check_output(['curl','-fsS',url+'health'],text=True)==str(proc.pid)
+        headers=check_output(['curl','-fsSI',url+'?renderer=shared'], text=True)
+        assert 'X-LTC-Renderer: classic-fallback' in headers
+        assert check_output(['curl','-fsS',url+'?renderer=shared']) == check_output(['curl','-fsS',url])
+        print('Classic launch URL reused twice; exact owned PID, GET/HEAD and byte-for-byte fallback verified.')
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+        print('Isolated fallback server exited.')

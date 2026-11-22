@@ -1,0 +1,44 @@
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import runpy, sys, subprocess
+from threading import Thread, Event
+from unittest.mock import Mock
+from uuid import uuid4
+root=Path.cwd()
+sys.path.insert(0,str(root/'bin'))
+app=runpy.run_path(str(root/'bin/ltc-usage'))
+release=Event()
+class Fixture(app['Handler']):
+    def do_GET(self):
+        if self.path == '/api/usage' and not release.is_set():
+            release.wait(30)
+            self.send_error(503)
+        else:
+            super().do_GET()
+session='ltc-usage87-initial-'+uuid4().hex[:9]
+browser=['/Users/kmita/dev/LetThemCook/bin/ltc-browser',session]
+def check(script):
+    result=subprocess.run([*browser,'run'],input=script,text=True,capture_output=True,timeout=45)
+    if result.returncode: raise RuntimeError(result.stdout + result.stderr)
+with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
+    server.panel=app['load_panel'](root/'usage/panel')
+    server.index=Mock()
+    server.index.snapshot.return_value=dict(rows=[],sources={},today='2026-11-21',updated='1',pricing_version='fixture')
+    worker=Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        check(f"""await page.open('http://127.0.0.1:{server.server_port}/?renderer=shared')
+await page.wait('#status')
+if (!await page.eval(() => !document.querySelector('#status').hidden && document.querySelector('#usage-filters').disabled)) throw Error('Loading state')""")
+        release.set()
+        check("""await page.wait('#usage-error:not([hidden]) [role=alert]')
+await page.eval(() => document.querySelector('#usage-error button').focus())
+await page.press('Enter')
+await page.wait('#empty-history:not([hidden])')
+if (!await page.eval(() => document.querySelector('#average').textContent === 'Brak historii' && !document.querySelector('#usage-filters').disabled && document.activeElement.id === 'filter')) throw Error('Empty/retry state')""")
+        print('Slow first API, initial 503, keyboard retry, genuinely empty snapshot and restored focus passed.')
+    finally:
+        release.set()
+        subprocess.run([*browser,'stop'],check=True,timeout=20,stdout=subprocess.DEVNULL)
+        server.shutdown()
+        worker.join()

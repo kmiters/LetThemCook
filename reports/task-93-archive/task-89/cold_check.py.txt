@@ -1,0 +1,40 @@
+from pathlib import Path
+import subprocess, json, uuid, math
+folder = Path(__file__).resolve().parent
+browser = '/Users/kmita/dev/LetThemCook/bin/ltc-browser'
+samples = {'classic': [], 'shared': []}
+for i in range(10):
+    for arm in (list(samples) if i % 2 == 0 else reversed(samples)):
+        session = 'ltc-report89-cold-' + uuid.uuid4().hex[:12]
+        print(session, arm, end=' ', flush=True)
+        args = [browser, session]
+        script = 'await page.open(' + json.dumps((folder/(arm+'.html')).as_uri()) + ''')
+await page.wait('#validation-3')
+const ms = await page.eval(async () => {
+  await document.fonts.ready
+  await new Promise(done => setTimeout(done, 180))
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Missing LCP sample')), 3000)
+    const observer = new PerformanceObserver(list => {
+      clearTimeout(timer)
+      observer.disconnect()
+      resolve(list.getEntries().at(-1).startTime)
+    })
+    observer.observe({ type: 'largest-contentful-paint', buffered: true })
+  })
+})
+console.log(ms)
+'''
+        try:
+            result = subprocess.run(args+['run'], input=script, text=True, capture_output=True, timeout=60, check=True)
+            samples[arm].append(float(result.stdout.strip()))
+            if i == 0:
+                tree = subprocess.run(args+['snapshot'], text=True, capture_output=True, timeout=30, check=True).stdout
+                (folder/(arm+'-ax.txt')).write_text(tree)
+            print(samples[arm][-1], flush=True)
+        finally:
+            subprocess.run(args+['stop'], check=True, timeout=30)
+p90 = {arm: sorted(values)[math.ceil(len(values)*.9)-1] for arm,values in samples.items()}
+ceiling = p90['classic'] + max(100, p90['classic']*.1)
+print(json.dumps(dict(raw=samples,p90=p90,ceiling=ceiling)),flush=True)
+raise SystemExit(int(p90['shared'] > ceiling))

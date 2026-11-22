@@ -1,0 +1,36 @@
+diff --git a/panels/scripts/check_usage.py b/panels/scripts/check_usage.py
+index 55d93822535fe15776f0978025f561162e2c73db..4474a83b0761c68b41a71a0d9e183fde5860a808 100644
+--- a/panels/scripts/check_usage.py
++++ b/panels/scripts/check_usage.py
+@@ -38,9 +38,2 @@ for (const query of ['', '?renderer=shared']) {
+-  await page.eval(async () => {
+-    const bar = document.querySelector('.recharts-surface rect[fill]')
+-    const box = bar.getBoundingClientRect()
+-    const event = {bubbles:true, clientX:box.x + box.width/2, clientY:box.y + box.height/2}
+-    bar.dispatchEvent(new MouseEvent('mousemove',event))
+-    await new Promise(done => requestAnimationFrame(done))
+-    bar.dispatchEvent(new MouseEvent('click',event))
+-    await new Promise(done => requestAnimationFrame(done))
+-  })
++  await page.eval(() => document.querySelector('.recharts-surface rect[fill]').setAttribute('data-first-bar',''))
++  await page.click('[data-first-bar]')
+diff --git a/panels/scripts/cold_open.py b/panels/scripts/cold_open.py
+index 05302fd1d9cf71aca0ff3546c34b248319a8a14a..9919ce8ae3ee08e9a4d5170e2965694a68810e72 100644
+--- a/panels/scripts/cold_open.py
++++ b/panels/scripts/cold_open.py
+@@ -15 +15,2 @@ const result = await page.eval(async () => {
+-  WAIT_FOR_CHART_PAINT
++  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
++  await new Promise(done => setTimeout(done, 150))
+@@ -30,5 +30,0 @@ console.log(JSON.stringify(result))
+-# Let Chrome deliver the chart's paint entry before reading buffered LCP.
+-CHART_PAINT = """await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+-  await new Promise(done => setTimeout(done, 150))"""
+-
+-
+@@ -36,2 +32 @@ def measure(browser, origin, arm, panel):
+-    prefix = 'ltc-usage-cold87-' if panel == 'usage' else 'ltc-panel-cold-'
+-    session = prefix + uuid4().hex[:16]
++    session = f'ltc-{panel}-cold87-' + uuid4().hex[:16]
+@@ -43 +37,0 @@ def measure(browser, origin, arm, panel):
+-    script = script.replace('WAIT_FOR_CHART_PAINT', CHART_PAINT if panel == 'usage' else '')
