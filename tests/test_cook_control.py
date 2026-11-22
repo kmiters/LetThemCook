@@ -6,11 +6,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+
+from chef_fixture import bind_chef
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
-from ltc_worktree import WEEK, git_dir, record_creation
+from ltc_launch import reserve, setup, task_lock, update
+from ltc_registry import ensure_reports
+from ltc_worktree import ORIGIN_MARKER, WEEK, directory_identity, git_dir, project_identity, record_creation
 
 WEEK_NS = WEEK * 10**9
 
@@ -48,13 +53,23 @@ class CookControlTest(unittest.TestCase):
         hc.write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
-state = Path(os.environ['STATE'])
+state = Path(os.environ.get('STATE_' + sys.argv[2], os.environ['STATE']))
 log = Path(os.environ['LOG'])
 with log.open('a') as f: f.write(json.dumps({'args':sys.argv[1:], 'session':os.environ.get('HC_SESSION'), 'socket':os.environ.get('HC_SOCKET')}) + '\\n')
 if sys.argv[1] == 'get':
+    if sys.argv[2] == 'chef' and os.environ.get('TEST_CHEF'):
+        print(os.environ['TEST_CHEF'])
+        sys.exit(0)
     if not state.exists(): sys.exit(int(os.environ.get('MISSING_HC_EXIT', '3')))
     print(state.read_text())
 elif sys.argv[1] == 'kill':
+    if os.environ.get('PAUSE_CLOSE'):
+        import time
+        pause = Path(os.environ['PAUSE_CLOSE'])
+        pause.touch()
+        for _ in range(200):
+            if not pause.exists(): break
+            time.sleep(.02)
     data = json.loads(state.read_text()); data['state'] = 'finished'; state.write_text(json.dumps(data))
 elif sys.argv[1] == 'rm':
     if os.environ.get('FAIL_RM'): sys.exit(1)
@@ -97,6 +112,13 @@ elif interrupt_after == 'worktree remove':
         remove(*args, **kwargs)
         os._exit(87)
     control.remove_worktree = crash_after_remove
+elif interrupt_after == 'cache entry':
+    unlink = os.unlink
+    def crash_after_unlink(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path in ('a', 'b'):
+            os._exit(87)
+    os.unlink = crash_after_unlink
 
 if path.endswith('/ltc_cook_control.py'):
     sys.exit(control.main())
@@ -104,7 +126,7 @@ runpy.run_path(path, run_name='__main__')
 """
             cmd = [sys.executable, '-c', script, path,
                    '' if now is None else str(now), interrupt_after or '', *args]
-        return subprocess.run(cmd, env=self.env, text=True, capture_output=True)
+        return subprocess.run(cmd, env=self.env, text=True, capture_output=True, timeout=30)
 
     def done(self):
         with sqlite3.connect(self.db) as conn:
@@ -122,6 +144,62 @@ runpy.run_path(path, run_name='__main__')
 
     def commands(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def git(self, *args, checkout=None):
+        return subprocess.check_output(['git', '-C', checkout or self.project, *args], text=True).strip()
+
+    def managed(self, *, delivered=False):
+        delivery = 'test-managed-delivery'
+        admin = git_dir(self.worktree)
+        (admin / ORIGIN_MARKER).write_text(delivery)
+        with sqlite3.connect(self.db) as conn:
+            setup(conn)
+            ensure_reports(conn)
+            reserve(conn, 1, delivery, 'cook', project_identity(self.project), [], 1, None, None)
+            now = time.time()
+            update(conn, 1, git_ready_at=now, ack_at=None if delivered else now, delivery_at=now,
+                   stage='delivered' if delivered else 'acknowledged', terminal_intent_at=now,
+                   git_admin=json.dumps(directory_identity(admin)), git_tree=json.dumps(directory_identity(self.worktree)))
+            conn.execute('UPDATE worktree_origins SET token=?', (delivery,))
+            if not delivered:
+                conn.execute("""INSERT INTO cook_reports(run_id,outcome,validation,review_url)
+                                VALUES (1,'Reviewed','checks passed','')""")
+        self.labels.update({'ltc.generation': '1', 'ltc.delivery': delivery})
+        self.state.write_text(json.dumps({'address': 't1', 'state': 'live', 'status': {'state': 'idle'},
+                                          'labels': self.labels}))
+
+    def authorize(self, tree, target='refs/heads/main', *, ok=True):
+        return self.managed_command('authorize', '--report-id=1', '--approval=fixture-message-9',
+                                    '--source-tree=' + tree, '--target=' + target,
+                                    '--target-before=' + self.git('rev-parse', target), ok=ok)
+
+    def managed_command(self, name, *options, ok=True, interrupt_after=None):
+        result = self.call(name, *options, '--', '1', interrupt_after=interrupt_after)
+        self.assertEqual(result.returncode, 0 if ok else 1, result)
+        return json.loads(result.stdout)
+
+    def prepare_integration(self, target='refs/heads/release', *, land=True):
+        self.managed()
+        if target != 'refs/heads/main':
+            self.git('branch', target.removeprefix('refs/heads/'))
+        (self.worktree / 'file').write_text('accepted')
+        self.git('add', 'file', checkout=self.worktree)
+        tree = self.git('write-tree', checkout=self.worktree)
+        authorized = self.authorize(tree, target)
+        self.assertEqual(authorized['state'], 'authorized')
+        self.git('commit', '-qm', 'accepted', checkout=self.worktree)
+        source = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        if land:
+            self.git('switch', target.removeprefix('refs/heads/'))
+            self.git('merge', '--ff-only', source)
+        self.done()
+        return source, target
+
+    def finalize(self, source, target_after=None, **kwargs):
+        return self.managed_command('finalize', *self.finalize_args(source, target_after), **kwargs)
+
+    def finalize_args(self, source, target_after=None):
+        return ('--source-commit=' + source, '--target-after=' + (target_after or source))
 
     def test_send_checks_identity_and_session(self):
         result = self.call('send', '1', 'Follow up')
@@ -549,6 +627,369 @@ runpy.run_path(path, run_name='__main__')
         batch = json.loads(retry.stdout)
         self.assertEqual(batch['batch_id'], 1)
         self.assertTrue(batch['results'][0]['reconciled'])
+
+    def test_confirmed_release_closes_cook_and_removes_only_managed_resources(self):
+        source, target = self.prepare_integration()
+        self.assertNotEqual(self.git('rev-parse', 'refs/heads/main'), source)
+        check = self.call('check', '--target=' + target, '--', '1')
+        self.assertEqual(check.returncode, 0, check)
+        self.assertTrue(json.loads(check.stdout)['safe_to_remove'])
+        cache = Path(self.managed_command('cache-create')['cache'])
+        populated = self.call('cache-use', '--approval=fixture-deps', '1', '--', sys.executable, '-c',
+                              "import os; from pathlib import Path; "
+                              "(Path(os.environ['LTC_MANAGED_CACHE']) / 'packages').write_text('reproducible')")
+        self.assertEqual(populated.returncode, 0, populated)
+        self.managed_command('cache-seal', '--recipe=fixture packages from locked versions')
+        self.assertIn('Use finalize', self.cleanup(ok=False)['reason'])
+        admin = git_dir(self.worktree)
+        result = self.finalize(source)
+        self.assertEqual(result['state'], 'completed')
+        self.assertEqual(result['target'], target)
+        self.assertTrue(all(result[key] for key in ('integrated_at', 'terminal_closed_at',
+                                                     'worktree_removed_at', 'cache_removed_at')))
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.worktree.exists())
+        self.assertFalse(admin.exists())
+        self.assertFalse(cache.exists())
+        self.assertEqual(self.git('rev-parse', target), source)
+        self.assertEqual(self.finalize(source), result)
+        self.assertEqual(self.managed_command('finalization-status'), result)
+        self.assertEqual([c['args'][0] for c in self.commands() if c['args'][0] != 'get'], ['kill', 'rm'])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT validation FROM cook_reports WHERE id=1').fetchall(),
+                             [('checks passed',)])
+            self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_target_move_and_cherry_pick_preserve_cook(self):
+        source, target = self.prepare_integration(land=False)
+        self.git('switch', target.removeprefix('refs/heads/'))
+        self.git('cherry-pick', source)
+        # Git may produce the identical commit when both parent and metadata
+        # happen to match. Rewrite the message without changing the tree.
+        self.git('commit', '--amend', '-qm', 'different revision')
+        after = self.git('rev-parse', target)
+        self.assertIn('no longer names', self.finalize(source, ok=False)['reason'])
+        result = self.finalize(source, after, ok=False)
+        self.assertIn('exact Cook commit', result['reason'])
+        self.assertIsNone(result['integrated_at'])
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_fresh_approval_supersedes_a_changed_source_and_retains_history(self):
+        self.managed()
+        base = self.git('rev-parse', 'main')
+        tree = self.git('rev-parse', 'HEAD^{tree}', checkout=self.worktree)
+        self.authorize(tree)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""INSERT INTO cook_reports(run_id,outcome,validation,review_url)
+                            VALUES (1,'Revised result','checks passed','')""")
+        (self.worktree / 'file').write_text('revision')
+        self.git('add', 'file', checkout=self.worktree)
+        revised = self.git('write-tree', checkout=self.worktree)
+        args = ('--report-id=2', '--approval=second-review', '--source-tree=' + revised,
+                '--target=refs/heads/main', '--target-before=' + base)
+        self.assertIn('must supersede', self.managed_command('authorize', *args, ok=False)['reason'])
+        self.assertEqual(self.managed_command('authorize', *args, '--supersedes=1')['report_id'], 2)
+        self.git('commit', '-qm', 'revised', checkout=self.worktree)
+        source = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        self.git('merge', '--ff-only', source)
+        self.done()
+        self.assertEqual(self.finalize(source)['source_tree'], revised)
+        with sqlite3.connect(self.db) as conn:
+            prior = conn.execute('SELECT evidence FROM finalization_acceptance_history WHERE report_id=1').fetchone()
+            self.assertEqual(json.loads(prior[0])['source_tree'], tree)
+
+    def test_retry_rechecks_content_at_an_advanced_target(self):
+        source, target = self.prepare_integration()
+        self.env['FAIL_RM'] = '1'
+        self.assertIn('Herdr rm failed', self.finalize(source, ok=False)['reason'])
+        del self.env['FAIL_RM']
+        self.git('revert', '--no-edit', source)
+        self.assertIn('approved content', self.finalize(source, ok=False)['reason'])
+        self.assertTrue(self.worktree.exists())
+        self.assertTrue(self.state.exists())
+        self.git('revert', '--no-edit', 'HEAD')
+        tip = self.git('rev-parse', target)
+        done = self.finalize(source)
+        self.assertEqual(done['removal_target_tip'], tip)
+        self.assertEqual(done['target_after'], source)
+
+    def test_unowned_entries_and_unlanded_reflog_block_managed_cleanup(self):
+        source, _ = self.prepare_integration()
+        ignored = self.worktree / 'ignored'
+        (self.project / '.git' / 'info' / 'exclude').write_text('ignored\n')
+        ignored.write_text('user data')
+        result = self.finalize(source, ok=False)
+        self.assertIn('ignored changes', result['reason'])
+        self.assertTrue(result['integrated_at'])
+        self.assertEqual(ignored.read_text(), 'user data')
+        ignored.unlink()
+        empty = self.worktree / 'empty'
+        empty.mkdir()
+        self.assertIn('unexpected entry', self.finalize(source, ok=False)['reason'])
+        empty.rmdir()
+        self.git('commit', '--allow-empty', '-qm', 'local only', checkout=self.worktree)
+        self.git('switch', '--detach', source, checkout=self.worktree)
+        (git_dir(self.worktree) / 'COMMIT_EDITMSG').write_text('accepted\n')
+        self.assertIn('outside the approved target', self.finalize(source, ok=False)['reason'])
+        self.assertTrue(self.state.exists())
+
+    def test_cache_links_and_foreign_files_are_preserved(self):
+        source, _ = self.prepare_integration()
+        cache = Path(self.managed_command('cache-create')['cache'])
+        outside = self.root / 'outside'
+        outside.write_text('keep')
+        parent = cache.parent
+        moved = parent.with_name('moved-cache')
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+        self.assertIn('path is redirected', self.managed_command(
+            'cache-seal', '--recipe=rebuild', ok=False)['reason'])
+        parent.unlink()
+        moved.rename(parent)
+        link = cache / 'linked'
+        link.symlink_to(outside)
+        self.assertIn('link or special file', self.managed_command(
+            'cache-seal', '--recipe=rebuild', ok=False)['reason'])
+        link.unlink()
+        os.link(outside, link)
+        self.assertIn('link or special file', self.managed_command(
+            'cache-seal', '--recipe=rebuild', ok=False)['reason'])
+        link.unlink()
+        self.managed_command('cache-seal', '--recipe=rebuild')
+        link.write_text('foreign')
+        self.assertIn('sealed inventory', self.finalize(source, ok=False)['reason'])
+        self.assertEqual(link.read_text(), 'foreign')
+        self.assertEqual(outside.read_text(), 'keep')
+        self.assertTrue(self.state.exists())
+
+    def test_herdr_failure_and_partial_worktree_removal_retain_intents(self):
+        source, _ = self.prepare_integration()
+        self.env['FAIL_RM'] = '1'
+        failure = self.finalize(source, ok=False)
+        self.assertIn('Herdr rm failed', failure['reason'])
+        self.assertTrue(failure['terminal_intent_at'])
+        self.assertIsNone(failure['terminal_closed_at'])
+        self.assertTrue(self.worktree.exists())
+        del self.env['FAIL_RM']
+        crashed = self.call('finalize', *self.finalize_args(source), '--', '1', interrupt_after='rm')
+        self.assertEqual(crashed.returncode, 87, crashed)
+        self.assertFalse(self.state.exists())
+        admin = git_dir(self.worktree)
+        hold = admin.with_name('held-admin')
+        admin.rename(hold)
+        self.assertIn('partial', self.finalize(source, ok=False)['reason'])
+        self.assertTrue(self.worktree.exists())
+        hold.rename(admin)
+        crashed = self.call('finalize', *self.finalize_args(source), '--', '1', interrupt_after='worktree remove')
+        self.assertEqual(crashed.returncode, 87, crashed)
+        self.assertFalse(self.worktree.exists())
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+        self.assertEqual(sum(c['args'][0] == 'kill' for c in self.commands()), 1)
+
+    def test_cache_interruption_only_accepts_a_subset_of_the_seal_after_intent(self):
+        source, _ = self.prepare_integration()
+        cache = Path(self.managed_command('cache-create')['cache'])
+        (cache / 'a').write_text('one')
+        (cache / 'b').write_text('two')
+        self.managed_command('cache-seal', '--recipe=fixture')
+        # Inject a failure at the cache receipt boundary and simulate the
+        # subset left by an interrupted filesystem traversal.
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""CREATE TRIGGER fail_cache_receipt BEFORE UPDATE OF cache_removed_at ON cook_finalizations
+                BEGIN SELECT RAISE(ABORT, 'test cache receipt failure'); END""")
+        crashed = self.call('finalize', *self.finalize_args(source), '--', '1', interrupt_after='cache entry')
+        self.assertEqual(crashed.returncode, 87, crashed)
+        self.assertTrue(cache.exists())
+        self.assertEqual(len(list(cache.iterdir())), 1)
+        unexpected = cache / 'user-file'
+        unexpected.write_text('keep')
+        self.assertIn('sealed inventory', self.finalize(source, ok=False)['reason'])
+        self.assertEqual(unexpected.read_text(), 'keep')
+        unexpected.unlink()
+        self.assertIn('test cache receipt failure', self.finalize(source, ok=False)['reason'])
+        self.assertFalse(cache.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('DROP TRIGGER fail_cache_receipt')
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+
+    def test_finalization_does_not_hold_the_registry_writer_during_herdr(self):
+        source, _ = self.prepare_integration()
+        second = (self.root / 'second').resolve()
+        self.git('worktree', 'add', '--detach', str(second), 'main')
+        base = self.git('rev-parse', 'refs/heads/main')
+        second_state = self.root / 'second-terminal'
+        second_delivery = 'second-test-delivery'
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO tasks (project_id,title,status) VALUES (1,'Second','done')")
+            conn.execute("""INSERT INTO cook_runs
+                (task_id,project_id,space,worktree,base,terminal,hc_session,name,profile,launch_state)
+                VALUES (2,1,'sp1',?,?,'t2','my-session','second','default','started')""", (str(second), base))
+            record_creation(conn, 2, second, operation=second_delivery)
+            reserve(conn, 2, second_delivery, 'second', project_identity(self.project), [], 1, None, None)
+            now = time.time()
+            update(conn, 2, git_ready_at=now, ack_at=now, stage='acknowledged', terminal_intent_at=now,
+                   git_admin=json.dumps(directory_identity(git_dir(second))),
+                   git_tree=json.dumps(directory_identity(second)))
+            conn.execute("""INSERT INTO cook_reports(run_id,outcome,validation,review_url)
+                            VALUES (2,'Reviewed second','checks','')""")
+        labels = self.labels | {'ltc.run': '2', 'ltc.task': '2', 'ltc.delivery': second_delivery}
+        second_state.write_text(json.dumps({'address': 't2', 'state': 'finished', 'labels': labels}))
+        self.env['STATE_t2'] = str(second_state)
+        authorized = self.call('authorize', '--report-id=2', '--approval=fixture-second',
+                               '--source-tree=' + self.git('rev-parse', 'main^{tree}'), '--target=refs/heads/main',
+                               '--target-before=' + base, '--', '2')
+        self.assertEqual(authorized.returncode, 0, authorized)
+        pause = self.root / 'pause'
+        command = [ROOT / 'bin' / 'ltc-cook-control', 'finalize', *self.finalize_args(source), '--', '1']
+        with subprocess.Popen(command, env=self.env | {'PAUSE_CLOSE': str(pause)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as active:
+            try:
+                for _ in range(150):
+                    if pause.exists():
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                self.assertEqual(self.finalize(source, ok=False)['state'], 'busy')
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    writer.execute('BEGIN IMMEDIATE')
+                    with task_lock(self.db.resolve(), 2) as fd:
+                        self.assertIsNotNone(fd)
+                completed = self.call('finalize', *self.finalize_args(base), '--', '2')
+                self.assertEqual(completed.returncode, 0, completed)
+                self.assertFalse(second.exists())
+                self.assertFalse(second_state.exists())
+                self.assertTrue(self.worktree.exists())
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = active.communicate(timeout=20)
+            self.assertEqual(active.returncode, 0, error or output)
+
+    def test_additive_migration_on_a_backup_preserves_existing_tables(self):
+        self.managed()
+        copy = self.root / 'backup.sqlite'
+        with sqlite3.connect(self.db) as original, sqlite3.connect(copy) as backup:
+            original.backup(backup)
+            tables = ('projects', 'tasks', 'cook_runs', 'cook_launches', 'cook_reports', 'worktree_origins')
+            expected = {table: backup.execute('SELECT * FROM ' + table).fetchall() for table in tables}
+            self.env['LTC_DB'] = str(copy)
+            status = self.managed_command('finalization-status')
+            self.assertEqual(status['state'], 'not_authorized')
+            self.assertIsNone(backup.execute("SELECT 1 FROM sqlite_master WHERE name='finalization_schema'").fetchone())
+            tree = self.git('rev-parse', 'HEAD^{tree}', checkout=self.worktree)
+            self.assertEqual(self.authorize(tree)['state'], 'authorized')
+            self.assertEqual(backup.execute('SELECT version FROM finalization_schema').fetchall(), [(1,)])
+            for table in tables:
+                self.assertEqual(backup.execute('SELECT * FROM ' + table).fetchall(), expected[table])
+            self.assertEqual(backup.execute('PRAGMA foreign_key_check').fetchall(), [])
+            self.assertIsNone(original.execute("SELECT 1 FROM sqlite_master WHERE name='finalization_schema'").fetchone())
+
+    def test_chef_finalization_over_production_mcp(self):
+        self.managed(delivered=True)
+        env = self.env | {'HC_TERMINAL_ID': 'chef', 'HC_SESSION': 'my-session'}
+        env.pop('HC_SOCKET')
+        bind_chef(env, 'sp1')
+        server = [sys.executable, '-I', '-B', ROOT / 'bin/ltc_chef_tools.py',
+                  'codex', self.db, 'app', self.project]
+
+        def rpc(method, **params):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
+            response = subprocess.run(server, input=json.dumps(request) + '\n', env=env,
+                                      text=True, capture_output=True, check=True, timeout=20)
+            return json.loads(response.stdout)['result']
+
+        def invoke(name, *, error=False, structured=True, **arguments):
+            result = rpc('tools/call', name=name, arguments=arguments)
+            self.assertEqual(bool(result.get('isError')), error, result)
+            output = result['content'][0]['text']
+            return json.loads(output) if structured else output
+
+        tools = {tool['name']: tool['inputSchema'] for tool in rpc('tools/list')['tools']}
+        expected = {
+            'cook_authorize': {'run_id', 'report_id', 'approval', 'source_tree', 'target', 'target_before'},
+            'cook_finalize': {'run_id', 'source_commit', 'target_after'},
+            'cook_finalization_status': {'run_id'},
+        }
+        for name, required in expected.items():
+            self.assertEqual(set(tools[name]['required']), required)
+            self.assertFalse(tools[name]['additionalProperties'])
+        self.assertNotIn('cache-use', tools)
+        self.assertIn('target', tools['check']['properties'])
+        self.assertEqual(tools['cook_authorize']['properties']['supersedes']['type'], 'integer')
+        self.assertEqual(invoke('cook_finalization_status', run_id=1)['state'], 'not_authorized')
+        self.assertIn('missing', invoke('cook_authorize', run_id=1, error=True, structured=False))
+        self.assertIn('full Git object ID', invoke('cook_finalize', run_id=1, error=True, structured=False,
+                                                  source_commit='HEAD', target_after='a' * 40))
+        self.assertIn('local branch', invoke('check', run_id=1, target='origin/main',
+                                             error=True, structured=False))
+
+        target = 'refs/heads/release'
+        self.git('branch', 'release')
+        target_before = self.git('rev-parse', target)
+        (self.worktree / 'file').write_text('reviewed')
+        self.git('add', 'file', checkout=self.worktree)
+        source_tree = self.git('write-tree', checkout=self.worktree)
+        cook_env = env | {'HC_TERMINAL_ID': 't1'}
+        acknowledged = subprocess.check_output([ROOT / 'bin/ltc-launch-ack', '--db', self.db,
+                                                self.labels['ltc.delivery']], cwd=self.worktree,
+                                               env=cook_env, text=True, timeout=20)
+        self.assertTrue(json.loads(acknowledged)['acknowledged'])
+
+        def report(outcome, validation):
+            output = subprocess.check_output([ROOT / 'bin/ltc-report', '--outcome', outcome,
+                                              '--validation', validation], cwd=self.worktree,
+                                             env=cook_env, text=True, timeout=20)
+            return json.loads(output)['report_id']
+
+        report_id = report('Reviewed', 'tests passed, source tree ' + source_tree)
+        self.assertEqual(invoke('check', run_id=1, target=target)['target_commit'], target_before)
+        authority = dict(run_id=1, report_id=report_id, approval='fixture-acceptance', source_tree=source_tree,
+                         target=target, target_before=target_before)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_runs SET space='unrelated'")
+        self.assertIn('current project Space', invoke('cook_authorize', error=True, structured=False, **authority))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_runs SET space='sp1'")
+        self.assertEqual(invoke('cook_authorize', **authority)['state'], 'authorized')
+
+        cache = Path(self.managed_command('cache-create')['cache'])
+        (cache / 'dependency').write_text('fixture')
+        self.managed_command('cache-seal', '--recipe=fixture')
+        self.git('commit', '-qm', 'reviewed', checkout=self.worktree)
+        source = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        self.git('switch', 'release')
+        self.git('merge', '--ff-only', source)
+        integrated_report = report('Integrated', f'{source} to {target} at {source}')
+        check = invoke('check', run_id=1, target=target)
+        self.assertEqual((check['target_commit'], check['worktree_commit']), (source, source))
+        invoke('task_update', task_id=1, status='done')
+        integration = dict(source_commit=source, target_after=source)
+        self.assertIn('outside the assigned project', invoke('cook_finalize', run_id=999,
+                                                           error=True, structured=False, **integration))
+        with task_lock(self.db.resolve(), 1):
+            busy = invoke('cook_finalize', run_id=1, error=True, **integration)
+        self.assertEqual(busy['state'], 'busy')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET generation=2')
+        blocked = invoke('cook_finalize', run_id=1, error=True, **integration)
+        self.assertEqual(blocked['state'], 'blocked')
+        self.assertIn('different Cook or launch identity', blocked['reason'])
+        self.assertEqual(invoke('cook_finalization_status', run_id=1)['state'], 'blocked')
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET generation=1')
+        completed = invoke('cook_finalize', run_id=1, **integration)
+        self.assertEqual(completed['state'], 'completed')
+        self.assertEqual(invoke('cook_finalization_status', run_id=1), completed)
+        self.assertEqual(invoke('cook_finalize', run_id=1, **integration), completed)
+        self.assertEqual(invoke('cook_authorize', **authority), completed)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.worktree.exists())
+        self.assertFalse(cache.exists())
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT id FROM cook_reports ORDER BY id').fetchall(),
+                             [(report_id,), (integrated_report,)])
 
 
 if __name__ == '__main__':

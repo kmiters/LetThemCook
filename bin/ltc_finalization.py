@@ -1,0 +1,432 @@
+"""Persist consent and reconcile the local effects of closing an integrated Cook."""
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import re
+import select
+import sqlite3
+import subprocess
+
+from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_closed, get_run, has_table, is_closed,
+                              open_registry, pending_legacy_close, receipt_close, refusal_reason,
+                              remove_worktree, removal_boundary, run_identity, select_checkout, verify_close)
+from ltc_launch import lookup, task_lock
+from ltc_managed_cache import location, manage, read_cache, verify
+from ltc_worktree import (changed_paths_match, git, project_identity, registered_worktrees,
+                          removal_verified, verify_managed_tree, verify_removable_history, verify_tracked_files)
+
+CACHE_COMMANDS = ('cache-create', 'cache-use', 'cache-seal')
+COMMANDS = ('authorize', 'finalize', 'finalization-status', *CACHE_COMMANDS)
+
+
+def migrate(conn):
+    # The version applies to these additive tables, not the shared registry.
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute("""CREATE TABLE IF NOT EXISTS finalization_schema (
+            id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)""")
+        conn.execute('INSERT OR IGNORE INTO finalization_schema VALUES (1,1)')
+        if conn.execute('SELECT version FROM finalization_schema WHERE id=1').fetchone()[0] != 1:
+            raise ValueError('Unsupported finalization schema')
+        conn.execute("""CREATE TABLE IF NOT EXISTS cook_finalizations (
+            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id),
+            report_id INTEGER NOT NULL REFERENCES cook_reports(id),
+            approval TEXT NOT NULL, identity TEXT NOT NULL, source_head TEXT NOT NULL,
+            source_tree TEXT NOT NULL, target TEXT NOT NULL, target_before TEXT NOT NULL,
+            authorized_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            source_commit TEXT, target_after TEXT, integrated_at TEXT, removal_target_tip TEXT,
+            terminal_intent_at TEXT, terminal_closed_at TEXT,
+            removal_intent_at TEXT, worktree_removed_at TEXT, cache_intent_at TEXT, cache_removed_at TEXT,
+            completed_at TEXT, problem TEXT, problem_at TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS managed_caches (
+            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), identity TEXT NOT NULL,
+            manifest TEXT, recipe TEXT, sealed_at TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS managed_cache_uses (
+            run_id INTEGER NOT NULL REFERENCES managed_caches(run_id), approval TEXT NOT NULL,
+            command_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 1,
+            last_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(run_id,approval))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS finalization_acceptance_history (
+            run_id INTEGER NOT NULL REFERENCES cook_runs(id),
+            report_id INTEGER NOT NULL REFERENCES cook_reports(id),
+            superseded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, evidence TEXT NOT NULL,
+            PRIMARY KEY(run_id, report_id))""")
+
+
+def receipt(conn, run_id):
+    if has_table(conn, 'cook_finalizations'):
+        return conn.execute('SELECT * FROM cook_finalizations WHERE run_id=?', (run_id,)).fetchone()
+    return None
+
+
+def show(run, saved):
+    result = {'run_id': run['id'], 'task_id': run['task_id'], 'worktree': run['worktree']}
+    if not saved:
+        return {**result, 'state': 'not_authorized'}
+    evidence = {key: saved[key] for key in saved.keys() if key != 'identity'}
+    return {**result, **evidence, 'state': (
+        'completed' if saved['completed_at'] else 'blocked' if saved['problem'] else
+        'closing' if saved['integrated_at'] else 'authorized')}
+
+
+def oid(project, revision, kind='commit'):
+    return git(project, 'rev-parse', '--verify', '--end-of-options', f'{revision}^{{{kind}}}').stdout.decode().strip()
+
+
+def exact_oid(project, revision, kind='commit'):
+    if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', revision) or oid(project, revision, kind) != revision:
+        raise ValueError(f'Expected a full Git {kind} object ID')
+    return revision
+
+
+def ancestor(project, older, newer, message):
+    if git(project, 'merge-base', '--is-ancestor', older, newer, check=False).returncode != 0:
+        raise ValueError(message)
+
+
+def target_tip(project, target):
+    if (not target.startswith('refs/heads/')
+            or git(project, 'check-ref-format', target, check=False).returncode != 0
+            or git(project, 'symbolic-ref', '--quiet', '--no-recurse', target, check=False).returncode != 1):
+        raise ValueError('Expected an exact local branch ref under refs/heads/')
+    return oid(project, target)
+
+
+@contextmanager
+def pinned_target(project, ref, tip, fd):
+    """Hold Git's native ref lock through removal without changing the ref."""
+    with subprocess.Popen(['git', '-C', project, 'update-ref', '--stdin'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          bufsize=0, pass_fds=(fd,)) as process:
+        def expect(commands, response):
+            process.stdin.write(commands)
+            if not select.select([process.stdout], [], [], 5)[0] or process.stdout.readline() != response:
+                raise ValueError('Cannot pin the exact target ref for cleanup; inspect branch movement or lock')
+
+        try:
+            expect(b'start\n', b'start: ok\n')
+            expect(f'option no-deref\nverify {ref} {tip}\nprepare\n'.encode(), b'prepare: ok\n')
+            # The removing child keeps the pipe open even if its parent exits.
+            yield process.stdin.fileno()
+            expect(b'abort\n', b'abort: ok\n')
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def verify_target_checkout(project, target):
+    for worktree in registered_worktrees(project):
+        ref = git(worktree, 'symbolic-ref', '--quiet', 'HEAD', check=False)
+        if ref.returncode not in (0, 1):
+            raise ValueError('Cannot verify the branch of a registered worktree')
+        if ref.stdout.rstrip(b'\n').decode() == target and git(
+                worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout:
+            raise ValueError('The approved target checkout has local changes')
+
+
+def managed_identity(conn, run, project):
+    if run['id'] <= removal_boundary(conn, run['worktree']) or pending_legacy_close(conn, run['worktree']):
+        raise ValueError('Worktree has an older removal or close in progress')
+    launch = lookup(conn, run['id']) if has_table(conn, 'cook_launches') else None
+    if not launch or not launch['ack_at'] or launch['blocked']:
+        raise ValueError('Managed finalization requires an acknowledged launch')
+    if has_table(conn, 'cleanup_intents') and conn.execute(
+            'SELECT 1 FROM cleanup_intents WHERE run_id=?', (run['id'],)).fetchone():
+        raise ValueError('Resolve the earlier legacy operation before using managed finalization')
+    runs = [dict(row) for row in conn.execute("""SELECT * FROM cook_runs WHERE task_id=? AND id>?
+        ORDER BY id""", (run['task_id'], removal_boundary(conn, run['worktree'])))]
+    if not runs or runs[-1]['id'] != run['id']:
+        raise ValueError('Use the latest Cook run for this task')
+    by_id = {row['id']: row for row in runs}
+    original = run
+    visited = {run['id']}
+    while original.get('resumed_from'):
+        previous = original['resumed_from']
+        if previous in visited or previous not in by_id:
+            raise ValueError('Managed worktree lineage cannot be verified')
+        visited.add(previous)
+        original = by_id[previous]
+    terminals = []
+    for row in runs:
+        if any(row.get(key) != run.get(key) for key in ('project_id', 'member_id', 'space', 'worktree', 'base')):
+            raise ValueError('Worktree run ownership or base is inconsistent')
+        row_launch = lookup(conn, row['id'])
+        if not row['terminal']:
+            if row['launch_state'] == 'failed' and (not row_launch or not row_launch['terminal_intent_at']):
+                continue
+            raise ValueError(f"Cannot verify the terminal allocation for run {row['id']}")
+        if not row_launch or not row_launch['terminal_intent_at']:
+            raise ValueError(f"Run {row['id']} has no verified terminal receipt")
+        terminals.append({'run': run_identity(row | {'token': run['token']}, project),
+                          'generation': row_launch['generation'], 'delivery': row_launch['delivery']})
+    if conn.execute('SELECT 1 FROM cook_runs WHERE worktree=? AND task_id<>?',
+                    (run['worktree'], run['task_id'])).fetchone():
+        raise ValueError('Another task has a recorded claim to this worktree')
+    creation = lookup(conn, original['id'])
+    origin = conn.execute('SELECT token FROM worktree_origins WHERE run_id=?', (original['id'],)).fetchone() \
+        if has_table(conn, 'worktree_origins') else None
+    if not creation or not origin or not creation['git_ready_at'] or origin['token'] != creation['delivery']:
+        raise ValueError('Legacy worktree requires the existing retention policy')
+    project_admin = project_identity(project)
+    if (json.loads(creation['repository']) != project_admin or json.loads(launch['repository']) != project_admin
+            or creation['git_admin'] != launch['git_admin'] or creation['git_tree'] != launch['git_tree']):
+        raise ValueError('Managed worktree launch identity changed')
+    return {
+        'run': run_identity(run, project), 'terminals': terminals, 'origin_run_id': original['id'],
+        'project_admin': project_admin, 'admin': json.loads(creation['git_admin']),
+        'worktree': json.loads(creation['git_tree']), 'origin': origin['token'],
+    }
+
+
+def authorize(conn, run, identity, args):
+    saved = receipt(conn, run['id'])
+    approval = args.approval.strip()
+    if not approval or len(approval) > 2048:
+        raise ValueError('Provide the reference for the explicit user acceptance')
+    request = (args.report_id, approval, args.source_tree, args.target, args.target_before)
+    if saved:
+        keys = ('report_id', 'approval', 'source_tree', 'target', 'target_before')
+        if json.loads(saved['identity']) != identity:
+            raise ValueError('Authorization belongs to a different Cook or launch identity')
+        if tuple(saved[key] for key in keys) == request:
+            return
+        if (saved['integrated_at'] or args.supersedes != saved['report_id']
+                or args.report_id <= saved['report_id'] or approval == saved['approval']):
+            raise ValueError('A new explicit acceptance must supersede the previous report before integration')
+    elif args.supersedes is not None:
+        raise ValueError('There is no prior acceptance to supersede')
+    if not has_table(conn, 'cook_reports') or not conn.execute(
+            'SELECT 1 FROM cook_reports WHERE id=? AND run_id=?', (args.report_id, run['id'])).fetchone():
+        raise ValueError('The reviewed report must belong to the selected Cook run')
+    if has_table(conn, 'cleanup_reports') and conn.execute(
+            'SELECT 1 FROM cleanup_reports WHERE report_id=?', (args.report_id,)).fetchone():
+        raise ValueError('A cleanup report is not a Cook result')
+    project, worktree = identity['run']['checkout'], run['worktree']
+    verify_managed_tree(project, worktree, identity)
+    target_before = exact_oid(project, args.target_before)
+    if target_tip(project, args.target) != target_before:
+        raise ValueError('Approved target moved before acceptance was recorded')
+    verify_target_checkout(project, args.target)
+    source_tree = exact_oid(project, args.source_tree, 'tree')
+    source_head = oid(worktree, 'HEAD')
+    ancestor(project, run['base'], source_head, 'Cook revision does not descend from its registered base')
+    if (git(worktree, 'diff-index', '--quiet', '--cached', source_tree, '--', check=False).returncode != 0
+            or git(worktree, 'diff-files', '--quiet', '--', check=False).returncode != 0):
+        raise ValueError('Cook index or tracked checkout differs from the approved source tree')
+    with conn:
+        if saved:
+            conn.execute('INSERT INTO finalization_acceptance_history(run_id,report_id,evidence) VALUES (?,?,?)',
+                         (run['id'], saved['report_id'], json.dumps(dict(saved))))
+            conn.execute("""UPDATE cook_finalizations SET report_id=?,approval=?,source_tree=?,target=?,
+                target_before=?,source_head=?,authorized_at=CURRENT_TIMESTAMP,problem=NULL,problem_at=NULL
+                WHERE run_id=?""", (*request, source_head, run['id']))
+        else:
+            conn.execute("""INSERT INTO cook_finalizations
+                (run_id,report_id,approval,source_tree,target,target_before,identity,source_head)
+                VALUES (?,?,?,?,?,?,?,?)""", (run['id'], *request, json.dumps(identity), source_head))
+
+
+def confirm_integration(saved, run, identity, source, target_after, *, absent):
+    project, worktree = identity['run']['checkout'], run['worktree']
+    exact_oid(project, source)
+    exact_oid(project, target_after)
+    tip = target_tip(project, saved['target'])
+    if not saved['integrated_at'] and tip != target_after:
+        raise ValueError('Target ref no longer names the confirmed integration commit')
+    ancestor(project, target_after, tip, 'Target no longer descends from the confirmed integration commit')
+    if oid(project, source, 'tree') != saved['source_tree']:
+        raise ValueError('Integrated source tree differs from the user-approved tree')
+    approved_head = saved['source_head']
+    if oid(project, approved_head, 'tree') == saved['source_tree']:
+        if source != approved_head:
+            raise ValueError('Integrated source commit differs from the approved commit')
+    elif git(project, 'rev-list', '--parents', '-n', '1', source).stdout.decode().split() != [source, approved_head]:
+        raise ValueError('Integrated source commit must commit the approved snapshot directly')
+    ancestor(project, saved['target_before'], target_after, 'Target changed by a non-fast-forward update')
+    ancestor(project, source, target_after, 'Target does not contain the exact Cook commit')
+    ancestor(project, run['base'], source, 'Cook revision does not descend from its registered base')
+    if (not changed_paths_match(project, run['base'], source, target_after)
+            or (tip != target_after and not changed_paths_match(project, run['base'], source, tip))):
+        raise ValueError('Target must retain the approved content on every changed path')
+    if not absent:
+        verify_managed_tree(project, worktree, identity)
+        if oid(worktree, 'HEAD') != source:
+            raise ValueError('Cook HEAD differs from the confirmed source commit')
+    return tip
+
+
+def verify_clean_tree(project, worktree, identity, target):
+    verify_removable_history(project, worktree, identity['admin'][0], target)
+    if git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching').stdout:
+        raise ValueError('Cook worktree contains tracked, untracked or ignored changes')
+    verify_tracked_files(worktree)
+
+
+def update(conn, saved, clause, *values):
+    # SQL fragments are fixed by the caller. Each successful external phase has
+    # its own short transaction so a different task can record progress.
+    with conn:
+        conn.execute('UPDATE cook_finalizations SET ' + clause + ' WHERE run_id=?', (*values, saved['run_id']))
+    return receipt(conn, saved['run_id'])
+
+
+def terminal_run(conn, entry):
+    run = get_run(conn, entry['run']['id'])
+    launch = run.get('launch', {})
+    if (run_identity(run, select_checkout(conn, run)) != entry['run']
+            or launch.get('generation') != entry['generation'] or launch.get('delivery') != entry['delivery']):
+        raise ValueError(f"Terminal identity changed for run {run['id']}")
+    return run
+
+
+def finish_terminals(conn, run, project, identity, saved):
+    terminals = [terminal_run(conn, entry) | {'_operation_fd': run['_operation_fd']}
+                 for entry in identity['terminals']]
+    if not saved['terminal_intent_at']:
+        for terminal in terminals:
+            if not is_closed(conn, terminal['id']):
+                verify_close(conn, terminal, project)
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            ensure_closed(conn)
+            conn.execute('UPDATE cook_finalizations SET terminal_intent_at=CURRENT_TIMESTAMP WHERE run_id=?',
+                         (saved['run_id'],))
+    for terminal in terminals:
+        if is_closed(conn, terminal['id']):
+            if checked_terminal(terminal, terminal['token'], verify_absent=True)['state'] != 'absent':
+                raise ValueError(f"Previously closed terminal for run {terminal['id']} still exists")
+            continue
+        _, boundary = close_terminal(conn, terminal, project, {'legacy_boundary': None})
+        with conn:
+            receipt_close(conn, terminal, boundary)
+    return update(conn, saved, 'terminal_closed_at=CURRENT_TIMESTAMP')
+
+
+def verify_terminal_absence(conn, identity):
+    for entry in identity['terminals']:
+        run = terminal_run(conn, entry)
+        if not is_closed(conn, run['id']) or checked_terminal(run, run['token'], verify_absent=True)['state'] != 'absent':
+            raise ValueError(f"Terminal absence is unverified for run {run['id']}")
+
+
+def finish(conn, db, run, identity, saved, args):
+    if json.loads(saved['identity']) != identity:
+        raise ValueError('Finalization belongs to a different Cook or launch identity')
+    if saved['integrated_at'] and (saved['source_commit'], saved['target_after']) != (
+            args.source_commit, args.target_after):
+        raise ValueError('Retry with the already confirmed source and target commits')
+    if run['task_status'] != 'done':
+        raise ValueError('Mark the explicitly accepted and integrated task done before finalization')
+    project, worktree = identity['run']['checkout'], run['worktree']
+    for path in (Path(worktree), Path(identity['admin'][0])):
+        if path.resolve() != path:
+            raise ValueError('Managed checkout or administrative path is redirected')
+    cache_run = run | {'id': identity['origin_run_id']}
+    cache, path = read_cache(conn, cache_run['id']), location(db, cache_run)
+    absent = removal_verified(project, identity)
+    if absent and not saved['removal_intent_at']:
+        raise ValueError('Worktree disappeared before a removal intent was recorded')
+    tip = confirm_integration(saved, run, identity, args.source_commit, args.target_after, absent=absent)
+    if not saved['integrated_at']:
+        saved = update(conn, saved, 'source_commit=?,target_after=?,integrated_at=CURRENT_TIMESTAMP',
+                       args.source_commit, args.target_after)
+    if not absent:
+        verify_clean_tree(project, worktree, identity, tip)
+    verify(cache, path, pending=bool(saved['cache_intent_at']))
+    if not saved['terminal_closed_at']:
+        saved = finish_terminals(conn, run, project, identity, saved)
+    if not saved['worktree_removed_at']:
+        if not saved['removal_intent_at']:
+            saved = update(conn, saved, 'removal_intent_at=CURRENT_TIMESTAMP')
+        if not absent:
+            fd = run['_operation_fd']
+            tip = target_tip(project, saved['target'])
+            with pinned_target(project, saved['target'], tip, fd) as ref_fd:
+                confirm_integration(saved, run, identity, args.source_commit, args.target_after, absent=False)
+                verify_clean_tree(project, worktree, identity, tip)
+                verify_terminal_absence(conn, identity)
+                verify(cache, path)
+                saved = update(conn, saved, 'removal_target_tip=?', tip)
+                current = get_run(conn, run['id'])
+                if current['task_status'] != 'done' or managed_identity(
+                        conn, current, select_checkout(conn, current)) != identity:
+                    raise ValueError('Task or Cook identity changed before removal')
+                if oid(worktree, 'HEAD') != args.source_commit:
+                    raise ValueError('Cook HEAD changed before removal')
+                remove_worktree(project, worktree, discarded=False, pass_fds=(fd, ref_fd))
+                if not removal_verified(project, identity):
+                    raise ValueError('Git still lists the worktree after removal')
+        saved = update(conn, saved, 'worktree_removed_at=CURRENT_TIMESTAMP')
+    if not saved['cache_removed_at']:
+        if not saved['cache_intent_at']:
+            verify(cache, path)
+            saved = update(conn, saved, 'cache_intent_at=CURRENT_TIMESTAMP')
+        if cache:
+            verify_terminal_absence(conn, identity)
+        verify(cache, path, pending=True, delete=True)
+        saved = update(conn, saved, 'cache_removed_at=CURRENT_TIMESTAMP')
+    # Record the lifecycle boundary with completion. Legacy lookups can then
+    # reconcile the removed path without confusing it with a later launch.
+    with conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS removed_worktrees (
+            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), worktree TEXT NOT NULL,
+            removed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        conn.execute('INSERT INTO removed_worktrees(run_id,worktree) VALUES (?,?)', (run['id'], worktree))
+        conn.execute("""UPDATE cook_finalizations SET completed_at=CURRENT_TIMESTAMP,problem=NULL,problem_at=NULL
+                        WHERE run_id=?""", (run['id'],))
+
+
+def run_command(db, args):
+    if args.command == 'finalization-status':
+        with closing(open_registry(db, write=False)) as conn:
+            run = get_run(conn, args.run_id)
+            select_checkout(conn, run)
+            return show(run, receipt(conn, args.run_id)), 0
+    with closing(open_registry(db)) as conn:
+        conn.execute('PRAGMA foreign_keys=ON')
+        run = get_run(conn, args.run_id)
+        with task_lock(db, run['task_id']) as fd:
+            if fd is None:
+                return {**show(run, receipt(conn, run['id'])), 'state': 'busy',
+                        'reason': 'Another operation is active for this task'}, 1
+            run = get_run(conn, args.run_id)
+            run['_operation_fd'] = fd
+            migrate(conn)
+            saved = receipt(conn, run['id'])
+            try:
+                project = select_checkout(conn, run)
+                if args.command == 'finalize' and not saved:
+                    raise ValueError('Record explicit acceptance before finalization')
+                if saved and saved['completed_at'] and args.command == 'finalize':
+                    if (args.source_commit, args.target_after) != (saved['source_commit'], saved['target_after']):
+                        raise ValueError('This Cook run was finalized for a different integration')
+                    return show(run, saved), 0
+                if saved and saved['completed_at'] and args.command == 'authorize':
+                    authorize(conn, run, json.loads(saved['identity']), args)
+                    return show(run, saved), 0
+                identity = managed_identity(conn, run, project)
+                if args.command in CACHE_COMMANDS:
+                    if (saved and saved['integrated_at']) or is_closed(conn, run['id']):
+                        raise ValueError('Cache administration is closed for this Cook run')
+                    verify_managed_tree(project, run['worktree'], identity)
+                    cache_run = run | {'id': identity['origin_run_id']}
+                    return manage(conn, db, cache_run, args.command, fd, recipe=getattr(args, 'recipe', None),
+                                  argv=getattr(args, 'argv', None), approval=getattr(args, 'approval', None)), 0
+                if args.command == 'authorize':
+                    authorize(conn, run, identity, args)
+                else:
+                    finish(conn, db, run, identity, saved, args)
+                return show(run, receipt(conn, run['id'])), 0
+            except ERRORS as error:
+                reason = refusal_reason(error)
+                if saved and not saved['completed_at'] and args.command == 'finalize':
+                    try:
+                        saved = update(conn, saved, 'problem=?,problem_at=CURRENT_TIMESTAMP', reason[:4000])
+                    except sqlite3.Error:
+                        # Keep the last committed phase and expose the failed write.
+                        reason += '; could not save finalization problem'
+                return {**show(run, saved), 'state': 'blocked', 'reason': reason}, 1
