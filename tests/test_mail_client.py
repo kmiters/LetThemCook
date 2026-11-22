@@ -2,37 +2,19 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
-import socketserver
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 
-from chef_fixture import CHEF_GET, bind_chef
+from chef_fixture import bind_chef
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'bin'
 sys.path.insert(0, str(BIN))
 from ltc_launch import ack_prompt
-from ltc_mail_client import BrokerError, call, descriptor, encode_frame, read_frame
-from ltc_mail_gateway import handle
-from ltc_message_broker import Broker
 from ltc_watch import schema
-
-
-# Production verifies the gateway's OS UID. The fixture changes only that
-# kernel observation because tests are forbidden to create other accounts.
-CLIENT = """
-import runpy, sys
-sys.path.insert(0, sys.argv[1])
-import ltc_mail_client
-gateway_uid = int(sys.argv[2])
-ltc_mail_client.peer_uid = lambda connection: gateway_uid
-sys.argv[:] = sys.argv[3:]
-runpy.run_path(sys.argv[0], run_name='__main__')
-"""
 
 
 class MailClientTest(unittest.TestCase):
@@ -41,139 +23,166 @@ class MailClientTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.db = self.root / 'r.db'
-        self.env = dict(os.environ, HC_SESSION='mail-fixture', HC_TERMINAL_ID='t-chef', LTC_DB=str(self.db),
-                        PATH=str(self.root) + os.pathsep + os.environ['PATH'])
+        self.env = dict(os.environ, HC_SESSION='mail-fixture', LTC_DB=str(self.db),
+                        PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                        TERMINALS=str(self.root / 'terminals.json'))
         self.env.pop('HC_SOCKET', None)
         self.project = self.root / 'project'
-        subprocess.run(['git', 'init', '-q', self.project], check=True, timeout=10)
-        for args in (('project', 'add', 'app', self.project, '--space', 'space'),
-                     ('project', 'add', 'ltc', ROOT, '--space', 'boss-space'),
-                     ('task', 'add', 'app', 'First task'), ('task', 'add', 'app', 'Second task')):
-            subprocess.run([BIN / 'ltc-db', *args], env=self.env, capture_output=True, check=True, timeout=10)
-        bind_chef(self.env, 'space')
-        self.boss_env = dict(self.env, HC_TERMINAL_ID='t-boss')
-        bind_chef(self.boss_env, 'boss-space')
-        hc = self.root / 'hc'
-        hc.write_text('#!' + sys.executable + '\nimport os, sys\n' + CHEF_GET)
-        hc.chmod(0o700)
+        self.other = self.root / 'other'
+        for path in (self.project, self.other):
+            subprocess.run(['git', 'init', '-q', path], check=True, timeout=10)
+        self.projects = {'app': (self.project, 't-chef'), 'other': (self.other, 't-other'), 'ltc': (ROOT, 't-boss')}
+        terminal_data = {}
+        for name, (path, terminal) in self.projects.items():
+            space = name + '-space'
+            self.command('ltc-db', 'project', 'add', name, path, '--space', space, check=True)
+            chef_env = self.env | {'HC_TERMINAL_ID': terminal}
+            bind_chef(chef_env, space)
+            terminal_data[terminal] = dict(json.loads(chef_env['TEST_CHEF']), cwd=str(path), created_ms=100)
+        for project, title in (('app', 'First task'), ('app', 'Second task'), ('other', 'Foreign task')):
+            self.command('ltc-db', 'task', 'add', project, title, check=True)
+
+        self.worktrees = {}
         with closing(sqlite3.connect(self.db)) as conn, conn:
             schema(conn)
-            for task, terminal in ((1, 't-cook'), (2, 't-peer')):
+            token = conn.execute('SELECT token FROM registry_identity').fetchone()[0]
+            for task, project, space in ((1, 1, 'app-space'), (2, 1, 'app-space'), (3, 2, 'other-space')):
+                terminal = f't-cook{task}'
+                worktree = self.root / f'worktree-{task}'
+                worktree.mkdir()
+                self.worktrees[task] = worktree
                 conn.execute("""INSERT INTO cook_runs (task_id,project_id,space,worktree,base,
                     terminal,hc_session,name,profile,launch_state)
-                    VALUES (?,1,'space',?,'base',?,'mail-fixture','cook','dev','started')""",
-                             (task, str(self.project), terminal))
-        self.broker = Broker(self.root / 'mail.db')
-        self.broker.initialize()
-        self.credentials = {address: self.broker.activate(address, project, task_id=task, expected_generation=0)['credential']
-                            for address, project, task in (('boss', 2, None), ('chef:1', 1, None),
-                                                           ('cook:1', 1, 1), ('cook:2', 1, 2))}
-        self.actor = 'chef:1'
-        self.frames = []
-        self.gateway_uid = os.geteuid() + 1
-        self.socket = self.root / 's'
-        fixture = self
+                    VALUES (?,?,?,?,'base',?,'mail-fixture','cook','dev','started')""",
+                             (task, project, space, str(worktree), terminal))
+                terminal_data[terminal] = {'address': terminal, 'state': 'live', 'cwd': str(worktree), 'labels': {
+                    'ltc.registry': token, 'ltc.run': str(task), 'ltc.task': str(task),
+                    'ltc.project': str(project), 'herdr.space': space,
+                }}
 
-        class Handler(socketserver.StreamRequestHandler):
-            def handle(self):
-                if not self.rfile.peek(1):
-                    return
-                frame = read_frame(self.rfile)
-                fixture.frames.append(frame)
-                reply = handle(fixture.broker, fixture.credentials[fixture.actor], frame)
-                self.wfile.write(encode_frame(reply))
+        self.terminal_file = Path(self.env['TERMINALS'])
+        self.terminal_file.write_text(json.dumps(terminal_data))
+        hc = self.root / 'hc'
+        hc.write_text('#!' + sys.executable + '\nimport json, os, sys\nfrom pathlib import Path\n'
+                      "assert sys.argv[1] == 'get'\n"
+                      "terminal = json.loads(Path(os.environ['TERMINALS']).read_text())[sys.argv[2]]\n"
+                      "terminal.setdefault('pid', os.getppid())\n"
+                      "print(json.dumps(terminal))\n")
+        hc.chmod(0o700)
 
-        server = socketserver.UnixStreamServer(str(self.socket), Handler)
-        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05})
-        thread.start()
+    def command(self, entry, *args, env=None, cwd=None, body=None, check=False):
+        return subprocess.run([BIN / entry, *args], env=self.env if env is None else env, cwd=cwd,
+                              input=body, capture_output=True, text=True, timeout=15, check=check)
 
-        def cleanup():
-            server.shutdown()
-            thread.join(timeout=5)
-            server.server_close()
-            self.socket.unlink()
-            self.assertFalse(thread.is_alive())
-
-        self.addCleanup(cleanup)
-
-    def configure(self, uid=None):
-        descriptor(self.db).write_text(json.dumps({'socket': str(self.socket),
-                                                   'uid': self.gateway_uid if uid is None else uid}))
-
-    def run_tool(self, entry, *args, env=None, input=None):
-        env = self.env if env is None else env
-        return subprocess.run([sys.executable, '-I', '-B', '-c', CLIENT, BIN, str(self.gateway_uid),
-                               BIN / entry, *args], env=env, input=input, capture_output=True, text=True, timeout=12)
-
-    def rpc(self, method, params, *, boss=False, env=None):
-        project, checkout, base_env = ('ltc', ROOT, self.boss_env) if boss else ('app', self.project, self.env)
-        doc = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
-        child = self.run_tool('ltc_chef_tools.py', 'codex', str(self.db), project, str(checkout),
-                              env=base_env if env is None else env, input=json.dumps(doc) + '\n')
-        self.assertEqual(child.returncode, 0, child.stderr)
+    def rpc(self, method, params, *, project='app', terminal=None):
+        path, bound = self.projects[project]
+        request = {'jsonrpc': '2.0', 'method': method, 'id': 1, 'params': params}
+        child = subprocess.run([sys.executable, '-I', BIN / 'ltc_chef_tools.py', 'codex',
+                                self.db, project, path], env=self.env | {'HC_TERMINAL_ID': terminal or bound},
+                               input=json.dumps(request) + '\n', capture_output=True, text=True,
+                               timeout=15, check=True)
         return json.loads(child.stdout)['result']
 
-    def chef(self, name, *, boss=False, **args):
-        response = self.rpc('tools/call', {'name': name, 'arguments': args}, boss=boss)
+    def chef(self, name, *, project='app', **fields):
+        response = self.rpc('tools/call', {'name': name, 'arguments': fields}, project=project)
         self.assertFalse(response.get('isError'), response)
         return json.loads(response['content'][0]['text'])
 
-    def cook(self, actor, *args, terminal=None, input=None):
-        self.actor = actor
-        addr = 't-cook' if actor == 'cook:1' else 't-peer'
-        return self.run_tool('ltc-mailbox', '--db', str(self.db), *args,
-                             env=dict(self.env, HC_TERMINAL_ID=terminal or addr), input=input)
+    def denied(self, name, *, project='app', terminal=None, **fields):
+        response = self.rpc('tools/call', {'name': name, 'arguments': fields}, project=project, terminal=terminal)
+        self.assertTrue(response.get('isError'), response)
+        return response['content'][0]['text']
 
-    def test_unconfigured_tools_and_kernel_peer_uid_fail_closed(self):
-        self.assertNotIn('ltc-mailbox', ack_prompt(ROOT, self.db, 'delivery'))
-        off = {tool['name'] for tool in self.rpc('tools/list', {})['tools']}
-        self.assertIn('send', off)
-        self.assertNotIn('mail_send', off)
-        self.configure(os.geteuid())
-        with self.assertRaisesRegex(BrokerError, '^mail_isolation_unavailable$'):
-            call(self.db, 'chef:1', {'operation': 'pending'})
-        self.configure()
-        with self.assertRaisesRegex(BrokerError, '^mail_gateway_identity_mismatch$'):
-            call(self.db, 'chef:1', {'operation': 'pending'})
-        self.assertEqual(self.frames, [])
+    def cook(self, run_id, *args, cwd=None, terminal=None, body=None, **kwargs):
+        return self.command('ltc-mailbox', '--db', self.db, *args, body=body, check=False,
+                            env=self.env | {'HC_TERMINAL_ID': terminal or f't-cook{run_id}', **kwargs},
+                            cwd=self.worktrees[run_id] if cwd is None else cwd)
+
+    def cook_ok(self, run_id, *args, **kwargs):
+        result = self.cook(run_id, *args, **kwargs)
+        self.assertEqual(result.returncode, 0, result)
+        return json.loads(result.stdout)
+
+    def test_normal_mail_routes_without_setup_and_durable_ack(self):
         self.assertIn('ltc-mailbox', ack_prompt(ROOT, self.db, 'delivery'))
-        on = {tool['name'] for tool in self.rpc('tools/list', {})['tools']}
-        self.assertIn('mail_send', on)
-        self.assertNotIn('send', on)
-        response = self.rpc('tools/call', {'name': 'send', 'arguments': {'run_id': 1, 'message': 'old path'}})
-        self.assertTrue(response['isError'])
+        tools = {tool['name'] for tool in self.rpc('tools/list', {})['tools']}
+        self.assertIn('mail_send', tools)
+        self.assertNotIn('send', tools)
+        self.assertFalse(self.db.with_name(self.db.name + '.mail').exists())
+        self.assertEqual(self.chef('mail_wait', seconds=0), {'mail_pending': False})
+        self.cook_ok(1, 'peers')
+        self.cook_ok(2, 'peers')
+        self.cook_ok(3, 'peers')
+        self.assertEqual({row['address'] for row in self.cook_ok(1, 'peers')}, {'chef:1', 'cook:2'})
+        refused = self.cook(1, 'send', 'cook:3', 'blocked', body='cross-project')
+        self.assertEqual(json.loads(refused.stdout), {'error': 'route_unavailable'})
 
-    def test_mcp_cook_cli_and_registered_wait_round_trip(self):
-        self.configure()
-        sent = self.chef('mail_send', recipient='cook:1', request_key='chef-1', kind='information', body='Review this.')
-        waiting = self.cook('cook:1', 'wait', '--seconds', '0')
-        self.assertEqual(json.loads(waiting.stdout), {'mail_pending': True})
-        delivery = json.loads(self.cook('cook:1', 'receive').stdout)
-        self.assertEqual((delivery['id'], delivery['sender']), (sent['id'], 'chef:1'))
-        receipt = self.cook('cook:1', 'acknowledge', sent['id'], delivery['receipt'])
-        self.assertEqual(json.loads(receipt.stdout)['state'], 'acknowledged')
+        sent = self.cook_ok(1, 'send', 'cook:2', 'peer', body='Message for another task')
+        self.assertEqual(self.cook_ok(2, 'wait', '--seconds', '0'), {'mail_pending': True})
+        delivery = self.cook_ok(2, 'receive')
+        self.assertEqual((delivery['id'], delivery['sender'], delivery['body']),
+                         (sent['id'], 'cook:1', 'Message for another task'))
+        receipt = self.cook_ok(2, 'acknowledge', sent['id'], delivery['receipt'])
+        self.assertEqual(receipt['state'], 'acknowledged')
+        self.assertEqual(self.cook_ok(1, 'status', sent['id'])['attempts'], 1)
+        self.assertEqual(self.cook_ok(1, 'send', 'cook:2', 'peer', body='Message for another task'), sent)
 
-        self.cook('cook:1', 'send', 'cook:2', 'peer', input='Message for another task')
-        peer = json.loads(self.cook('cook:2', 'receive').stdout)
-        self.assertEqual(peer['body'], 'Message for another task')
-        fake = self.cook('cook:2', 'receive', terminal='t-cook')
-        self.assertEqual((fake.returncode, json.loads(fake.stdout)),
-                         (1, {'error': 'mail_gateway_identity_mismatch'}))
+        self.cook_ok(1, 'send', 'chef:1', 'cook-reply', body='Private reply body')
+        check = self.command('ltc-wait', '--db', self.db, '--check', 'app',
+                             env=self.env | {'HC_TERMINAL_ID': 't-chef'}, check=True)
+        self.assertTrue(json.loads(check.stdout)['mail_pending'])
+        self.assertNotIn('Private reply body', check.stdout)
+        received = self.chef('mail_receive')
+        self.assertEqual(received['body'], 'Private reply body')
+        self.assertEqual(self.chef('mail_acknowledge', message_id=received['id'],
+                                   receipt=received['receipt'])['state'], 'acknowledged')
 
-        self.cook('cook:1', 'send', 'chef:1', 'cook-reply', input='Reply body')
-        self.actor = 'chef:1'
-        check = self.run_tool('ltc_wait.py', '--db', str(self.db), '--check', 'app')
-        self.assertEqual(json.loads(check.stdout)['mail_pending'], True)
-        self.assertNotIn('Reply body', check.stdout)
-        self.assertEqual(self.chef('mail_wait', seconds=0), {'mail_pending': True})
-        self.assertEqual(self.chef('mail_receive')['body'], 'Reply body')
-        self.assertEqual(self.chef('mail_status', message_id=sent['id'])['state'], 'acknowledged')
-
-    def test_boss_uses_verified_mcp_route(self):
-        self.configure()
-        self.actor = 'boss'
-        sent = self.chef('mail_send', boss=True, recipient='chef:1', request_key='boss-to-chef',
+    def test_boss_cross_project_and_exact_operator_consent(self):
+        for project in self.projects:
+            self.chef('mail_peers', project=project)
+        self.assertIn('boss', {row['address'] for row in self.chef('mail_peers')})
+        self.assertEqual(self.denied('mail_send', recipient='boss', request_key='forged', kind='information',
+                                     body='forged', sender='chef:2'), 'invalid_request')
+        data = self.chef('mail_send', project='ltc', recipient='chef:1', request_key='coordination',
                          kind='information', body='Review progress')
-        self.actor = 'chef:1'
         message = self.chef('mail_receive')
-        self.assertEqual((message['sender'], message['id']), ('boss', sent['id']))
+        self.assertEqual((message['sender'], message['id'], message['approved']), ('boss', data['id'], False))
+        request = dict(recipient='chef:2', request_key='change', kind='change_request', body='Update README')
+        self.assertEqual(self.denied('mail_send', **request), 'approval_required')
+        approval = self.command('ltc-mail-approve', '--db', self.db, 'chef:1', 'chef:2', 'change',
+                                body=request['body'], check=True)
+        key = json.loads(approval.stdout)['approval_id']
+        self.assertEqual(self.denied('mail_send', **(request | {'body': 'Different'}), approval_id=key),
+                         'approval_required')
+        sent = self.chef('mail_send', **request, approval_id=key)
+        approved = self.chef('mail_receive', project='other')
+        self.assertEqual((approved['id'], approved['approved'], approved['body']),
+                         (sent['id'], True, request['body']))
+
+    def test_endpoint_mismatch_and_lease_recovery_on_chef_rebind(self):
+        self.assertEqual(self.denied('mail_wait', terminal='t-cook1', seconds=0), 'endpoint_unavailable')
+        for args in ({'terminal': 't-cook2'}, {'HC_SOCKET': '/untrusted'}):
+            self.assertEqual(json.loads(self.cook(1, 'peers', **args).stdout), {'error': 'endpoint_unavailable'})
+        self.chef('mail_wait', seconds=0)
+        self.cook_ok(1, 'send', 'chef:1', 'restart', body='Retained across restarts')
+        before = self.chef('mail_receive')
+        records = json.loads(self.terminal_file.read_text())
+        records['t-chef']['created_ms'] = 200
+        self.terminal_file.write_text(json.dumps(records))
+        self.assertEqual(self.denied('mail_acknowledge', message_id=before['id'], receipt=before['receipt']),
+                         'receipt_unavailable')
+        after = self.chef('mail_receive')
+        self.assertEqual((after['id'], after['attempt']), (before['id'], 2))
+
+        # Even the right project, environment and labels are insufficient if
+        # the supplied live PID is another local process.
+        with subprocess.Popen(['/bin/sleep', '10']) as foreign:
+            try:
+                records['t-chef']['pid'] = foreign.pid
+                records['t-cook1']['pid'] = foreign.pid
+                self.terminal_file.write_text(json.dumps(records))
+                self.assertEqual(self.denied('mail_wait', seconds=0), 'endpoint_unavailable')
+                self.assertEqual(json.loads(self.cook(1, 'peers').stdout), {'error': 'endpoint_unavailable'})
+            finally:
+                foreign.terminate()
+                foreign.wait(timeout=3)

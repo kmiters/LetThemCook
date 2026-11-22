@@ -160,8 +160,8 @@ def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=tim
             mail_unavailable = False
             if mailbox is not None:
                 try:
-                    mail_pending = mail.pending(db, mailbox)
-                except mail.BrokerError:
+                    mail_pending = mailbox({'operation': 'pending'})
+                except (OSError, sqlite3.Error, mail.BrokerError):
                     mail_unavailable = True
             if busy or feedback:
                 idle_since = None
@@ -219,8 +219,14 @@ def main():
         project = conn.execute('SELECT id, path FROM projects WHERE name=?', (args.project,)).fetchone()
         if project is None:
             raise ValueError('Project is not registered')
-        mailbox = (mail.chef_address(Path(project['path']).resolve(), project['id'], root)
-                   if mail.configured(db) else None)
+        handler = None
+
+        def mailbox(request):
+            nonlocal handler
+            if handler is None:
+                handler = mail.chef_mailbox(db, project['id'], Path(project['path']))
+            return handler(request)
+
         print(json.dumps(wait(conn, db, project['id'], args, mailbox=mailbox)), flush=True)
 
 

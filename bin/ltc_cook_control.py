@@ -48,15 +48,15 @@ def get_run(conn, run_id):
     return run
 
 
-def checked_terminal(run, token, *, verify_absent=False):
+def checked_terminal(run, token, *, verify_absent=False, with_terminal=False):
     status, terminal = inspect_terminal(run, token, verify_absent=verify_absent)
     if status['state'] == 'absent':
-        return status
+        return (status, terminal) if with_terminal else status
     if not terminal:
         raise ValueError(f"Run {run['id']} terminal could not be verified ({status['reason']})")
     if (terminal.get('labels') or {}).get('ltc.claude.session') != run.get('claude_session_id'):
         raise ValueError(f"Run {run['id']} terminal conversation identity changed")
-    return status
+    return (status, terminal) if with_terminal else status
 
 
 def hc_action(run, action, *args):

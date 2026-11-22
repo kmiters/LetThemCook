@@ -1,5 +1,7 @@
 """Trusted launcher adapters for project-bound Chef and Cook mailboxes."""
 from contextlib import closing
+import hmac
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -15,9 +17,16 @@ INSTALLATION = Path(__file__).resolve().parents[1]
 
 def bind_mailbox(broker, read_identity, expected_generation):
     identity = read_identity()
-    address, project_id, task_id, registry_identity, _ = identity
+    address, project_id, task_id, registry_identity, endpoint = identity
     broker.bind_registry(registry_identity)
-    session = broker.activate(address, project_id, task_id=task_id,
+    credential = None
+    if expected_generation is None:
+        # The live binding is checked again at dispatch. A stable capability
+        # preserves leases across shells and MCP restarts of the same endpoint.
+        material = json.dumps(['ltc-local-mail-v1', address, project_id, task_id, endpoint]).encode()
+        credential = hmac.digest(registry_identity.encode(), material, 'sha256').hex()
+        expected_generation = broker.generation(address)
+    session = broker.activate(address, project_id, task_id=task_id, credential=credential,
                               expected_generation=expected_generation)
 
     def call(request):
@@ -36,7 +45,26 @@ def verified(read):
         raise BrokerError('endpoint_unavailable') from None
 
 
-def bind_chef(broker, registry, project_id, checkout, *, expected_generation):
+def verify_process_origin(terminal):
+    """When Herdr reports its process, require a kernel-observed ancestor."""
+    owner = terminal.get('pid')
+    if owner is None:  # Older Herdr reports omit the native process ID.
+        return
+    if type(owner) is not int or owner <= 1:
+        raise ValueError('Invalid Herdr terminal process')
+    process = os.getpid()
+    for _ in range(32):
+        if process == owner:
+            return
+        if process <= 1:
+            break
+        parent = subprocess.check_output(['/bin/ps', '-p', str(process), '-o', 'ppid='],
+                                         text=True, timeout=2)
+        process = int(parent.strip())
+    raise ValueError('Caller does not belong to the registered Herdr process')
+
+
+def bind_chef(broker, registry, project_id, checkout, *, expected_generation=None):
     root = Path(checkout).resolve(strict=True)
 
     def read():
@@ -44,14 +72,21 @@ def bind_chef(broker, registry, project_id, checkout, *, expected_generation):
             project = conn.execute('SELECT path FROM projects WHERE id=?', (project_id,)).fetchone()
             if not project or Path(project['path']).resolve(strict=True) != root:
                 raise ValueError('Project binding changed')
-            terminal, session, space, token = verify_callback(conn, project_id, os.environ.get('HC_TERMINAL_ID'))
+            binding, terminal_info = verify_callback(conn, project_id, os.environ.get('HC_TERMINAL_ID'),
+                                                     with_terminal=True)
+            terminal, session, space, token = binding
+            if expected_generation is None:
+                verify_process_origin(terminal_info)
+            cwd = terminal_info.get('cwd')
+            if cwd is not None and (not isinstance(cwd, str) or Path(cwd).resolve() != root):
+                raise ValueError('Live Chef checkout changed')
             address = 'boss' if root == INSTALLATION else f'chef:{project_id}'
-            return address, project_id, None, token, (terminal, session, space)
+            return address, project_id, None, token, (terminal, session, space, terminal_info.get('created_ms'), str(root))
 
     return bind_mailbox(broker, lambda: verified(read), expected_generation)
 
 
-def bind_cook(broker, registry, run_id, *, expected_generation):
+def bind_cook(broker, registry, run_id, *, expected_generation=None):
     def read():
         address = os.environ.get('HC_TERMINAL_ID')
         session = os.environ.get('HC_SESSION') or 'default'
@@ -68,8 +103,11 @@ def bind_cook(broker, registry, run_id, *, expected_generation):
                     or run['launch_state'] != 'started' or is_closed(conn, run_id)):
                 raise ValueError('Cook binding changed')
             member_for_run(conn, run)
-            if checked_terminal(run, run['token'])['state'] != 'live':
+            status, terminal = checked_terminal(run, run['token'], with_terminal=True)
+            if status['state'] != 'live':
                 raise ValueError('Cook terminal is unavailable')
+            if expected_generation is None:
+                verify_process_origin(terminal)
             return f'cook:{run_id}', run['project_id'], run['task_id'], run['token'], (
                 address, session, run['space'], run['claude_session_id'], launch.get('generation'),
                 launch.get('delivery'), run['project_path'], run['worktree'], run.get('member_id'),

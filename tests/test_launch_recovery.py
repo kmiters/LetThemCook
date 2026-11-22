@@ -203,6 +203,11 @@ else:
                         return json.loads(stdout)
 
                     self.assertEqual(guest('ack')['run_id'], run_id)
+                    normal = self.command('ltc-mailbox', '--db', self.db, 'peers',
+                                          env=worker_env, cwd=worktree)
+                    self.assertEqual(normal.returncode, 0, normal.stderr)
+                    if run_id == 2:
+                        self.assertIn('cook:1', {item['address'] for item in json.loads(normal.stdout)})
                     report = guest('report', '--outcome', 'isolated', '--validation', 'verified bridge')
                     self.assertEqual(report['run_id'], run_id)
                     recipient = 'chef:1' if run_id == 1 else 'cook:1'

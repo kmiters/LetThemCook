@@ -161,7 +161,7 @@ class Broker:
             row = conn.execute('SELECT generation FROM principals WHERE address=?', (address,)).fetchone()
             return row['generation'] if row else 0
 
-    def activate(self, address, project_id, *, task_id=None, expected_generation):
+    def activate(self, address, project_id, *, task_id=None, expected_generation, credential=None):
         """Trusted activation after launcher verification. Return capability once."""
         positive_id(project_id)
         if address == 'boss' or address == f'chef:{project_id}':
@@ -175,23 +175,29 @@ class Broker:
             positive_id(task_id)
         if type(expected_generation) is not int or not 0 <= expected_generation < 2**63 - 1:
             raise BrokerError('invalid_identity')
-        credential = secrets.token_hex(32)
+        if credential is None:
+            credential = secrets.token_hex(32)
+        check(credential, TOKEN)
+        credential_hash = digest(credential)
         generation = expected_generation + 1
         with self.transaction() as conn:
             principal = conn.execute('SELECT * FROM principals WHERE address=?', (address,)).fetchone()
             if principal:
-                if (principal['project_id'], principal['task_id'], principal['generation']) != (
-                        project_id, task_id, expected_generation):
+                if (principal['project_id'], principal['task_id']) != (project_id, task_id):
+                    raise BrokerError('identity_conflict')
+                if principal['credential_hash'] == credential_hash:
+                    return {'generation': principal['generation'], 'credential': credential}
+                if principal['generation'] != expected_generation:
                     raise BrokerError('identity_conflict')
                 conn.execute('UPDATE principals SET generation=?, credential_hash=? WHERE address=?',
-                             (generation, digest(credential), address))
+                             (generation, credential_hash, address))
             else:
                 existing_chef = task_id is None and conn.execute(
                     'SELECT 1 FROM principals WHERE project_id=? AND task_id IS NULL', (project_id,)).fetchone()
                 if expected_generation != 0 or existing_chef:
                     raise BrokerError('identity_conflict')
                 conn.execute('INSERT INTO principals VALUES (?, ?, ?, ?, ?)',
-                             (address, project_id, task_id, generation, digest(credential)))
+                             (address, project_id, task_id, generation, credential_hash))
             self.event(conn, int(time.time()), 'activated', address)
         return {'generation': generation, 'credential': credential}
 
@@ -220,10 +226,6 @@ class Broker:
         if not principal:
             raise BrokerError('unauthorized')
         return principal
-
-    def authenticated_address(self, credential):
-        with self.transaction() as conn:
-            return self.authenticate(conn, credential)['address']
 
     @staticmethod
     def cross_project(sender, recipient):
@@ -317,6 +319,14 @@ class Broker:
             return conn.execute(f'SELECT 1 FROM messages m WHERE {READY} LIMIT 1',
                                 (recipient['address'], int(time.time()), recipient['generation'])).fetchone() is not None
 
+    def peers(self, credential):
+        with self.transaction() as conn:
+            actor = self.authenticate(conn, credential)
+            return [dict(row) for row in conn.execute('''SELECT address, project_id, task_id FROM principals
+                WHERE address!=? AND (project_id=? OR (task_id IS NULL AND ? IS NULL))
+                ORDER BY project_id, task_id IS NOT NULL, address''',
+                (actor['address'], actor['project_id'], actor['task_id']))]
+
     def acknowledge(self, credential, message_id, receipt):
         check(message_id, IDENTIFIER)
         check(receipt, TOKEN)
@@ -361,6 +371,7 @@ OPERATIONS = {
     'acknowledge': (('message_id', 'receipt'), ()),
     'status': (('message_id',), ()),
     'pending': ((), ()),
+    'peers': ((), ()),
 }
 
 

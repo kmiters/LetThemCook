@@ -14,15 +14,15 @@ def chef_binding(conn, project_id):
     return tuple(target)
 
 
-def verify_callback(conn, project_id, address):
+def verify_callback(conn, project_id, address, *, with_terminal=False):
     if os.environ.get('HC_SOCKET'):
         raise ValueError('Cannot verify a Chef callback with an HC_SOCKET override')
     binding = chef_binding(conn, project_id)
     chef, bound_session, space, token = binding
     if chef != address or bound_session != (os.environ.get('HC_SESSION') or 'default'):
         raise ValueError('Chef address or Herdr session does not match the project binding')
-    verify_live_binding(project_id, binding)
-    return binding
+    terminal = verify_live_binding(project_id, binding)
+    return (binding, terminal) if with_terminal else binding
 
 
 def verify_live_binding(project_id, binding):

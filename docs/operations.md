@@ -67,11 +67,7 @@ Each re-invocation can attempt one automatic reconciliation. The registry preser
 
 To override configured settings explicitly, use `--model MODEL`, `--reasoning-effort EFFORT` or both, with `--route-note 'Reason for choosing these settings'`. Model and effort must be valid for the selected harness. The registry records the selected settings and note. The same options are available on a verified resume.
 
-Use the project wait under “Cook watcher” for routine supervision. For a specific launch or terminal diagnosis, an operator can use `hc get ADDRESS` or a bounded `hc read ADDRESS --lines 80` in the recorded Herdr session. If a Cook is missing from the visible layout, inspect its address and Space first. Check the app's command list for `terminal.keep` if you need to attach that terminal as a tab. Send follow-ups to a live Cook by run ID using the assigned registry.
-
-```sh
-bin/ltc-cook-control send 7 'Please verify the value survives a reload.'
-```
+Use the project wait under “Cook watcher” for routine supervision. For a specific launch or terminal diagnosis, an operator can use `hc get ADDRESS` or a bounded `hc read ADDRESS --lines 80` in the recorded Herdr session. If a Cook is missing from the visible layout, inspect its address and Space first. Check the app's command list for `terminal.keep` if you need to attach that terminal as a tab. Use the Chef MCP `mail_send` tool with `cook:RUN_ID` for follow-ups. The Cook receives them through the assigned registry's [local mailbox](message-broker.md).
 
 Control commands verify terminal identity in the recorded session against the registry, project, task, run and Space, including the member for workspace runs and the delivery and generation for new launches. Older launches without matching labels require manual inspection. Identity checks and Herdr actions are separate calls.
 
@@ -88,7 +84,7 @@ bin/ltc-report --db /absolute/path/to/registry.sqlite3 \
 
 Include the worktree, changed files, actual checks and omissions, blockers, and preview lifetime as applicable. Outcome and validation each support up to 4,000 characters. The optional URL must be absolute HTTP(S) and at most 2,048 characters. Each run can save up to 20 distinct reports.
 
-For a question or blocker, save a report as soon as you need help. Start the outcome with “Decision needed” or “Blocked” and state what you need to continue. The Chef can read it while the Cook is still working and reply with `ltc-cook-control send RUN_ID MESSAGE`. If saving fails, retain the result and error in the session and retry once the cause is resolved. Saving an identical report again returns its original ID. The legacy `--notify` flag is accepted and leaves the report available for pickup without sending a terminal message.
+For a question or blocker, save a report as soon as you need help. Start the outcome with “Decision needed” or “Blocked” and state what you need to continue. The Chef can read it while the Cook is still working and reply via `mail_send` to `cook:RUN_ID`. If saving fails, retain the result and error in the session and retry once the cause is resolved. Saving an identical report again returns its original ID. The legacy `--notify` flag is accepted and leaves the report available for pickup without sending a terminal message.
 
 If `ltc-launch-ack` or `ltc-report` says Herdr had insufficient permissions to open its core lock, the Cook's shell sandbox may restrict access even when the Chef can see the terminal. In the assigned Cook terminal and worktree, retry the exact command using the harness's configured approval mechanism for that invocation. For Codex with automatic approval review, request escalated execution of the individual ACK or report command. If both failed, retry the ACK first. Each attempt rechecks the live terminal identity. If approval is unavailable or rejected, retain the command inputs and treat delivery or reporting as blocked until the Cook can retry with access.
 
