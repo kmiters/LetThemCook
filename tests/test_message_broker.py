@@ -15,7 +15,8 @@ from chef_fixture import bind_chef as register_chef
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bin'))
 from ltc_message_binding import bind_chef, bind_cook
-from ltc_message_broker import APPROVAL_SECONDS, Broker, BrokerError, LEASE_SECONDS
+from ltc_message_broker import APPROVAL_SECONDS, Broker, BrokerError, LEASE_SECONDS, WAKE_RETRY_SECONDS
+from ltc_mail_wake import COOK_NOTICE, deliver
 
 
 class Mailboxes(unittest.TestCase):
@@ -47,6 +48,73 @@ class BrokerTest(Mailboxes):
         self.other_task = self.activate('cook:12', 2, 21)
         self.foreign_cook = self.activate('cook:13', 3, 22)
         self.boss_cook = self.activate('cook:14', 1, 23)
+
+    def test_wake_claim_groups_mail_and_survives_restart(self):
+        broker = self.broker
+        token = 'fixture registry'
+        broker.bind_registry(token)
+        sent = [broker.send(self.chef, 'cook:10', str(i), 'information', 'Fixture') for i in range(3)]
+        self.assertEqual(broker.send(self.chef, 'cook:10', '1', 'information', 'Fixture'), sent[1])
+        self.assertFalse(broker.wake_batches(3, token, 100))
+        self.assertFalse(broker.wake_batches(2, 'wrong registry', 100))
+        batch, = broker.wake_batches(2, token, 100)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            claims = list(pool.map(lambda _: broker.claim_wake(2, token, batch, 100), range(12)))
+        self.assertEqual(claims.count(True), 1)
+
+        restarted = Broker(self.path)
+        restarted.initialize()
+        self.assertEqual(restarted.wake_batches(2, token, 100 + WAKE_RETRY_SECONDS - 1), [])
+        self.assertEqual(restarted.wake_batches(2, token, 100 + WAKE_RETRY_SECONDS), [batch])
+        self.assertFalse(restarted.claim_wake(2, token, batch, 101))
+
+        for item in sent:
+            message = restarted.receive(self.cook)
+            self.assertEqual(message['id'], item['id'])
+            restarted.acknowledge(self.cook, message['id'], message['receipt'])
+        self.assertFalse(restarted.claim_wake(2, token, batch, 100 + WAKE_RETRY_SECONDS))
+        restarted.send(self.chef, 'cook:10', 'new', 'information', 'New batch')
+        new, = restarted.wake_batches(2, token, 101)
+        self.assertGreater(new['through_sequence'], batch['through_sequence'])
+
+    def test_wake_rechecks_generation_leases_and_acknowledgments(self):
+        broker = self.broker
+        token = 'fixture registry'
+        broker.bind_registry(token)
+        broker.send(self.chef, 'cook:10', 'first', 'information', 'Fixture')
+        stale, = broker.wake_batches(2, token, 100)
+        with patch('ltc_message_broker.time.time', return_value=100):
+            broker.receive(self.cook)
+        self.assertFalse(broker.claim_wake(2, token, stale, 100))
+        self.assertEqual(broker.wake_batches(2, token, 100 + LEASE_SECONDS), [stale])
+        self.assertTrue(broker.claim_wake(2, token, stale, 100 + LEASE_SECONDS))
+        broker.activate('cook:10', 2, task_id=20, expected_generation=stale['generation'])
+        rebound, = broker.wake_batches(2, token, 101)
+        self.assertGreater(rebound['generation'], stale['generation'])
+        self.assertFalse(broker.claim_wake(2, token, stale, 101))
+        self.assertTrue(broker.claim_wake(2, token, rebound, 101))
+
+    def test_wake_retries_uncertain_herdr_result_after_restart(self):
+        token = 'fixture registry'
+        self.broker.bind_registry(token)
+        self.broker.send(self.chef, 'cook:10', 'retry', 'information', 'Private fixture body')
+        endpoint = ('fixture', {'address': 't1', 'status': {'state': 'idle'}}, COOK_NOTICE)
+
+        calls = []
+
+        def send(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+
+        with patch('ltc_mail_wake.target', return_value=endpoint):
+            deliver(None, self.broker, 2, token, send, clock=lambda: 100)
+            restarted = Broker(self.path)
+            deliver(None, restarted, 2, token, send, clock=lambda: 101)
+            self.assertEqual(len(calls), 1)
+            deliver(None, restarted, 2, token, send, clock=lambda: 100 + WAKE_RETRY_SECONDS)
+        self.assertEqual(calls, [('fixture', 'send', '--if', 'idle', 't1', COOK_NOTICE)] * 2)
+        self.assertTrue(restarted.pending(self.cook))
 
     def test_allowed_and_disallowed_routes(self):
         allowed = ((self.cook, 'chef:2'), (self.chef, 'cook:10'), (self.cook, 'cook:11'),

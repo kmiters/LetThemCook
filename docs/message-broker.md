@@ -20,9 +20,19 @@ Chef otwiera skrzynkę po udanym `bind` lub przy pierwszym wywołaniu narzędzia
 | `mail_status` | `status MESSAGE_ID` | Nadawca widzi stan `queued`, `leased` lub `acknowledged` i liczbę prób. |
 | `mail_wait` | `wait --seconds 30` | Sprawdza, czy jest dostępna wiadomość. Samo sprawdzenie nie zajmuje wiadomości ani nie pokazuje jej treści. |
 
-Zwykły `wait` Chefa zwraca również `mail_pending`. Po odczytaniu wiadomości odbiorca ją potwierdza. Po 120 sekundach bez potwierdzenia odbiorca może dostać tę samą wiadomość z nowym pokwitowaniem. Nowe zweryfikowane powiązanie Chefa umożliwia odbiór od razu. Pokwitowania pozostają ważne między procesami narzędzia dla tego samego endpointu. Skrzynka Cooka należy do runu. Świeże wznowienie, które tworzy nowy run, otrzymuje osobny adres. Mechanizm działa przez odbiór w aktywnej turze, bez wybudzania bezczynnego agenta.
+Zwykły `wait` Chefa zwraca również `mail_pending`. Gdy skrzynka jest niedostępna, `wait` nadal obsługuje zdarzenia Cooków i zwraca `mail_error` obok zwykłego statusu. Następne wywołanie może ponownie sprawdzić skrzynkę. Po odczytaniu wiadomości odbiorca ją potwierdza. Po 120 sekundach bez potwierdzenia odbiorca może dostać tę samą wiadomość z nowym pokwitowaniem. Nowe zweryfikowane powiązanie Chefa umożliwia odbiór od razu. Pokwitowania pozostają ważne między procesami narzędzia dla tego samego endpointu. Skrzynka Cooka należy do runu. Świeże wznowienie, które tworzy nowy run, otrzymuje osobny adres.
 
-Chef używa `mail_send` do follow-upów na `cook:RUN_ID`. Istniejące raporty, ACK startu i kontrola terminali zachowują dotychczasowe ścieżki. Przy aktualizacji pozwól oczekującym startom zachować oryginalny brief do zakończenia, ponieważ nowe instrukcje poczty zmieniają fingerprint polecenia startu.
+### Sygnał i wybudzanie
+
+Na macOS zapis w skrzynce budzi aktywny `wait` przez powiadomienie systemu plików. Trwałym źródłem informacji jest zatwierdzony zapis wiadomości w SQLite. Każde wznowienie sprawdza kolejkę, a okresowe sprawdzenie w procesie narzędzia obsługuje również wygaśnięcie pokwitowania i brak zdarzenia.
+
+Działający `ltc-watch` sprawdza kolejkę własnego projektu po starcie, po zdarzeniu zapisu i przy cyklicznej obserwacji. Watcher weryfikuje przypisanie odbiorcy i stan terminala. Agenta zgłaszającego `idle` budzi stałym komunikatem bez treści poczty, używając `hc send --if idle`. Odbiorca pobiera i potwierdza całą dostępną partię. Dla terminala aktywnego sygnał pozostaje w kolejce i może od razu wrócić przez jego `wait`.
+
+Watcher zapisuje zakres partii i czas ponowienia przed próbą wysyłki do Herdr. Gdy partia nadal jest gotowa do odbioru, obowiązuje 120 sekund przerwy przed ponowieniem. Zapis utrzymuje się po restarcie watchera i obejmuje również próbę przerwaną tuż przed wysłaniem. Po obsłużeniu wcześniejszej partii nowa poczta może wybudzić odbiorcę od razu. Niepewny wynik wysyłki i równoległy odbiór mogą skutkować powtórzonym sygnałem. Odbiór i potwierdzenie wiadomości zachowują dotychczasowe pokwitowania.
+
+Herdr Core 0.1.21 odróżnia `done` od `idle`. Aktualny warunek `hc send --if idle` odrzuca `done`. Poczta w takim terminalu pozostaje dostępna przez zwykły odbiór i podlega ponownej ocenie po zgłoszeniu `idle`. Wybudzenie bezpośrednio po stanie `done` wymaga warunku sprawdzanego przez Herdr w chwili dostarczenia wejścia.
+
+Chef używa `mail_send` do follow-upów na `cook:RUN_ID`. Istniejące raporty, ACK startu i kontrola terminali zachowują dotychczasowe ścieżki. Watcher musi działać z aktualnym kodem, aby wybudzać terminal. Przy aktualizacji pozwól oczekującym startom zachować oryginalny brief do zakończenia, ponieważ nowe instrukcje poczty zmieniają fingerprint polecenia startu.
 
 Jeśli sandbox powłoki Cooka blokuje dostęp do Herdr lub bazy obok rejestru, ponów konkretne wywołanie `ltc-mailbox` przez istniejący mechanizm zatwierdzania harnessu, tak jak przy ACK i raportach. Każda próba ponownie sprawdza przypisanie sesji.
 

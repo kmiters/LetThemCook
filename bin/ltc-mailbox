@@ -31,7 +31,7 @@ def main():
     try:
         mailbox = cook_mailbox(db)
         if args['operation'] == 'wait':
-            result = wait(mailbox, args['seconds'])
+            result = wait(mailbox, args['seconds'], db=db)
         else:
             if args['operation'] == 'send':
                 body = sys.stdin.buffer.read(MAX_BODY_BYTES + 1)

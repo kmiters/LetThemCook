@@ -13,6 +13,9 @@ import sys
 import time
 
 import ltc_lavish_inbox as lavish_inbox
+from ltc_mail_client import broker_for, storage_path
+from ltc_mail_signal import mail_signal
+from ltc_mail_wake import deliver
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_registry import cleanup_report_condition, has_reports
 from ltc_status import inspect_run, stale_start
@@ -134,17 +137,35 @@ def main():
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('Another watcher already holds the project lock')
-        while True:
-            try:
-                observe(conn, project_id, token)
-            except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
-                if args.once:
-                    raise
-                print(f'ltc-watch: observation failed: {error}', file=sys.stderr, flush=True)
-            if args.once:
-                break
-            time.sleep(args.interval)
+        watch(conn, db, project_id, token, args)
     return 0
+
+
+def watch(conn, db, project_id, token, args):
+    storage = storage_path(db)
+    next_observation = time.monotonic()
+    broker = None
+    with mail_signal(storage) as wake:
+        while True:
+            if time.monotonic() >= next_observation:
+                try:
+                    observe(conn, project_id, token)
+                except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    if args.once:
+                        raise
+                    print(f'ltc-watch: observation failed: {error}', file=sys.stderr, flush=True)
+                next_observation = time.monotonic() + args.interval
+            try:
+                if broker is None and storage.is_dir():
+                    broker = broker_for(db)
+                if broker is not None:
+                    deliver(conn, broker, project_id, token, call_hc)
+            except (OSError, ValueError, sqlite3.Error):
+                broker = None
+                print('ltc-watch: mail wake unavailable', file=sys.stderr, flush=True)
+            if args.once:
+                return
+            wake(max(0, next_observation - time.monotonic()))
 
 
 def observe(conn, project_id, token):

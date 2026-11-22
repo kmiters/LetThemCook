@@ -13,6 +13,7 @@ import time
 
 import ltc_mail_client as mail
 from ltc_endpoint import chef_binding, verify_callback
+from ltc_mail_signal import mail_signal
 from ltc_registry import cleanup_report_condition, has_reports
 
 try:
@@ -227,7 +228,8 @@ def main():
                 handler = mail.chef_mailbox(db, project['id'], Path(project['path']))
             return handler(request)
 
-        print(json.dumps(wait(conn, db, project['id'], args, mailbox=mailbox)), flush=True)
+        with mail_signal(mail.storage_path(db)) as wake:
+            print(json.dumps(wait(conn, db, project['id'], args, mailbox=mailbox, sleep=wake)), flush=True)
 
 
 if __name__ == '__main__':

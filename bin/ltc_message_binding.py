@@ -93,19 +93,8 @@ def bind_cook(broker, registry, run_id, *, expected_generation=None):
         if not address or os.environ.get('HC_SOCKET'):
             raise ValueError('Missing Cook terminal context')
         with closing(open_registry(registry, write=False)) as conn:
-            run = get_run(conn, run_id)
-            latest = conn.execute('''SELECT id FROM cook_runs WHERE terminal=? AND hc_session=?
-                ORDER BY id DESC LIMIT 1''', (address, session)).fetchone()
+            run, terminal = cook_endpoint(conn, run_id, context=(address, session))
             launch = run.get('launch') or {}
-            if (not latest or latest['id'] != run_id or run['terminal'] != address
-                    or run['hc_session'] != session or run['space'] != run['current_space']
-                    or (launch and launch['ack_at'] is None)
-                    or run['launch_state'] != 'started' or is_closed(conn, run_id)):
-                raise ValueError('Cook binding changed')
-            member_for_run(conn, run)
-            status, terminal = checked_terminal(run, run['token'], with_terminal=True)
-            if status['state'] != 'live':
-                raise ValueError('Cook terminal is unavailable')
             if expected_generation is None:
                 verify_process_origin(terminal)
             return f'cook:{run_id}', run['project_id'], run['task_id'], run['token'], (
@@ -114,3 +103,22 @@ def bind_cook(broker, registry, run_id, *, expected_generation=None):
             )
 
     return bind_mailbox(broker, lambda: verified(read), expected_generation)
+
+
+def cook_endpoint(conn, run_id, *, context=None):
+    """Verify a live Cook in the assigned registry, independently of the caller."""
+    run = get_run(conn, run_id)
+    if context is not None and context != (run['terminal'], run['hc_session']):
+        raise ValueError('Cook binding changed')
+    latest = conn.execute('''SELECT id FROM cook_runs WHERE terminal=? AND hc_session=?
+        ORDER BY id DESC LIMIT 1''', (run['terminal'], run['hc_session'])).fetchone()
+    launch = run.get('launch')
+    if (not latest or latest['id'] != run_id or run['space'] != run['current_space']
+            or (launch and launch['ack_at'] is None)
+            or run['launch_state'] != 'started' or is_closed(conn, run_id)):
+        raise ValueError('Cook binding changed')
+    member_for_run(conn, run)
+    status, terminal = checked_terminal(run, run['token'], with_terminal=True)
+    if status['state'] != 'live':
+        raise ValueError('Cook terminal is unavailable')
+    return run, terminal

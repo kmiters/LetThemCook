@@ -241,7 +241,7 @@ def execute(name, args, db, project, root, harness, pages):
         if name != 'bind' and not mail_tool:
             verify_callback(conn, row[0], os.environ.get('HC_TERMINAL_ID'))
         if mail_tool:
-            result = mail.tool_call(mail.chef_mailbox(db, row[0], root), name, args)
+            result = mail.tool_call(mail.chef_mailbox(db, row[0], root), name, args, db=db)
             if name == 'mail_peers' and result:
                 ids = {peer['project_id'] for peer in result}
                 names = dict(conn.execute('SELECT id, name FROM projects WHERE id IN ('

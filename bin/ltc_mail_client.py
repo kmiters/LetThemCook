@@ -1,5 +1,5 @@
 """Normal agent entry points for the local project message broker."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 import os
 from pathlib import Path
 import sqlite3
@@ -7,6 +7,7 @@ import time
 
 from ltc_message_binding import bind_chef, bind_cook
 from ltc_message_broker import Broker, BrokerError, OPERATIONS
+from ltc_mail_signal import mail_signal
 
 
 def storage_path(db):
@@ -39,17 +40,19 @@ def cook_mailbox(db, run_id=None):
     return bind_cook(broker_for(db), db, run_id)
 
 
-def wait(handler, seconds):
+def wait(handler, seconds, *, db=None):
     if type(seconds) is not int or not 0 <= seconds <= 30:
         raise BrokerError('invalid_request')
     deadline = time.monotonic() + seconds
-    while True:
-        if handler({'operation': 'pending'}):
-            return {'mail_pending': True}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {'mail_pending': False}
-        time.sleep(min(2, remaining))
+    signal = mail_signal(storage_path(db)) if db is not None and seconds else nullcontext(time.sleep)
+    with signal as wake:
+        while True:
+            if handler({'operation': 'pending'}):
+                return {'mail_pending': True}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {'mail_pending': False}
+            wake(min(2, remaining))
 
 
 MAIL_TOOLS = {'mail_' + op: op for op in ('send', 'receive', 'acknowledge', 'status', 'peers', 'wait')}
@@ -73,12 +76,12 @@ def definition(name):
     }}
 
 
-def tool_call(handler, name, args):
+def tool_call(handler, name, args, *, db=None):
     schema = definition(name)['inputSchema']
     if (not isinstance(args, dict)
             or not set(schema['required']) <= args.keys() <= schema['properties'].keys()):
         raise BrokerError('invalid_request')
     operation = MAIL_TOOLS[name]
     if operation == 'wait':
-        return wait(handler, args.get('seconds', 30))
+        return wait(handler, args.get('seconds', 30), db=db)
     return handler({'operation': operation, **args})

@@ -14,6 +14,7 @@ import time
 APPLICATION_ID = 0x4C54434D
 VERSION = 1
 LEASE_SECONDS = 120
+WAKE_RETRY_SECONDS = 120
 APPROVAL_SECONDS = 3600
 MAX_BODY_BYTES = 16000
 READY = '''m.recipient=? AND m.acknowledged_at IS NULL
@@ -21,6 +22,11 @@ READY = '''m.recipient=? AND m.acknowledged_at IS NULL
 ADDRESS = re.compile(r'(?:boss|chef:[1-9][0-9]{0,18}|cook:[1-9][0-9]{0,18})')
 IDENTIFIER = re.compile(r'[a-zA-Z0-9_-]{1,80}')
 TOKEN = re.compile(r'[a-f0-9]{64}')
+
+WAKE_SCHEMA = """CREATE TABLE IF NOT EXISTS wake_attempts (
+    recipient TEXT PRIMARY KEY REFERENCES principals(address),
+    generation INTEGER NOT NULL, through_sequence INTEGER NOT NULL, retry_at INTEGER NOT NULL
+)"""
 
 SCHEMA = (
     """CREATE TABLE registry_binding (
@@ -56,6 +62,17 @@ SCHEMA = (
         approval_id TEXT REFERENCES approvals(id)
     )""",
 )
+
+WAKE_BATCHES = """SELECT p.address, p.generation, max(m.sequence) AS through_sequence
+    FROM principals p JOIN messages m ON m.recipient=p.address
+    JOIN registry_binding r ON r.id=1
+    LEFT JOIN wake_attempts w ON w.recipient=p.address AND w.generation=p.generation
+    WHERE r.identity_hash=? AND p.project_id=? AND p.credential_hash IS NOT NULL
+        AND m.acknowledged_at IS NULL
+        AND (m.lease_until IS NULL OR m.lease_until<=? OR m.lease_generation!=p.generation)
+        {recipient_filter}
+    GROUP BY p.address
+    HAVING w.retry_at IS NULL OR w.retry_at<=? OR min(m.sequence)>w.through_sequence"""
 
 
 class BrokerError(ValueError):
@@ -112,12 +129,13 @@ class Broker:
 
         with self.transaction(initialize=True) as conn:
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version == VERSION:
-                return
-            for statement in SCHEMA:
-                conn.execute(statement)
-            conn.execute(f'PRAGMA application_id = {APPLICATION_ID}')
-            conn.execute(f'PRAGMA user_version = {VERSION}')
+            if version == 0:
+                for statement in SCHEMA:
+                    conn.execute(statement)
+                conn.execute(f'PRAGMA application_id = {APPLICATION_ID}')
+                conn.execute(f'PRAGMA user_version = {VERSION}')
+            # Existing clients can keep sending and receiving through this additive upgrade.
+            conn.execute(WAKE_SCHEMA)
 
     @contextmanager
     def transaction(self, *, initialize=False):
@@ -318,6 +336,24 @@ class Broker:
             recipient = self.authenticate(conn, credential)
             return conn.execute(f'SELECT 1 FROM messages m WHERE {READY} LIMIT 1',
                                 (recipient['address'], int(time.time()), recipient['generation'])).fetchone() is not None
+
+    def wake_batches(self, project_id, registry_identity, now):
+        """Trusted watcher view. Unread messages are the durable work queue."""
+        with self.transaction() as conn:
+            return [dict(row) for row in conn.execute(WAKE_BATCHES.format(recipient_filter=''),
+                                                      (digest(registry_identity), project_id, now, now))]
+
+    def claim_wake(self, project_id, registry_identity, batch, now):
+        """Reserve a delivery attempt before touching Herdr, including after a crash."""
+        with self.transaction() as conn:
+            current = conn.execute(WAKE_BATCHES.format(recipient_filter='AND p.address=?'),
+                                   (digest(registry_identity), project_id, now, batch['address'], now)).fetchone()
+            if current is None or current['generation'] != batch['generation']:
+                return False
+            conn.execute('''INSERT OR REPLACE INTO wake_attempts VALUES (?, ?, ?, ?)''',
+                         (current['address'], current['generation'], current['through_sequence'],
+                          now + WAKE_RETRY_SECONDS))
+            return True
 
     def peers(self, credential):
         with self.transaction() as conn:
