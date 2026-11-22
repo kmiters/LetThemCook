@@ -10,6 +10,7 @@ import sys
 
 from ltc_workspace import check_single_checkout, ensure_members, members_for, select_member, workspace_checkouts
 from ltc_status import launch_evidence
+from ltc_review_records import MODES, configure, describe_report, policy, reviewer_route
 from ltc_registry import (BRIEF_FIELDS, add_task, update_brief, ensure_briefs, ensure_runs,
                           ensure_task_status_events, get_brief, task_reports)
 
@@ -38,6 +39,10 @@ def main():
     project.add_parser('list')
     p = project.add_parser('show')
     p.add_argument('name')
+    p = project.add_parser('review', help='Show or configure the project independent review policy')
+    p.add_argument('name')
+    p.add_argument('--mode', choices=MODES)
+    p.add_argument('--profile', type=nonempty)
     p = project.add_parser('update')
     p.add_argument('name')
     p.add_argument('--path')
@@ -124,7 +129,8 @@ def main():
                 raise ValueError(f'Task not found: {task_id}')
             task = dict(row)
             task['brief'] = get_brief(conn, task_id)
-            task['reports'] = task_reports(conn, task['project_id'], task_id)
+            task['reports'] = [describe_report(conn, task['project_id'], report)
+                               for report in task_reports(conn, task['project_id'], task_id)]
             return task
 
         if args.command == 'project':
@@ -142,6 +148,15 @@ def main():
             elif args.action == 'show':
                 project_id(args.name)
                 result = project_info(conn.execute('SELECT * FROM projects WHERE name = ?', (args.name,)).fetchone())
+            elif args.action == 'review':
+                pid = project_id(args.name)
+                saved = policy(conn, pid)
+                mode, profile = args.mode or saved['mode'], args.profile or saved['profile']
+                if args.mode or args.profile:
+                    if mode != 'off' or args.profile:
+                        reviewer_route(profile)
+                    configure(conn, pid, mode, profile)
+                result = {'project': args.name, 'mode': mode, 'profile': profile, 'harness': 'claude'}
             else:
                 project_id(args.name)
                 updates = {k: getattr(args, k) for k in ('path', 'description', 'space', 'chef_harness') if getattr(args, k) is not None}
@@ -197,7 +212,7 @@ def main():
                 reports = task_reports(conn, project[0], args.id, report_id=args.report) if project else []
                 if not reports:
                     raise ValueError('Report not found for this task')
-                result = reports[0]
+                result = describe_report(conn, project[0], reports[0])
         else:
             existing_task = task_row(args.id)
             updates = {k: getattr(args, k) for k in ('title', 'description', 'status') if getattr(args, k) is not None}

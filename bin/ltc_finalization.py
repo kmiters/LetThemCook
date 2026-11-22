@@ -12,6 +12,7 @@ from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_c
                               remove_worktree, removal_boundary, run_identity, select_checkout, verify_close)
 from ltc_launch import lookup, task_lock
 from ltc_managed_cache import location, manage, read_cache, verify
+from ltc_review_records import check_acceptance
 from ltc_worktree import (changed_paths_match, git, project_identity, registered_worktrees,
                           removal_verified, verify_managed_tree, verify_removable_history, verify_tracked_files)
 
@@ -218,6 +219,8 @@ def authorize(conn, run, identity, args):
             or git(worktree, 'diff-files', '--quiet', '--', check=False).returncode != 0):
         raise ValueError('Cook index or tracked checkout differs from the approved source tree')
     with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        check_acceptance(conn, run['project_id'], args.report_id, source_tree, run['base'])
         if saved:
             conn.execute('INSERT INTO finalization_acceptance_history(run_id,report_id,evidence) VALUES (?,?,?)',
                          (run['id'], saved['report_id'], json.dumps(dict(saved))))

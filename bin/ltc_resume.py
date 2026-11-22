@@ -217,7 +217,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         prompt = (prompt_base + '\n\n# Resumed task\n' + task_brief
                   + '\n\n' + context + ' Inspect existing changes and prior context before editing; preserve the work. Do not assume the task is complete.'
                   + '\nPrevious run ID: ' + str(run['id']) + evidence + '\nYour worktree: ' + str(worktree)
-                  + cook_reporting_context(db, ROOT, run['project_name']))
+                  + cook_reporting_context(db, ROOT, run['project_name'], conn, run['project_id']))
         if member:
             prompt += member_prompt(member, run['project_path'])
         failure = 'harness_preparation'

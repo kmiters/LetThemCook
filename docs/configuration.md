@@ -95,6 +95,21 @@ The optional `--role` flag selects instructions independently of the profile and
 
 Existing configs can use either shipped role file without changes. To replace one, set `prompts.roles.designer` or `prompts.roles.developer` to a path relative to the config. Supply the same `--config PATH` on resume to reuse custom instructions.
 
+## Independent reviewer policy
+
+New and existing projects default to `off`. The registry operator can configure one project at a time using the assigned `LTC_DB`.
+
+```sh
+bin/ltc-db project review my-app
+bin/ltc-db project review my-app --mode advisory --profile routine
+bin/ltc-db project review my-app --mode required
+bin/ltc-db project review my-app --mode off
+```
+
+`advisory` allows the Chef to present the result with a review failure disclosed. `required` requires a completed review of the exact report and tree before the Chef asks for acceptance or records managed authorization. In both modes the Chef presents the findings and the user decides acceptance.
+
+The independent reviewer uses Claude Code's restricted, tool-free print mode and the selected profile's `claude` model and `reasoning_effort` from the installation's `config.json`. The default profile is `routine`. This choice is independent of the implementation Cook's harness. The operator opting in should use a provider approved to receive that project's diff and report text. Configuration installs nothing. An unavailable CLI, provider or restricted mode is reported as a review failure. [Independent Cook review](operations.md#independent-cook-review)
+
 ## Optional agent shortcuts
 
 In ordinary CLI sessions with the supplied skills installed, Codex accepts `$tasks` and `$whatsup`, also available in its `/skills` picker. Claude Code accepts `/orders` and `/whatsup`. Claude reserves `/tasks` for its own session work. The supplied command helpers accept an optional registered project name. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills) · [Claude Code skills](https://code.claude.com/docs/en/skills) · [Claude Code commands](https://code.claude.com/docs/en/commands)
