@@ -14,7 +14,7 @@ from chef_fixture import bind_chef
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
-from ltc_launch import reserve, setup, task_lock, update
+from ltc_launch import Conflict, lookup, reserve, setup, task_lock, terminal_receipt, update
 from ltc_registry import ensure_reports
 from ltc_services import service_db
 from ltc_worktree import (ORIGIN_MARKER, RETAINED_AMENDMENTS, WEEK, directory_identity, git_dir,
@@ -172,6 +172,21 @@ runpy.run_path(path, run_name='__main__')
         self.state.write_text(json.dumps({'address': 't1', 'state': 'live', 'status': {'state': 'idle'},
                                           'labels': self.labels}))
 
+    def cancelled_start(self, *, state='live', sent=False, agent=None, recorded_failure=False):
+        self.managed(delivered=True)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='cancelled'")
+            if recorded_failure:
+                conn.execute("UPDATE cook_runs SET launch_state='delivery_failed'")
+            update(conn, 1, stage='terminal_created', terminal_at=time.time(), delivery_at=None,
+                   problem='brief_delivery_failed' if recorded_failure else 'brief_delivery_unknown')
+        terminal = {'address': 't1', 'state': state, 'cwd': str(self.worktree), 'labels': self.labels}
+        if sent is not None:
+            terminal['first_message'] = {'sent': sent}
+        if agent is not None:
+            terminal['status'] = {'state': agent}
+        self.state.write_text(json.dumps(terminal))
+
     def authorize(self, tree, target='refs/heads/main', *, ok=True):
         return self.managed_command('authorize', '--report-id=1', '--approval=fixture-message-9',
                                     '--source-tree=' + tree, '--target=' + target,
@@ -224,6 +239,114 @@ runpy.run_path(path, run_name='__main__')
             conn.execute("UPDATE tasks SET status='done' WHERE id=1")
         self.assertNotEqual(self.call('close', '1').returncode, 0)
         self.assertEqual([c['args'][0] for c in self.commands()], ['get', 'get'])
+
+    def test_cancelled_close_retains_unintegrated_commit_and_local_files(self):
+        self.cancelled_start()
+        original_terminal = json.loads(self.state.read_text())
+        (self.worktree / 'file').write_text('unintegrated')
+        self.git('commit', '-qam', 'unintegrated', checkout=self.worktree)
+        original_head = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        (self.worktree / 'file').write_text('uncommitted')
+        (self.worktree / 'local').write_text('untracked')
+        with (self.project / '.git' / 'info' / 'exclude').open('a') as exclude:
+            exclude.write('\nignored\n')
+        (self.worktree / 'ignored').write_text('ignored data')
+
+        self.assertEqual(self.close()['state'], 'closed')
+        self.assertEqual(self.close()['state'], 'already_closed')
+        self.assertEqual([c['args'][0] for c in self.commands()], ['get', 'get', 'kill', 'get', 'rm', 'get'])
+        self.assertEqual(self.cleanup(ok=False)['state'], 'refused')
+        self.assertEqual(self.git('rev-parse', 'HEAD', checkout=self.worktree), original_head)
+        self.assertEqual((self.worktree / 'file').read_text(), 'uncommitted')
+        self.assertEqual((self.worktree / 'local').read_text(), 'untracked')
+        self.assertEqual((self.worktree / 'ignored').read_text(), 'ignored data')
+        with sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(conn.execute('SELECT status FROM tasks').fetchone()[0], 'cancelled')
+            self.assertEqual(tuple(conn.execute('SELECT terminal_only,last_run_id FROM closed_runs').fetchone()),
+                             (1, None))
+            run = dict(conn.execute('SELECT * FROM cook_runs WHERE id=1').fetchone())
+            with self.assertRaisesRegex(Conflict, 'launch_terminal_closed'):
+                terminal_receipt(conn, run, lookup(conn, 1), original_terminal, self.labels['ltc.registry'], ack=True)
+            self.assertIsNone(lookup(conn, 1)['ack_at'])
+
+    def test_cancelled_finished_close_recovers_after_removal(self):
+        self.cancelled_start(state='finished', sent=None, recorded_failure=True)
+        result = self.call('close', '1', interrupt_after='rm')
+        self.assertEqual(result.returncode, 87, result)
+        self.assertTrue(self.close()['reconciled'])
+        self.assertEqual([c['args'][0] for c in self.commands()], ['get', 'get', 'rm', 'get'])
+        self.assertTrue(self.worktree.exists())
+        status = self.call('app', tool='ltc-status')
+        self.assertEqual(json.loads(status.stdout)['runs'], [])
+        history = self.call('--all', 'app', tool='ltc-status')
+        self.assertEqual(json.loads(history.stdout)['runs'][0]['terminal_status']['state'], 'closed')
+
+    def test_cancelled_close_retry_refuses_changed_launch_generation(self):
+        self.cancelled_start(state='finished')
+        self.env['FAIL_RM'] = '1'
+        failed = self.call('close', '1')
+        self.assertEqual(failed.returncode, 1, failed)
+        self.assertIn('Herdr rm failed', json.loads(failed.stdout)['reason'])
+        del self.env['FAIL_RM']
+        terminal = json.loads(self.state.read_text())
+        terminal['labels']['ltc.generation'] = '2'
+        self.state.write_text(json.dumps(terminal))
+        with sqlite3.connect(self.db) as conn:
+            update(conn, 1, generation=2)
+        retry = self.call('close', '1')
+        self.assertEqual(retry.returncode, 1, retry)
+        self.assertIn('Close eligibility changed', json.loads(retry.stdout)['reason'])
+        self.assertEqual([c['args'][0] for c in self.commands()], ['get', 'get', 'rm'])
+        self.assertTrue(self.state.exists())
+
+    def test_cancelled_close_preserves_unconfirmed_or_active_terminal(self):
+        self.cancelled_start(sent=None)
+        for sent, agent in ((None, None), (True, None), (False, 'working'), (False, 'idle')):
+            with self.subTest(sent=sent, agent=agent):
+                terminal = json.loads(self.state.read_text())
+                terminal['first_message'] = {'sent': sent} if sent is not None else None
+                terminal['status'] = {'state': agent} if agent else None
+                self.state.write_text(json.dumps(terminal))
+                result = self.call('close', '1')
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn('requires explicit failed delivery', json.loads(result.stdout)['reason'])
+        self.assertTrue(self.state.exists())
+        self.assertEqual([c['args'][0] for c in self.commands()], ['get'] * 4)
+
+    def test_cancelled_close_preserves_wrong_identity_and_unrecorded_terminal(self):
+        self.cancelled_start()
+        terminal = json.loads(self.state.read_text())
+        terminal['labels']['ltc.generation'] = '2'
+        self.state.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('identity_mismatch', json.loads(result.stdout)['reason'])
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_runs SET terminal=NULL')
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('requires a recorded terminal', json.loads(result.stdout)['reason'])
+        self.assertEqual([c['args'][0] for c in self.commands()], ['get'])
+
+    def test_cancelled_close_preserves_terminal_with_registry_evidence_of_work(self):
+        self.cancelled_start()
+        for key in ('harness_at', 'delivery_at', 'ack_at'):
+            with self.subTest(receipt=key):
+                with sqlite3.connect(self.db) as conn:
+                    update(conn, 1, **{key: time.time()})
+                result = self.call('close', '1')
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn('requires a recorded terminal', json.loads(result.stdout)['reason'])
+                with sqlite3.connect(self.db) as conn:
+                    update(conn, 1, **{key: None})
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO cook_reports(run_id,outcome,validation,review_url) VALUES (1,'Work','Pending','')")
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('saved work report', json.loads(result.stdout)['reason'])
+        self.assertEqual(self.commands(), [])
+        self.assertTrue(self.state.exists())
 
     def test_close_rechecks_after_kill(self):
         with sqlite3.connect(self.db) as conn:

@@ -154,6 +154,11 @@ def checked_write(conn, run, launch):
 def terminal_receipt(conn, run, launch, terminal, token, measured=False, *, ack=False):
     latest, saved = checked_write(conn, run, launch)
     verify_scope(conn, latest)
+    # An ACK can reach this transaction after close has removed the terminal.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='closed_runs' AND type='table'").fetchone() \
+            and conn.execute('SELECT 1 FROM closed_runs WHERE run_id=?', (run['id'],)).fetchone():
+        conn.rollback()
+        raise Conflict('launch_terminal_closed')
     if conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0] != token:
         raise Conflict('registry_identity_changed')
     address = terminal['address']

@@ -168,10 +168,10 @@ def read_project_status(conn, project_id, *, include_launch_settings=False):
 def current_runs(tasks, runs):
     latest = {run['task_id']: run['id'] for run in runs}
     active = {task['id'] for task in tasks if task['status'] not in ('done', 'cancelled')}
-    # Never suppress uncertainty, live terminals, or launch failures.
+    # Keep unresolved failures visible until their terminals have a close receipt.
     return [run for run in runs if (run['task_id'] in active and run['id'] == latest[run['task_id']])
             or run['terminal_status']['state'] not in ('finished', 'closed')
-            or run['launch_state'] != 'started']
+            or (run['terminal_status']['state'] == 'finished' and run['launch_state'] != 'started')]
 
 
 def main():

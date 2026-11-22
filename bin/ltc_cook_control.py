@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from ltc_registry import ensure_reports
+from ltc_registry import cleanup_report_condition, ensure_reports, has_reports
 from ltc_launch import task_lock
 from ltc_lavish_inbox import verify_cook_close
 from ltc_services import preview_withdrawn
@@ -118,15 +118,45 @@ def run_identity(run, checkout):
     return {key: run.get(key) for key in keys} | {'checkout': checkout}
 
 
+def cancelled_launch_identity(conn, run):
+    if run['task_status'] != 'cancelled':
+        return None
+    launch = run.get('launch')
+    if not (run['terminal'] and launch and launch['stage'] == 'terminal_created'
+            and launch['terminal_intent_at'] is not None and launch['terminal_at'] is not None
+            and all(launch[key] is None for key in ('harness_at', 'delivery_at', 'ack_at'))
+            and run['launch_state'] in ('started', 'delivery_failed')):
+        raise ValueError('Cancelled close requires a recorded terminal with no readiness, delivery or ACK receipt')
+    if launch['blocked']:
+        raise ValueError('Inspect the blocked Cook launch before closing')
+    if has_reports(conn) and conn.execute(f'''SELECT 1 FROM cook_reports item
+            WHERE run_id=? AND NOT ({cleanup_report_condition(conn)})''', (run['id'],)).fetchone():
+        raise ValueError('A saved work report requires preserving the cancelled Cook terminal for review')
+    return [launch['generation'], launch['delivery']]
+
+
 def verify_close(conn, run, checkout, *, recovery=False):
     pending = pending_legacy_close(conn, run['worktree'])
-    status = checked_terminal(run, run['token'], verify_absent=recovery)
+    cancelled = run['task_status'] == 'cancelled'
+    if cancelled and pending:
+        raise ValueError('Cancelled close cannot reconcile a legacy worktree removal')
+    status, terminal = checked_terminal(run, run['token'], verify_absent=recovery, with_terminal=True)
     if pending:
         identity = json.dumps([run[k] for k in ('id', 'task_id', 'project_id', 'space', 'token',
                                                 'hc_session', 'terminal', 'base')] + [run.get('member_id'), checkout])
         if pending['identity'] != identity or status['state'] not in ('finished', 'absent'):
             raise ValueError('Pending legacy close belongs to a different run identity or terminal state')
-    if status['state'] == 'live' and status['agent'] not in ('idle', 'done'):
+    if cancelled and terminal is not None:
+        first = terminal.get('first_message')
+        sent = first.get('sent') if isinstance(first, dict) else None
+        recorded_failure = (run['launch_state'] == 'delivery_failed'
+                            and run['launch']['problem'] == 'brief_delivery_failed')
+        if terminal.get('cwd') != run['worktree']:
+            raise ValueError('Cancelled Cook terminal worktree could not be verified')
+        if (terminal.get('status') is not None
+                or not (sent is False or (first is None and recorded_failure))):
+            raise ValueError('Cancelled Cook requires explicit failed delivery and no agent activity')
+    elif status['state'] == 'live' and status['agent'] not in ('idle', 'done'):
         raise ValueError(f"Cook is not verified idle or done (agent state {status['agent'] or 'unknown'})")
     if status['state'] != 'absent':
         verify_cook_close(conn, run)
@@ -134,12 +164,17 @@ def verify_close(conn, run, checkout, *, recovery=False):
 
 
 def close_terminal(conn, run, checkout, expected):
+    cancelled_launch = cancelled_launch_identity(conn, run)
+    if cancelled_launch != expected.get('cancelled_launch'):
+        raise ValueError('Close eligibility changed since preparation')
     state, legacy_boundary = verify_close(conn, run, checkout, recovery=True)
     if legacy_boundary != expected['legacy_boundary']:
         raise ValueError('Legacy close state changed since preparation')
     if state == 'live':
         hc_action(run, 'kill')
-        if checked_terminal(run, run['token'])['state'] != 'finished':
+        after_kill = (verify_close(conn, run, checkout)[0] if cancelled_launch
+                      else checked_terminal(run, run['token'])['state'])
+        if after_kill != 'finished':
             raise ValueError('Cook terminal did not finish')
     if state != 'absent':
         hc_action(run, 'rm')
@@ -268,7 +303,7 @@ def select_checkout(conn, run):
 
 def completed(conn, run, operation):
     if operation == 'close':
-        if run['task_status'] != 'done':
+        if run['task_status'] not in ('done', 'cancelled'):
             raise ValueError('Task is not marked done; user acceptance is required before closing')
         if is_closed(conn, run['id']):
             return {'state': 'already_closed'}
@@ -289,8 +324,11 @@ def pending_operation(conn, run, checkout, operation):
 
 def prepare_operation(conn, run, checkout, operation, *, discard, plan):
     if operation == 'close':
+        cancelled_launch = cancelled_launch_identity(conn, run)
         _, legacy_boundary = verify_close(conn, run, checkout)
         evidence = {'legacy_boundary': legacy_boundary}
+        if cancelled_launch:
+            evidence['cancelled_launch'] = cancelled_launch
         ensure_closed(conn)
     else:
         evidence = verify_cleanup(conn, run, checkout, discard=discard)
@@ -351,6 +389,7 @@ def run_operation(conn, run_id, operation, *, discard, plan, batch_id, operation
         if pending is None:
             raise ValueError('Durable operation intent is missing')
         if operation == 'close':
+            run['_operation_fd'] = operation_fd
             result = finish_close(conn, run, checkout, pending)
         else:
             result = finish_cleanup(conn, run, checkout, pending, discard=discard, operation_fd=operation_fd)
