@@ -1,5 +1,5 @@
 """Project service registration and reconciliation."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -16,6 +16,8 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from ltc_launch import task_lock
+from ltc_registry import review_url
 from ltc_service_http import PreviewGate, gate_probe
 from ltc_service_runtime import (
     Endpoint, HOST, Owned, check_listener, http_ok, listeners, route_entries,
@@ -50,6 +52,9 @@ def initialize(conn):
         key TEXT PRIMARY KEY, spec TEXT NOT NULL, generation INTEGER NOT NULL, enabled INTEGER NOT NULL,
         healthy_spec TEXT, failed_generation INTEGER,
         observation TEXT, observed_at REAL)''')
+    conn.execute("""CREATE TABLE IF NOT EXISTS branch_profiles (
+        project INTEGER NOT NULL, member INTEGER NOT NULL, ref TEXT NOT NULL, profile TEXT NOT NULL,
+        PRIMARY KEY(project, member, ref))""")
     conn.commit()
 
 
@@ -169,20 +174,84 @@ def preview_spec(conn, args):
     }
 
 
-def branch_spec(conn, args):
-    member = select_member(conn, args.project, args.member) if has_members_table(conn) else None
-    if args.member and member is None:
-        raise ValueError('Unknown project member')
-    _, repo, identity = checkout(conn, args.project, member)
-    ref = f'refs/heads/{args.branch}'
+def branch_service(conn, project, member, branch, commit, settings):
+    _, repo, identity = checkout(conn, project, member)
+    ref = f'refs/heads/{branch}'
     git(repo, 'check-ref-format', ref)
-    commit = revision(repo, ref)
-    if commit != args.revision:
-        raise ValueError(f'Local {ref} is at {commit}, expected the exact integrated revision')
-    return f'branch:{args.project}:{member or 0}:{args.branch}', {
-        'kind': 'branch', 'project': args.project, 'member': member, 'branch': args.branch,
-        'path': str(repo), 'identity': identity, 'revision': commit, 'profile': profile(args.profile, preview=False),
+    current = revision(repo, ref)
+    if current != commit:
+        raise ValueError(f'Local {ref} is at {current}, expected the exact integrated revision')
+    return f'branch:{project}:{member or 0}:{branch}', {
+        'kind': 'branch', 'project': project, 'member': member, 'branch': branch,
+        'path': str(repo), 'identity': identity, 'revision': commit, 'profile': settings,
     }
+
+
+def selected_member(conn, project, member_name):
+    member = select_member(conn, project, member_name) if has_members_table(conn) else None
+    if member_name and member is None:
+        raise ValueError('Unknown project member')
+    return member
+
+
+def branch_spec(conn, args):
+    settings = profile(args.profile, preview=False)
+    member = selected_member(conn, args.project, args.member)
+    return branch_service(conn, args.project, member, args.branch, args.revision, settings)
+
+
+def configure_branch(source, db, project, member, branch, settings):
+    _, repo, _ = checkout(source, project, member)
+    ref = f'refs/heads/{branch}'
+    git(repo, 'check-ref-format', ref)
+    revision(repo, ref)
+    path = service_db(db)
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        pass
+    with closing(registry(service_db(db))) as store:
+        initialize(store)
+        with store:
+            store.execute("""INSERT INTO branch_profiles VALUES (?,?,?,?)
+                ON CONFLICT(project,member,ref) DO UPDATE SET profile=excluded.profile""",
+                          (project, member or 0, ref, json.dumps(settings)))
+
+
+def deploy_integrated_branch(source, db, run, ref, integrated, current_tip):
+    """Queue only an opted-in deployment for a verified, current target."""
+    path = service_db(db)
+    if not path.exists() or integrated != current_tip:
+        return
+    with closing(registry(path)) as store:
+        if not store.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_profiles'").fetchone():
+            return
+        member = run.get('member_id')
+        row = store.execute("SELECT profile FROM branch_profiles WHERE project=? AND member=? AND ref=?",
+                            (run['project_id'], member or 0, ref)).fetchone()
+        if row is not None:
+            key, spec = branch_service(source, run['project_id'], member, ref[len('refs/heads/'):],
+                                       integrated, json.loads(row['profile']))
+            queue(store, key, spec)
+
+
+def preview_withdrawn(db, project, task, *, request=False):
+    """Check the exact generation receipt under the caller's task lock for removal."""
+    path = service_db(db)
+    if not path.exists():
+        return
+    key = f'task:{project}:{task}'
+    with closing(registry(path, readonly=not request)) as store, store:
+        row = store.execute("SELECT enabled, generation, observation FROM services WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return
+        observed = json.loads(row['observation']) if row['observation'] else {}
+        if (not row['enabled'] and observed.get('generation') == row['generation']
+                and observed.get('state') == 'stopped'):
+            return
+        if request and row['enabled']:
+            store.execute("UPDATE services SET enabled=0, generation=generation+1 WHERE key=?", (key,))
+    raise ValueError('Project preview withdrawal is pending; wait for stopped and retry cleanup')
 
 
 def queue(conn, key, spec, *, retry=False):
@@ -232,6 +301,32 @@ def status_rows(conn):
                 result[name] = spec[name]
         result['target_revision'] = spec.get('revision')
         yield result
+
+
+def project_observations(db, project, valid_runs):
+    """Read only the observations Whatsup can show to this project."""
+    allowed = ('kind', 'task', 'run', 'member', 'branch', 'state', 'url',
+               'revision', 'target_revision', 'observed_at')
+    try:
+        path = service_db(db)
+        if not path.exists():
+            return []
+        with closing(registry(path, readonly=True)) as store:
+            result = []
+            for entry in status_rows(store):
+                if entry['project'] != project:
+                    continue
+                if entry['kind'] == 'preview' and valid_runs.get(entry['task']) != entry['run']:
+                    continue
+                if entry['kind'] == 'branch' and not entry['enabled']:
+                    continue
+                summary = {key: entry[key] for key in allowed if key in entry}
+                if not review_url(summary.get('url') or ''):
+                    summary['url'] = None
+                result.append(summary)
+            return result
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError):
+        return []
 
 
 def digest(*values):
@@ -516,21 +611,31 @@ class Manager:
         return result
 
     def tick(self):
-        for row in self.store.execute('SELECT * FROM services ORDER BY enabled, key').fetchall():
-            if not row['enabled'] and row['key'] not in self.services and row['observation']:
-                if json.loads(row['observation']).get('state') == 'stopped':
-                    continue
-            service = self.services.setdefault(row['key'], Service())
-            try:
-                result = self.reconcile(row, service)
-            except ERRORS as error:
-                service.close()
-                result = {'generation': row['generation'], 'state': 'unavailable', 'url': None, 'problem': str(error)}
-            if result['state'] == 'stopped':
-                self.services.pop(row['key'], None)
-            with self.store:
-                self.store.execute('UPDATE services SET observation=?, observed_at=? WHERE key=? AND generation=?',
-                                   (json.dumps(result), time.time(), row['key'], row['generation']))
+        db = Path(self.source.execute('PRAGMA database_list').fetchone()[2])
+        for key, encoded in self.store.execute('SELECT key, spec FROM services ORDER BY enabled, key').fetchall():
+            spec = json.loads(encoded)
+            lock = task_lock(db, spec['task']) if spec['kind'] == 'preview' else nullcontext(True)
+            with lock as held:
+                if held is not None:
+                    self.tick_service(key)
+
+    def tick_service(self, key):
+        row = self.store.execute('SELECT * FROM services WHERE key=?', (key,)).fetchone()
+        if not row['enabled'] and key not in self.services and row['observation']:
+            previous = json.loads(row['observation'])
+            if previous.get('state') == 'stopped' and previous.get('generation') == row['generation']:
+                return
+        service = self.services.setdefault(key, Service())
+        try:
+            result = self.reconcile(row, service)
+        except ERRORS as error:
+            service.close()
+            result = {'generation': row['generation'], 'state': 'unavailable', 'url': None, 'problem': str(error)}
+        if result['state'] == 'stopped':
+            self.services.pop(key, None)
+        with self.store:
+            self.store.execute('UPDATE services SET observation=?, observed_at=? WHERE key=? AND generation=?',
+                               (json.dumps(result), time.time(), key, row['generation']))
 
     def close(self):
         for service in self.services.values():

@@ -13,9 +13,10 @@ import sqlite3
 import sys
 import time
 
+from ltc_launch import task_lock
 from ltc_services import (
-    ERRORS, Manager, branch_spec, initialize, locked, preview_spec,
-    private_runtime, queue, reap_snapshots, registry, service_db, status_rows,
+    ERRORS, Manager, branch_spec, configure_branch, initialize, locked, preview_spec,
+    private_runtime, profile, queue, reap_snapshots, registry, selected_member, service_db, status_rows,
 )
 
 
@@ -37,6 +38,11 @@ def parser():
     deploy.add_argument('branch')
     deploy.add_argument('revision')
     deploy.add_argument('--member')
+    configure = sub.add_parser('configure-branch', help='Opt a local branch into deployment after finalization')
+    configure.add_argument('project', type=int)
+    configure.add_argument('branch')
+    configure.add_argument('--member')
+    configure.add_argument('--profile', type=Path, required=True)
     stop = sub.add_parser('stop', help='Withdraw the recorded service')
     stop.add_argument('key')
     sub.add_parser('status', help='Return service observations as JSON')
@@ -99,6 +105,12 @@ def main():
         return
 
     os.umask(0o077)
+    if command == 'configure-branch':
+        with closing(registry(db, readonly=True)) as source:
+            member = selected_member(source, args.project, args.member)
+            configure_branch(source, db, args.project, member, args.branch, profile(args.profile, preview=False))
+        print(json.dumps({'project': args.project, 'branch': args.branch, 'member': member, 'configured': True}))
+        return
     with closing(registry(db, readonly=True)) as source, closing(registry(path)) as store:
         initialize(store)
         if command == 'run':
@@ -111,8 +123,15 @@ def main():
                     raise ValueError('Unknown service key')
             print(json.dumps({'key': args.key, 'requested': 'stop'}))
         else:
-            key, spec = (preview_spec if command == 'preview' else branch_spec)(source, args)
-            queue(store, key, spec, retry=args.retry)
+            if command == 'preview':
+                with task_lock(db, args.task) as fd:
+                    if fd is None:
+                        raise ValueError('Another operation is active for this task; retry preview registration')
+                    key, spec = preview_spec(source, args)
+                    queue(store, key, spec, retry=args.retry)
+            else:
+                key, spec = branch_spec(source, args)
+                queue(store, key, spec, retry=args.retry)
             print(json.dumps({'key': key, 'requested': command}))
 
 

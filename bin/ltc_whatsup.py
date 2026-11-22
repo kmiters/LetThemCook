@@ -14,6 +14,7 @@ from time import monotonic
 import unicodedata
 
 from ltc_registry import has_reports, review_url
+from ltc_services import project_observations
 from ltc_status import ROOT, current_runs, inspect_terminal, read_project_status, terminal_env
 from ltc_whatsup_summary import SUMMARY_MODELS, open_tasks, redact_urls, render_summary
 
@@ -234,6 +235,10 @@ def main():
         conn.execute('BEGIN')
         project = resolve_project(conn, args.project, Path.cwd())
         tasks, runs, token, _ = read_project_status(conn, project['id'], include_launch_settings=True)
+        open_ids = {task['id'] for task in open_tasks(tasks)}
+        current = {run['task_id']: run for run in runs if run['task_id'] in open_ids}
+        service_runs = {task: run['id'] for task, run in current.items() if not run.get('_member_mismatch')}
+        services = project_observations(db, project['id'], service_runs)
         if not args.json:
             tasks = open_tasks(tasks)
             task_ids = {task['id'] for task in tasks}
@@ -244,6 +249,7 @@ def main():
             # Only the latest run contributes a Cook status to each open card.
             runs = list({run['task_id']: run for run in runs}.values())
     report = snapshot(project, tasks, runs, token, redact_links=not args.json)
+    report['services'] = services
     if args.json:
         print(json.dumps(report, ensure_ascii=True))
     else:

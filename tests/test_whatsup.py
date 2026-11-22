@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from threading import Thread
 import unittest
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bin'))
 from ltc_board import BoardServer
+from ltc_services import initialize, service_db
 import ltc_status
 import ltc_whatsup
 from ltc_whatsup_summary import preview_state
@@ -200,11 +202,29 @@ class WhatsupTest(unittest.TestCase):
         prompt_file = self.root / 'prompt'
         self.env['SUMMARY_INPUT'] = str(prompt_file)
         before = self.db.read_bytes()
+        live = 'http://fixture.test.ts.net:23455/'
+        with sqlite3.connect(service_db(self.db)) as sidecar:
+            initialize(sidecar)
+            for key, spec, seen, url in [
+                ('task:1:1', {'kind': 'preview', 'project': 1, 'task': 1, 'run': 16}, time.time(), live),
+                ('task:2:2', {'kind': 'preview', 'project': 2, 'task': 2, 'run': 13}, time.time(), live + 'foreign'),
+                ('task:1:3', {'kind': 'preview', 'project': 1, 'task': 3, 'run': 4}, time.time(), live + 'closed'),
+                ('branch:1:0:main', {'kind': 'branch', 'project': 1, 'member': None, 'branch': 'main',
+                                     'revision': 'a' * 40}, time.time() - 60, live + 'stale'),
+            ]:
+                observation = {'generation': 1, 'state': 'ready', 'url': url}
+                sidecar.execute('INSERT INTO services(key,spec,generation,enabled,observation,observed_at) '
+                                'VALUES (?,?,1,1,?,?)',
+                                (key, json.dumps(spec), json.dumps(observation), seen))
 
         markdown = subprocess.run([str(bin_dir / 'ltc-whatsup'), '--summarize', 'codex'], cwd=self.app,
                                   env=self.env, capture_output=True, text=True, check=True).stdout
         self.assertIn('Showing verified status without model synthesis', markdown)
         self.assertIn(f'[Preview](<{working.replace("&", "&amp;")}>)', markdown)
+        self.assertIn(f'[Live preview](<{live}>)', markdown)
+        self.assertIn('**Branch service** · main · pending', markdown)
+        for hidden in ('foreign', 'closed', 'stale'):
+            self.assertNotIn(live + hidden, markdown)
         self.assertIn(f'[Lavish (unavailable)](<{dead}>)', markdown)
         self.assertIn(f'[Task card]({board}/tasks/1)', markdown)
         self.assertIn(f'[Project kanban]({board})', markdown)
@@ -216,6 +236,8 @@ class WhatsupTest(unittest.TestCase):
         for value in ('other-project', 'invalid-scheme', 'terminal.invalid', '/done', '/hidden', 'cancelled card'):
             self.assertNotIn(value, markdown)
         self.assertEqual(set(self.calls.read_text().splitlines()), {'get t16', 'read t16'})
+        payload = json.loads(self.run_helper('--json').stdout)
+        self.assertCountEqual([item['url'] for item in payload['services']], [None, live])
         prompt = prompt_file.read_text()
         for value in ('token=private', 'mode=review', 'pwd=private', 'key=secret', 'terminal.invalid', origin):
             self.assertNotIn(value, prompt)

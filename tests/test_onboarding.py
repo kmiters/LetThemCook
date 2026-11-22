@@ -267,6 +267,21 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(self.onboard(*args, '--space', 'two')['space'], 'Kitchen two')
         self.assertEqual([len(s['tabs']) for s in self.spaces()], [0, 0, 1])
 
+    def test_add_configures_branch_profile_without_launching_server(self):
+        boss = self.boss()
+        settings = self.tmp / 'branch-service.json'
+        settings.write_text(json.dumps({'argv': ['app', '{port}'], 'port': 23451}))
+        args = ('add', '--goal', 'Project with preview', '--branch-service-profile', str(settings),
+                '--service-branch', 'review', str(self.project))
+        self.git(self.project, 'branch', 'review')
+        self.onboard(*args, address=boss)
+        self.onboard(*args, address=boss)
+        self.assertEqual(self.call('ltc-services', 'status'), {'services': []})
+        with sqlite3.connect(self.db.with_name(self.db.name + '.services.sqlite3')) as store:
+            project, ref, profile = store.execute('SELECT project,ref,profile FROM branch_profiles').fetchone()
+        self.assertEqual((project, ref), (2, 'refs/heads/review'))
+        self.assertEqual(json.loads(profile)['port'], 23451)
+
     def test_preflight_reports_versions_and_missing_dependency_without_registry(self):
         result = self.onboard('preflight', '--harness', 'codex')
         self.assertEqual(result['status'], 'ready')
@@ -274,6 +289,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(result['desktop']['status'], 'reachable')
         self.assertFalse(result['dependencies']['tailscale']['required'])
         self.assertFalse(result['dependencies']['chrome']['required'])
+        self.assertEqual(result['project_services']['tailnet'], 'cli_missing')
         (self.tmp / 'commands/claude').unlink()
         blocked = self.onboard('preflight', '--harness', 'claude', WINDOW_CLOSED='1')
         self.assertEqual(blocked['status'], 'blocked')

@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 from ltc_launch import reserve, setup, task_lock, update
 from ltc_registry import ensure_reports
+from ltc_services import service_db
 from ltc_worktree import ORIGIN_MARKER, WEEK, directory_identity, git_dir, project_identity, record_creation
 
 WEEK_NS = WEEK * 10**9
@@ -88,6 +90,7 @@ elif sys.argv[1] == 'rm':
 import os
 from pathlib import Path
 import runpy
+import socket
 import sys
 import time
 
@@ -409,6 +412,17 @@ runpy.run_path(path, run_name='__main__')
         self.assertIn('unverified', self.cleanup(now=self.created + 2 * WEEK_NS, ok=False)['reason'])
         self.assertTrue(self.worktree.is_dir())
 
+    def test_manual_cleanup_refuses_pending_preview(self):
+        settings = self.root / 'preview.json'
+        settings.write_text(json.dumps({'argv': ['app', '{port}'], 'port': 23452,
+                                        'tailnet': 'example.invalid', 'https_port': 23453}))
+        queued = self.call('preview', '1', '1', '1', '--profile', str(settings), tool='ltc-services')
+        self.assertEqual(queued.returncode, 0, queued.stderr)
+        self.done()
+        refused = self.cleanup(ok=False)
+        self.assertIn('preview withdrawal is pending', refused['reason'])
+        self.assertTrue(self.worktree.is_dir())
+
     def test_exactly_seven_days_and_repeated_cleanup(self):
         self.done()
         self.close()
@@ -659,6 +673,64 @@ runpy.run_path(path, run_name='__main__')
             self.assertEqual(conn.execute('SELECT validation FROM cook_reports WHERE id=1').fetchall(),
                              [('checks passed',)])
             self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_finalize_queues_configured_target_and_waits_for_preview_acknowledgment(self):
+        with socket.socket() as branch, socket.socket() as preview, socket.socket() as remote:
+            try:
+                for reserved in (branch, preview, remote):
+                    reserved.bind(('127.0.0.1', 0))
+            except PermissionError as error:
+                raise unittest.SkipTest('Tests require loopback socket permission') from error
+            branch_port, preview_port, remote_port = (sock.getsockname()[1] for sock in (branch, preview, remote))
+        argv = [sys.executable, '-m', 'http.server', '{port}', '--bind', '{host}']
+        settings = self.root / 'branch.json'
+        settings.write_text(json.dumps({'argv': argv, 'port': branch_port}))
+        configured = self.call('configure-branch', '1', 'main', '--profile', str(settings), tool='ltc-services')
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        preview_profile = self.root / 'preview.json'
+        preview_profile.write_text(json.dumps({'argv': argv, 'port': preview_port, 'tailnet': 'example.invalid',
+                                               'https_port': remote_port}))
+        requested = self.call('preview', '1', '1', '1', '--profile', str(preview_profile), tool='ltc-services')
+        self.assertEqual(requested.returncode, 0, requested.stderr)
+        source, _ = self.prepare_integration('refs/heads/main')
+        pending = self.finalize(source, ok=False)
+        self.assertTrue(pending['integrated_at'])
+        self.assertIn('withdrawal is pending', pending['problem'])
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.state.exists())
+
+        def service_status():
+            status = self.call('status', tool='ltc-services')
+            return json.loads(status.stdout)['services']
+
+        branch, preview = service_status()
+        self.assertEqual((branch['branch'], branch['target_revision']), ('main', source))
+        self.assertEqual(preview['state'], 'stopping')
+        manager = subprocess.Popen([ROOT / 'bin/ltc-services', 'run', '--tailscale', str(self.root / 'no-tailscale')],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def shutdown():
+            if manager.poll() is None:
+                manager.terminate()
+            manager.wait(timeout=20)
+
+        self.addCleanup(shutdown)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            branch, preview = service_status()
+            if branch['state'] == 'ready' and preview['state'] == 'stopped':
+                break
+            time.sleep(0.1)
+        self.assertEqual((branch['state'], preview['state']), ('ready', 'stopped'))
+        self.assertEqual(branch['revision'], source)
+        self.assertEqual(subprocess.check_output(['curl', '--noproxy', '*', '-fsS', '--max-time', '3',
+                                                   branch['url'] + 'file']), b'accepted')
+        complete = self.finalize(source)
+        self.assertEqual(complete['state'], 'completed')
+        self.assertFalse(self.worktree.exists())
+        with sqlite3.connect(service_db(self.db)) as store:
+            self.assertEqual(store.execute("SELECT generation FROM services WHERE key='branch:1:0:main'").fetchone(),
+                             (1,))
 
     def test_target_move_and_cherry_pick_preserve_cook(self):
         source, target = self.prepare_integration(land=False)

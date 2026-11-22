@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 
+from ltc_service_runtime import tailscale_json
+
 
 INSTALL = {
     'git': 'On macOS with Homebrew run brew install git. Otherwise use https://git-scm.com/install.',
@@ -59,6 +61,26 @@ def chrome_version():
     return None
 
 
+def inspect_project_services():
+    binary = shutil.which('tailscale')
+    status = {'local': 'available' if shutil.which('lsof') else 'lsof_missing', 'tailnet': 'cli_missing'}
+    if not binary:
+        return status
+    try:
+        node = tailscale_json(binary, 'status', '--json')
+    except ValueError:
+        return {**status, 'tailnet': 'unavailable'}
+    if node.get('BackendState') != 'Running':
+        return {**status, 'tailnet': 'stopped', 'backend_state': node.get('BackendState')}
+    tailnet = node.get('CurrentTailnet') or {}
+    device = node.get('Self') or {}
+    name = (device.get('DNSName') or '').rstrip('.').lower()
+    if not device.get('Online') or not tailnet.get('MagicDNSEnabled') or not name:
+        return {**status, 'tailnet': 'magicdns_unavailable'}
+    return {**status, 'tailnet': 'running', 'http_tunnel': node.get('TUN') is True,
+            'https_eligible': name in (node.get('CertDomains') or [])}
+
+
 def inspect_dependencies(harness, inspect_desktop):
     dependencies = {}
     for name in ('python3', 'git', 'bash', 'herdr-app', 'hc', harness, 'tailscale', 'chrome'):
@@ -92,7 +114,8 @@ def inspect_dependencies(harness, inspect_desktop):
     ready = desktop['status'] == 'reachable' and all(
         item['status'] == 'available' for item in dependencies.values() if item['required'])
     return {'status': 'ready' if ready else 'blocked', 'harness': harness,
-            'platform': sys.platform, 'dependencies': dependencies, 'desktop': desktop}
+            'platform': sys.platform, 'dependencies': dependencies, 'desktop': desktop,
+            'project_services': inspect_project_services()}
 
 
 def git_supported(installed):

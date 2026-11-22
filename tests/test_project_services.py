@@ -234,7 +234,11 @@ class ServiceCLITest(unittest.TestCase):
         subprocess.run(['git', '-C', str(worktree), 'commit', '-am', 'Accepted preview'], check=True, capture_output=True)
         integrated = subprocess.check_output(['git', '-C', str(worktree), 'rev-parse', 'HEAD'], text=True).strip()
         self.assertNotEqual(integrated, self.good)
-        premature = self.deploy(integrated, check=False)
+        service_profile = self.root / 'branch.json'
+        branch_profile = {k: v for k, v in self.settings.items() if k not in ('tailnet', 'https_port')}
+        branch_port = free_port()
+        service_profile.write_text(json.dumps({**branch_profile, 'port': branch_port}))
+        premature = self.command('deploy', '1', 'main', integrated, '--profile', service_profile, check=False)
         self.assertIn('expected the exact integrated revision', premature.stderr)
         self.launch()
         preview = self.wait_for(lambda entry: entry['state'] == 'local_only')
@@ -243,11 +247,7 @@ class ServiceCLITest(unittest.TestCase):
 
         self.git('merge', '--ff-only', integrated)
         self.cli_db('task', 'update', '104', '--status', 'done')
-        with closing(socket.socket()) as reservation:
-            reservation.bind(('127.0.0.1', 0))
-            branch_port = reservation.getsockname()[1]
-        profile = {k: v for k, v in self.settings.items() if k not in ('tailnet', 'https_port')}
-        self.profile.write_text(json.dumps({**profile, 'port': branch_port}))
+        self.profile.write_text(service_profile.read_text())
         self.deploy(integrated)
         self.deploy(integrated)
 

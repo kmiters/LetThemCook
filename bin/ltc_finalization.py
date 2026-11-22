@@ -12,6 +12,7 @@ from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_c
                               remove_worktree, removal_boundary, run_identity, select_checkout, verify_close)
 from ltc_launch import lookup, task_lock
 from ltc_managed_cache import location, manage, read_cache, verify
+from ltc_services import deploy_integrated_branch, preview_withdrawn
 from ltc_worktree import (changed_paths_match, git, project_identity, registered_worktrees,
                           removal_verified, verify_managed_tree, verify_removable_history, verify_tracked_files)
 
@@ -334,7 +335,9 @@ def finish(conn, db, run, identity, saved, args):
     if not saved['integrated_at']:
         saved = update(conn, saved, 'source_commit=?,target_after=?,integrated_at=CURRENT_TIMESTAMP',
                        args.source_commit, args.target_after)
+    deploy_integrated_branch(conn, db, run, saved['target'], args.target_after, tip)
     if not absent:
+        preview_withdrawn(db, run['project_id'], run['task_id'], request=True)
         verify_clean_tree(project, worktree, identity, tip)
     verify(cache, path, pending=bool(saved['cache_intent_at']))
     if not saved['terminal_closed_at']:
