@@ -1,6 +1,10 @@
 """Owned subprocesses, loopback endpoints and Tailnet Serve sessions."""
+from __future__ import annotations
+
 from contextlib import suppress
+from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPSConnection
+import ipaddress
 import json
 import os
 import re
@@ -166,6 +170,14 @@ def tailscale_json(binary, *args, allow_empty=False):
         raise ValueError(f'Tailscale CLI or daemon unavailable ({args[0]}): {type(error).__name__}') from error
 
 
+@dataclass(frozen=True)
+class TailnetNode:
+    name: str
+    has_https: bool
+    native_tunnel: bool
+    address: str | None
+
+
 def tailnet_node(binary, approved):
     status = tailscale_json(binary, 'status', '--json')
     if status.get('BackendState') != 'Running':
@@ -180,9 +192,10 @@ def tailnet_node(binary, approved):
             or not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net', name)
             or not suffix or not name.endswith('.' + suffix)):
         raise ValueError('Tailscale node is offline or has no verified MagicDNS name')
-    if name not in (status.get('CertDomains') or []):
-        raise ValueError('Tailscale HTTPS is not enabled for this MagicDNS name')
-    return name
+    networks = (ipaddress.ip_network('100.64.0.0/10'), ipaddress.ip_network('fd7a:115c:a1e0::/48'))
+    addresses = [ipaddress.ip_address(value) for value in (status.get('TailscaleIPs') or [])]
+    address = next((str(ip) for ip in addresses if any(ip in network for network in networks)), None)
+    return TailnetNode(name, name in (status.get('CertDomains') or []), status.get('TUN') is True, address)
 
 
 def tailnet_config(binary):
@@ -204,14 +217,15 @@ def route_entries(config, port):
             yield key, tcp, web, public
 
 
-def verified_route(config, name, port, upstream):
+def verified_route(config, name, port, upstream, *, scheme='https'):
     entries = list(route_entries(config, port))
     if len(entries) != 1:
         raise ValueError(f'Expected a single foreground Serve session on port {port}')
     session, tcp, web, public = entries[0]
-    handler = {f'{name}:{port}': {'Handlers': {'/': {'Proxy': f'http://{HOST}:{upstream}'}}}}
-    if not session or public or tcp != {'HTTPS': True} or web != handler:
-        raise ValueError(f'Serve session on port {port} does not match the private HTTPS route')
+    target = f'http://{HOST}:{upstream}' if isinstance(upstream, int) else upstream
+    handler = {f'{name}:{port}': {'Handlers': {'/': {'Proxy': target}}}}
+    if not session or public or tcp != {scheme.upper(): True} or web != handler:
+        raise ValueError(f'Serve session on port {port} does not match the private {scheme.upper()} route')
     return session
 
 

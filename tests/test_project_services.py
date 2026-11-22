@@ -140,16 +140,16 @@ class ServiceCLITest(unittest.TestCase):
         return subprocess.check_output(
             ['curl', '--noproxy', '*', '-fsS', '--max-time', '3', f'http://127.0.0.1:{self.port}{path}'])
 
-    def closed(self):
+    def closed(self, port=None):
         with closing(socket.socket()) as sock:
             sock.settimeout(0.2)
-            return sock.connect_ex(('127.0.0.1', self.port)) != 0
+            return sock.connect_ex(('127.0.0.1', port or self.port)) != 0
 
-    def wait_closed(self, entry):
+    def wait_closed(self, entry, port=None):
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             result = subprocess.run(['lsof', '-t', '-g', str(entry['pid'])], capture_output=True)
-            if not result.stdout and self.closed():
+            if not result.stdout and self.closed(port):
                 return
             time.sleep(0.1)
         self.fail('Owned process group or endpoint did not close')
@@ -214,11 +214,92 @@ class ServiceCLITest(unittest.TestCase):
         self.assertIn('BackendState=Stopped', local['problem'])
         self.assertIsNone(local['url'])
         self.assertEqual(self.curl('/font.woff2'), b'wOF2fixture')
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("UPDATE tasks SET status='done' WHERE id=104")
+        self.cli_db('task', 'update', '104', '--status', 'done')
         self.wait_for(lambda entry: not entry['enabled'] and self.closed())
         self.wait_closed(local)
         self.assertNotEqual(self.command('preview', '1', '104', '1', '--profile', self.profile, check=False).returncode, 0)
+
+    def test_launch_agent_and_status_are_read_only(self):
+        before = sorted(self.root.iterdir())
+        first = self.command('launch-agent', '--tailscale', str(self.ts)).stdout
+        second = self.command('launch-agent', '--tailscale', str(self.ts)).stdout
+        self.assertEqual(plistlib.loads(first.encode()), plistlib.loads(second.encode()))
+        self.assertEqual(self.slots(), [])
+        self.assertEqual(sorted(self.root.iterdir()), before)
+
+    def test_accepted_worktree_revision_and_preview_shutdown_are_independent(self):
+        self.register_preview()
+        worktree = self.repo / '.letthemcook/worktrees/task-104'
+        (worktree / 'revision.txt').write_text('reviewed')
+        subprocess.run(['git', '-C', str(worktree), 'commit', '-am', 'Accepted preview'], check=True, capture_output=True)
+        integrated = subprocess.check_output(['git', '-C', str(worktree), 'rev-parse', 'HEAD'], text=True).strip()
+        self.assertNotEqual(integrated, self.good)
+        premature = self.deploy(integrated, check=False)
+        self.assertIn('expected the exact integrated revision', premature.stderr)
+        self.launch()
+        preview = self.wait_for(lambda entry: entry['state'] == 'local_only')
+        self.assertEqual(preview['revision'], integrated)
+        self.assertEqual(self.curl('/font.woff2'), b'wOF2fixture')
+
+        self.git('merge', '--ff-only', integrated)
+        self.cli_db('task', 'update', '104', '--status', 'done')
+        with closing(socket.socket()) as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            branch_port = reservation.getsockname()[1]
+        profile = {k: v for k, v in self.settings.items() if k not in ('tailnet', 'https_port')}
+        self.profile.write_text(json.dumps({**profile, 'port': branch_port}))
+        self.deploy(integrated)
+        self.deploy(integrated)
+
+        stopped = self.wait_for(lambda entry: entry['kind'] == 'preview' and entry['state'] == 'stopped')
+        self.assertIsNone(stopped['url'])
+        self.wait_closed(preview)
+        branch = self.wait_for(lambda entry: entry['kind'] == 'branch' and entry['state'] == 'ready')
+        self.assertEqual(branch['generation'], 1)
+        self.assertEqual(branch['target_revision'], integrated)
+        self.assertEqual(branch['revision'], integrated)
+        self.assertTrue(worktree.is_dir())
+        response = subprocess.check_output(['curl', '--noproxy', '*', '-fsS', '--max-time', '3', branch['url']])
+        self.assertEqual(response, b'reviewed')
+        self.command('stop', branch['key'])
+        self.wait_for(lambda entry: entry['key'] == branch['key'] and entry['state'] == 'stopped')
+        self.wait_closed(branch, branch_port)
+
+    def test_pending_withdrawal_requires_manager_receipt(self):
+        self.register_preview()
+        pending, = self.slots()
+        self.assertEqual(pending['state'], 'pending')
+        self.command('stop', pending['key'])
+        stopping, = self.slots()
+        self.assertEqual(stopping['state'], 'stopping')
+        self.assertIsNone(stopping['url'])
+        self.launch()
+        receipt = self.wait_for(lambda entry: entry['state'] == 'stopped')
+        self.assertFalse(receipt['enabled'])
+        self.assertIsNotNone(receipt['observed_at'])
+        self.assertTrue(self.closed())
+
+    def test_preview_stays_local_without_https_capability(self):
+        self.register_preview()
+        self.ts.write_text(f"""#!{sys.executable}
+import json
+import sys
+assert sys.argv[1:] == ['status', '--json']
+print(json.dumps({{
+    'BackendState': 'Running',
+    'CurrentTailnet': {{'Name': 'fixture.test', 'MagicDNSSuffix': 'test.ts.net', 'MagicDNSEnabled': True}},
+    'Self': {{'DNSName': 'fixture.test.ts.net.', 'Online': True}},
+    'CertDomains': [],
+}}))
+""")
+        self.launch()
+        local = self.wait_for(lambda entry: entry['state'] == 'local_only')
+        self.assertIn('HTTPS is not enabled', local['problem'])
+        self.assertIsNone(local['url'])
+        self.assertEqual(self.curl('/font.woff2'), b'wOF2fixture')
+        self.command('stop', local['key'])
+        self.wait_for(lambda entry: entry['state'] == 'stopped')
+        self.wait_closed(local)
 
     def test_preview_leaves_foreign_tailnet_route_untouched(self):
         self.register_preview()

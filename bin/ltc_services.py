@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -15,8 +16,9 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from ltc_service_http import PreviewGate, gate_probe
 from ltc_service_runtime import (
-    Endpoint, HOST, Owned, check_listener, http_ok, route_entries,
+    Endpoint, HOST, Owned, check_listener, http_ok, listeners, route_entries,
     tailnet_config, tailnet_node, verified_route,
 )
 from ltc_workspace import (
@@ -60,9 +62,15 @@ def private_runtime(db):
     return path
 
 
+def tailnet_ports(settings):
+    return [settings[transport] for transport in ('https_port', 'http_port') if transport in settings]
+
+
 def profile(path, *, preview):
     data = json.loads(path.read_text())
-    if not isinstance(data, dict) or set(data) - {'argv', 'port', 'health', 'fonts', 'startup_seconds', 'tailnet', 'https_port'}:
+    supported = {'argv', 'port', 'health', 'fonts', 'startup_seconds',
+                 'tailnet', 'https_port', 'http_port', 'reviewer_logins'}
+    if not isinstance(data, dict) or set(data) - supported:
         raise ValueError('Invalid service profile keys')
     argv = data.get('argv')
     if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or '\0' in arg for arg in argv) or not argv[0]:
@@ -86,10 +94,20 @@ def profile(path, *, preview):
     if preview:
         if not isinstance(data.get('tailnet'), str) or not data['tailnet'].strip():
             raise ValueError('A visual preview requires the approved Tailscale tailnet name')
-        https_port = data.get('https_port')
-        if type(https_port) is not int or not 1024 <= https_port <= 65535 or https_port == port:
-            raise ValueError('Preview requires a dedicated HTTPS port distinct from the loopback port')
-    elif 'tailnet' in data or 'https_port' in data:
+        ports = tailnet_ports(data)
+        if (not ports or not all(type(value) is int and 1024 <= value <= 65535 and value != port
+                                 for value in ports)):
+            raise ValueError('Preview requires dedicated Tailnet ports distinct from the loopback port')
+        if len(set(ports)) != len(ports):
+            raise ValueError('HTTP and HTTPS need different Tailnet ports')
+        reviewers = data.get('reviewer_logins')
+        if 'http_port' in data or 'reviewer_logins' in data:
+            if (not isinstance(reviewers, list) or not reviewers
+                    or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._%+!&'=/-]+@[A-Za-z0-9.-]+", value)
+                           for value in reviewers)
+                    or len(set(reviewers)) != len(reviewers)):
+                raise ValueError('Provide explicit, unique Tailscale reviewer_logins for this preview')
+    elif {'tailnet', 'https_port', 'http_port', 'reviewer_logins'} & data.keys():
         raise ValueError('Branch service profiles have a loopback endpoint')
     return data
 
@@ -182,7 +200,7 @@ def queue(conn, key, spec, *, retry=False):
                 continue
             if previous['port'] == current['port']:
                 raise ValueError(f"Local endpoint conflicts with {row['key']}")
-            if current.get('https_port') and previous.get('https_port') == current['https_port']:
+            if set(tailnet_ports(current)).intersection(tailnet_ports(previous)):
                 raise ValueError(f"Tailnet port conflicts with {row['key']}")
         conn.execute('''INSERT INTO services (key, spec, generation, enabled) VALUES (?, ?, 1, 1)
             ON CONFLICT(key) DO UPDATE SET spec=excluded.spec, generation=services.generation+1, enabled=1''',
@@ -250,6 +268,8 @@ class Service:
         self.route = None
         self.session = None
         self.route_url = None
+        self.gate = None
+        self.route_binding = None
         self.generation = None
         self.starts = 0
         self.route_starts = 0
@@ -261,6 +281,10 @@ class Service:
         if self.route:
             self.route.close()
             self.route = None
+        if self.gate:
+            self.gate.close()
+            self.gate = None
+        self.route_binding = None
 
     def close(self):
         # Stop accepting traffic before unregistering any route.
@@ -340,38 +364,63 @@ class Manager:
 
     def share(self, service, spec):
         settings = spec['profile']
-        port = settings['https_port']
-        endpoint = service.endpoint.port
-        name = tailnet_node(self.tailscale, settings['tailnet'])
-        if service.route and not service.route.alive():
+        node = tailnet_node(self.tailscale, settings['tailnet'])
+        scheme = 'https' if node.has_https and 'https_port' in settings else 'http'
+        if f'{scheme}_port' not in settings:
+            raise ValueError('Tailscale HTTPS is not enabled for this MagicDNS name')
+        port = settings[f'{scheme}_port']
+        origin = f'{scheme}://{node.name}:{port}'
+        reviewers = settings.get('reviewer_logins')
+        if scheme == 'http' and not reviewers:
+            raise ValueError('Tailnet HTTP requires verified reviewer logins')
+        if reviewers and (not node.native_tunnel or (scheme == 'http' and not node.address)):
+            raise ValueError('Protected Serve needs a native Tailscale tunnel and a verified address for HTTP')
+        if service.route and (not service.route.alive() or service.route_binding != origin):
             service.close_route()
+
+        def verify():
+            target = service.gate.target if service.gate else service.endpoint.port
+            session = verified_route(tailnet_config(self.tailscale), node.name, port, target, scheme=scheme)
+            if service.gate:
+                gate_probe(node.name, node.address, port, tls=scheme == 'https')
+            else:
+                http_ok(node.name, port, service.backend.paths, fonts=settings['fonts'], tls=True)
+            return session
+
         if service.route is None:
             if list(route_entries(tailnet_config(self.tailscale), port)):
                 raise ValueError(f'Tailscale Serve or Funnel already uses port {port}')
+            if scheme == 'http' and any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
+                raise ValueError(f'Local TCP listener already uses Tailnet port {port}')
             if service.route_starts >= RETRIES:
                 raise ValueError('Tailscale Serve retry limit reached; fix the issue and queue the preview again')
             service.route_starts += 1
+            endpoint = service.endpoint
+            target = f'http://{HOST}:{endpoint.port}'
+            if reviewers:
+                service.gate = endpoint = PreviewGate(origin, reviewers, service.endpoint.port)
+                target = endpoint.target
             log = self.runtime / f'{digest(spec)}.serve.log'
-            args = [self.tailscale, 'serve', f'--https={port}', f'http://{HOST}:{endpoint}']
+            args = [self.tailscale, 'serve', f'--{scheme}={port}', target]
             # Keep the target socket reserved until the foreground Serve process exits.
-            service.route = Owned(args, self.runtime, os.environ, log, self.lock,
-                                  hold=(service.endpoint.fileno(),))
+            service.route = Owned(args, self.runtime, os.environ, log, self.lock, hold=(endpoint.fileno(),))
+            service.route_binding = origin
             deadline = time.monotonic() + settings['startup_seconds']
             while True:
                 try:
-                    service.session = verified_route(tailnet_config(self.tailscale), name, port, endpoint)
-                    http_ok(name, port, service.backend.paths, fonts=settings['fonts'], tls=True)
+                    service.session = verify()
                     break
                 except ERRORS as error:
                     if not service.route.alive() or time.monotonic() >= deadline:
-                        raise ValueError(f'Tailscale Serve failed: {error}; see {log}') from error
+                        # Avoid including a failed probe's internal proxy target in status.
+                        raise ValueError(f'Tailscale Serve failed readiness: {error}; see {log}') from error
                     time.sleep(0.2)
-        if (not service.route.alive()
-                or verified_route(tailnet_config(self.tailscale), name, port, endpoint) != service.session):
+        elif not service.route.alive() or verify() != service.session:
             raise ValueError('Tailscale Serve session changed')
-        http_ok(name, port, service.backend.paths, fonts=settings['fonts'], tls=True)
+        if not service.route.alive():
+            raise ValueError('Tailscale Serve exited')
         service.route_starts = 0
-        service.route_url = f'https://{name}:{port}/'
+        service.route_url = f'{origin}/'
         return service.route_url
 
     def reconcile(self, row, service):
