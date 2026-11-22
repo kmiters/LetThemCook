@@ -1,0 +1,510 @@
+"""Project service registration and reconciliation."""
+from contextlib import closing
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from ltc_service_runtime import (
+    Endpoint, HOST, Owned, check_listener, http_ok, route_entries,
+    tailnet_config, tailnet_node, verified_route,
+)
+from ltc_workspace import (
+    checked_member_path, git_paths, has_members_table, member_for_run, members_for, select_member,
+)
+from ltc_worktree import directory_identity, git, git_dir, registered_worktrees, verify_resume_origin
+
+
+ERRORS = (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException)
+RETRIES = 3
+OPEN = {'todo', 'in_progress', 'blocked'}
+
+
+def registry(path, *, readonly=False):
+    conn = sqlite3.connect(path.as_uri() + ('?mode=ro' if readonly else '?mode=rwc'), uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def service_db(db):
+    path = db.with_name(db.name + '.services.sqlite3')
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.getuid())):
+        raise ValueError('Service registry must be an owned regular file')
+    return path
+
+
+def initialize(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS services (
+        key TEXT PRIMARY KEY, spec TEXT NOT NULL, generation INTEGER NOT NULL, enabled INTEGER NOT NULL,
+        healthy_spec TEXT, failed_generation INTEGER,
+        observation TEXT, observed_at REAL)''')
+    conn.commit()
+
+
+def private_runtime(db):
+    path = db.with_name(db.name + '.services')
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if path.is_symlink() or not path.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('Service runtime must be an owned private directory')
+    return path
+
+
+def profile(path, *, preview):
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or set(data) - {'argv', 'port', 'health', 'fonts', 'startup_seconds', 'tailnet', 'https_port'}:
+        raise ValueError('Invalid service profile keys')
+    argv = data.get('argv')
+    if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or '\0' in arg for arg in argv) or not argv[0]:
+        raise ValueError('Service profile needs a nonempty argv array')
+    if not any('{port}' in arg for arg in argv):
+        raise ValueError('Service command must take the assigned {port}')
+    port = data.get('port')
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise ValueError('Service endpoint port must be between 1024 and 65535')
+    seconds = data.setdefault('startup_seconds', 10)
+    if type(seconds) is not int or not 1 <= seconds <= 60:
+        raise ValueError('startup_seconds must be an integer from 1 to 60')
+    fonts = data.setdefault('fonts', [])
+    health = data.setdefault('health', '/')
+    if not isinstance(fonts, list):
+        raise ValueError('fonts must be an array of local URL paths')
+    for url in [health, *fonts]:
+        if (not isinstance(url, str) or not url.startswith('/') or url.startswith('//')
+                or urlsplit(url).fragment or any(ord(char) < 33 or ord(char) > 126 for char in url)):
+            raise ValueError('Health and font checks need local URL paths')
+    if preview:
+        if not isinstance(data.get('tailnet'), str) or not data['tailnet'].strip():
+            raise ValueError('A visual preview requires the approved Tailscale tailnet name')
+        https_port = data.get('https_port')
+        if type(https_port) is not int or not 1024 <= https_port <= 65535 or https_port == port:
+            raise ValueError('Preview requires a dedicated HTTPS port distinct from the loopback port')
+    elif 'tailnet' in data or 'https_port' in data:
+        raise ValueError('Branch service profiles have a loopback endpoint')
+    return data
+
+
+def checkout(conn, project, member):
+    row = conn.execute('SELECT path FROM projects WHERE id=?', (project,)).fetchone()
+    if not row:
+        raise ValueError('Unknown project')
+    root = Path(row['path'])
+    members = members_for(conn, project) if has_members_table(conn) else []
+    if members:
+        assigned = next((entry for entry in members if entry['id'] == member), None)
+        if not assigned:
+            raise ValueError('Select a registered project member')
+        path = checked_member_path(assigned, root)
+    elif member is None:
+        path = root
+    else:
+        raise ValueError('Unknown project member')
+    identity = git_paths(path)
+    if not identity or identity[0] != path:
+        raise ValueError('Registered checkout identity changed')
+    return root, path, directory_identity(identity[1])
+
+
+def task_state(conn, project, task):
+    row = conn.execute('SELECT status FROM tasks WHERE project_id=? AND id=?', (project, task)).fetchone()
+    return row['status'] if row else None
+
+
+def preview_source(conn, project, task, run):
+    if task_state(conn, project, task) not in OPEN:
+        raise ValueError('The preview task is no longer open')
+    row = conn.execute('''SELECT r.*, p.path AS project_path FROM cook_runs r
+        JOIN projects p ON p.id=r.project_id WHERE r.id=? AND r.project_id=? AND r.task_id=?''',
+                       (run, project, task)).fetchone()
+    if row is None:
+        raise ValueError('Run does not belong to the preview task')
+    record = dict(row)
+    member = member_for_run(conn, record)
+    _, repo, common = checkout(conn, project, member['id'] if member else None)
+    tree = Path(record['worktree'])
+    if (tree == repo or tree.resolve(strict=True) != tree or git_paths(tree) != (tree, Path(common[0]))
+            or tree not in registered_worktrees(repo)):
+        raise ValueError('Run worktree does not match its registered repository')
+    verify_resume_origin(conn, record, tree, required=False)
+    return tree, [directory_identity(tree), directory_identity(git_dir(tree)), common]
+
+
+def revision(path, ref):
+    return git(path, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').stdout.decode().strip()
+
+
+def preview_spec(conn, args):
+    tree, identity = preview_source(conn, args.project, args.task, args.run)
+    return f'task:{args.project}:{args.task}', {
+        'kind': 'preview', 'project': args.project, 'task': args.task, 'run': args.run,
+        'path': str(tree), 'identity': identity, 'profile': profile(args.profile, preview=True),
+    }
+
+
+def branch_spec(conn, args):
+    member = select_member(conn, args.project, args.member) if has_members_table(conn) else None
+    if args.member and member is None:
+        raise ValueError('Unknown project member')
+    _, repo, identity = checkout(conn, args.project, member)
+    ref = f'refs/heads/{args.branch}'
+    git(repo, 'check-ref-format', ref)
+    commit = revision(repo, ref)
+    if commit != args.revision:
+        raise ValueError(f'Local {ref} is at {commit}, expected the exact integrated revision')
+    return f'branch:{args.project}:{member or 0}:{args.branch}', {
+        'kind': 'branch', 'project': args.project, 'member': member, 'branch': args.branch,
+        'path': str(repo), 'identity': identity, 'revision': commit, 'profile': profile(args.profile, preview=False),
+    }
+
+
+def queue(conn, key, spec, *, retry=False):
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        for row in conn.execute('SELECT key, spec FROM services WHERE enabled=1'):
+            previous = json.loads(row['spec'])['profile']
+            current = spec['profile']
+            if row['key'] == key:
+                if not retry and json.loads(row['spec']) == spec:
+                    conn.commit()
+                    return
+                if spec['kind'] == 'branch' and previous['port'] != current['port']:
+                    raise ValueError('Stop the branch service before changing its endpoint port')
+                continue
+            if previous['port'] == current['port']:
+                raise ValueError(f"Local endpoint conflicts with {row['key']}")
+            if current.get('https_port') and previous.get('https_port') == current['https_port']:
+                raise ValueError(f"Tailnet port conflicts with {row['key']}")
+        conn.execute('''INSERT INTO services (key, spec, generation, enabled) VALUES (?, ?, 1, 1)
+            ON CONFLICT(key) DO UPDATE SET spec=excluded.spec, generation=services.generation+1, enabled=1''',
+                     (key, json.dumps(spec)))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def status_rows(conn):
+    for row in conn.execute('SELECT * FROM services ORDER BY key'):
+        spec = json.loads(row['spec'])
+        observation = json.loads(row['observation']) if row['observation'] else {}
+        # Safe for consumers reading after the manager exits or a request supersedes the record.
+        fresh = (row['observed_at'] is not None and 0 <= time.time() - row['observed_at'] <= 30
+                 and observation.get('generation') == row['generation'])
+        if fresh:
+            result = dict(observation)
+        else:
+            state = 'pending' if row['enabled'] else 'stopping'
+            if not row['enabled'] and observation.get('state') == 'stopped' and observation.get('generation') == row['generation']:
+                state = 'stopped'
+            result = {'state': state, 'url': None}
+        result.update(key=row['key'], enabled=bool(row['enabled']), kind=spec['kind'], project=spec['project'],
+                      observed_at=row['observed_at'])
+        for name in ('task', 'run', 'member', 'branch'):
+            if name in spec:
+                result[name] = spec[name]
+        result['target_revision'] = spec.get('revision')
+        yield result
+
+
+def digest(*values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:24]
+
+
+@dataclass
+class Backend:
+    spec: dict
+    worker: Owned
+    port: int
+    paths: list
+    revision: str
+    dirty: bool
+    snapshot: object = None
+
+    def probe(self):
+        if not self.worker.alive():
+            raise ValueError(f'Server exited; see {self.worker.log}')
+        check_listener(self.worker, self.port)
+        http_ok(HOST, self.port, self.paths, fonts=self.spec['profile']['fonts'])
+        check_listener(self.worker, self.port)
+
+    def close(self):
+        self.worker.close()
+        if self.snapshot:
+            self.snapshot.cleanup()
+
+
+class Service:
+    def __init__(self):
+        self.endpoint = None
+        self.backend = None
+        self.route = None
+        self.session = None
+        self.route_url = None
+        self.generation = None
+        self.starts = 0
+        self.route_starts = 0
+        self.fallback_starts = 0
+
+    def close_route(self):
+        self.route_url = None
+        self.session = None
+        if self.route:
+            self.route.close()
+            self.route = None
+
+    def close(self):
+        # Stop accepting traffic before unregistering any route.
+        if self.endpoint:
+            self.endpoint.switch(None)
+        self.close_route()
+        if self.endpoint:
+            self.endpoint.close()
+            self.endpoint = None
+        if self.backend:
+            self.backend.close()
+            self.backend = None
+
+
+class Manager:
+    def __init__(self, source, store, runtime, lock, tailscale):
+        self.source = source
+        self.store = store
+        self.runtime = runtime
+        self.lock = lock
+        self.tailscale = tailscale
+        self.services = {}
+
+    def start(self, spec):
+        settings = spec['profile']
+        tree = Path(spec['path'])
+        snapshot = None
+        if spec['kind'] == 'branch':
+            _, checkout_path, identity = checkout(self.source, spec['project'], spec['member'])
+            if checkout_path != tree or identity != spec['identity']:
+                raise ValueError('Branch source checkout identity changed')
+            snapshot = tempfile.TemporaryDirectory(prefix='deploy-', dir=self.runtime)
+            (Path(snapshot.name) / '.ltc-service-snapshot').touch(exist_ok=False)
+        worker = None
+        try:
+            if snapshot:
+                tree = Path(snapshot.name) / 'checkout'
+                # Avoid linked worktree writes and keep deploys independent from source ref changes.
+                git(checkout_path, 'clone', '--no-hardlinks', '--no-checkout', '--local', '--', str(checkout_path), str(tree))
+                git(tree, '-c', 'advice.detachedHead=false', 'checkout', '--detach', spec['revision'])
+            head = revision(tree, 'HEAD')
+            if snapshot and head != spec['revision']:
+                raise ValueError('Detached deployment revision mismatch')
+            dirty = not snapshot and bool(git(tree, 'status', '--porcelain').stdout)
+            with closing(socket.socket()) as available:
+                available.bind((HOST, 0))
+                port = available.getsockname()[1]
+            env = dict(os.environ, HOST=HOST, PORT=str(port), LTC_SERVICE_REVISION=head)
+            argv = [arg.replace('{host}', HOST).replace('{port}', str(port)) for arg in settings['argv']]
+            log = self.runtime / f'{digest(spec)}.server.log'
+            worker = Owned(argv, tree, env, log, self.lock)
+            paths = list(dict.fromkeys([settings['health'], '/', *settings['fonts']]))
+            backend = Backend(spec, worker, port, paths, head, dirty, snapshot)
+            deadline = time.monotonic() + settings['startup_seconds']
+            while True:
+                try:
+                    backend.probe()
+                    return backend
+                except ERRORS as error:
+                    if not worker.alive() or time.monotonic() >= deadline:
+                        raise ValueError(f'Server failed readiness: {error}; see {log}') from error
+                    time.sleep(0.15)
+        except BaseException:
+            if worker:
+                worker.close()
+            if snapshot:
+                snapshot.cleanup()
+            raise
+
+    def activate(self, service, spec):
+        candidate = self.start(spec)
+        old = service.backend
+        service.endpoint.switch(candidate)
+        service.backend = candidate
+        if old:
+            old.close()
+
+    def share(self, service, spec):
+        settings = spec['profile']
+        port = settings['https_port']
+        endpoint = service.endpoint.port
+        name = tailnet_node(self.tailscale, settings['tailnet'])
+        if service.route and not service.route.alive():
+            service.close_route()
+        if service.route is None:
+            if list(route_entries(tailnet_config(self.tailscale), port)):
+                raise ValueError(f'Tailscale Serve or Funnel already uses port {port}')
+            if service.route_starts >= RETRIES:
+                raise ValueError('Tailscale Serve retry limit reached; fix the issue and queue the preview again')
+            service.route_starts += 1
+            log = self.runtime / f'{digest(spec)}.serve.log'
+            args = [self.tailscale, 'serve', f'--https={port}', f'http://{HOST}:{endpoint}']
+            # Keep the target socket reserved until the foreground Serve process exits.
+            service.route = Owned(args, self.runtime, os.environ, log, self.lock,
+                                  hold=(service.endpoint.fileno(),))
+            deadline = time.monotonic() + settings['startup_seconds']
+            while True:
+                try:
+                    service.session = verified_route(tailnet_config(self.tailscale), name, port, endpoint)
+                    http_ok(name, port, service.backend.paths, fonts=settings['fonts'], tls=True)
+                    break
+                except ERRORS as error:
+                    if not service.route.alive() or time.monotonic() >= deadline:
+                        raise ValueError(f'Tailscale Serve failed: {error}; see {log}') from error
+                    time.sleep(0.2)
+        if (not service.route.alive()
+                or verified_route(tailnet_config(self.tailscale), name, port, endpoint) != service.session):
+            raise ValueError('Tailscale Serve session changed')
+        http_ok(name, port, service.backend.paths, fonts=settings['fonts'], tls=True)
+        service.route_starts = 0
+        service.route_url = f'https://{name}:{port}/'
+        return service.route_url
+
+    def reconcile(self, row, service):
+        spec = json.loads(row['spec'])
+        is_preview = spec['kind'] == 'preview'
+        observation = {'generation': row['generation'], 'state': 'stopped', 'url': None}
+        if not row['enabled'] or (is_preview and task_state(self.source, spec['project'], spec['task']) not in OPEN):
+            service.close()
+            if row['enabled']:
+                with self.store:
+                    self.store.execute('UPDATE services SET enabled=0 WHERE key=? AND generation=?',
+                                       (row['key'], row['generation']))
+            return observation
+
+        if is_preview:
+            tree, identity = preview_source(self.source, spec['project'], spec['task'], spec['run'])
+            if [str(tree), identity] != [spec['path'], spec['identity']]:
+                raise ValueError('Run worktree identity changed')
+        else:
+            _, path, identity = checkout(self.source, spec['project'], spec['member'])
+            if [str(path), identity] != [spec['path'], spec['identity']]:
+                raise ValueError('Branch source checkout identity changed')
+
+        if service.generation != row['generation']:
+            service.generation = row['generation']
+            service.starts = service.route_starts = service.fallback_starts = 0
+        if service.endpoint and service.endpoint.port != spec['profile']['port']:
+            service.close()
+        if service.endpoint is None:
+            service.endpoint = Endpoint(spec['profile']['port'])
+
+        problem = None
+        if service.backend:
+            try:
+                service.backend.probe()
+            except ERRORS as error:
+                # Keep this generation's retry budget across repeated crashes.
+                service.endpoint.switch(None)
+                service.close_route()
+                service.backend.close()
+                service.backend = None
+                problem = str(error)
+
+        healthy = json.loads(row['healthy_spec']) if row['healthy_spec'] and not is_preview else None
+        if service.backend is None and healthy and healthy != spec and service.fallback_starts < RETRIES:
+            service.fallback_starts += 1
+            try:
+                self.activate(service, healthy)
+            except ERRORS as error:
+                problem = f'Last healthy revision failed to restart: {error}'
+        needs_start = service.backend is None or service.backend.spec != spec
+        rejected = row['failed_generation'] == row['generation']
+        if needs_start and not rejected and service.starts < RETRIES:
+            service.starts += 1
+            try:
+                if is_preview:
+                    service.close_route()
+                self.activate(service, spec)
+                if not is_preview:
+                    with self.store:
+                        self.store.execute('UPDATE services SET healthy_spec=? WHERE key=? AND generation=?',
+                                           (row['spec'], row['key'], row['generation']))
+                problem = None
+            except ERRORS as error:
+                problem = str(error)
+                if not is_preview and service.starts >= RETRIES:
+                    with self.store:
+                        self.store.execute('UPDATE services SET failed_generation=? WHERE key=? AND generation=?',
+                                           (row['generation'], row['key'], row['generation']))
+        if needs_start and rejected:
+            problem = (row['observation'] and json.loads(row['observation']).get('problem')
+                       or 'Requested deployment exhausted its retry budget')
+
+        backend = service.backend
+        if not backend:
+            return {**observation, 'state': 'unavailable', 'problem': problem or 'Server retry limit reached'}
+        local_url = f'http://{HOST}:{service.endpoint.port}/'
+        result = {**observation, 'state': 'ready', 'url': local_url, 'local_url': local_url,
+                  'revision': backend.revision, 'dirty': backend.dirty, 'pid': backend.worker.process.pid}
+        if backend.spec != spec:
+            if is_preview:
+                service.close()
+                return {**observation, 'state': 'unavailable', 'problem': problem or 'Preview update failed'}
+            return {**result, 'state': 'degraded', 'problem': problem or 'Requested revision is not active'}
+        if is_preview:
+            result.update(source_revision=revision(tree, 'HEAD'),
+                          source_dirty=bool(git(tree, 'status', '--porcelain').stdout))
+            try:
+                result['url'] = self.share(service, spec)
+            except ERRORS as error:
+                service.close_route()
+                result.update(state='local_only', url=None, problem=str(error))
+        return result
+
+    def tick(self):
+        for row in self.store.execute('SELECT * FROM services ORDER BY enabled, key').fetchall():
+            if not row['enabled'] and row['key'] not in self.services and row['observation']:
+                if json.loads(row['observation']).get('state') == 'stopped':
+                    continue
+            service = self.services.setdefault(row['key'], Service())
+            try:
+                result = self.reconcile(row, service)
+            except ERRORS as error:
+                service.close()
+                result = {'generation': row['generation'], 'state': 'unavailable', 'url': None, 'problem': str(error)}
+            if result['state'] == 'stopped':
+                self.services.pop(row['key'], None)
+            with self.store:
+                self.store.execute('UPDATE services SET observation=?, observed_at=? WHERE key=? AND generation=?',
+                                   (json.dumps(result), time.time(), row['key'], row['generation']))
+
+    def close(self):
+        for service in self.services.values():
+            service.close()
+        with self.store:
+            self.store.execute('UPDATE services SET observed_at=NULL WHERE enabled=1')
+
+
+def reap_snapshots(runtime):
+    """Remove only marked scratch checkouts after the previous owners released the lock."""
+    for snapshot in runtime.glob('deploy-*'):
+        if snapshot.is_symlink() or not snapshot.is_dir():
+            continue
+        receipt = snapshot / '.ltc-service-snapshot'
+        if not receipt.is_symlink() and receipt.is_file():
+            shutil.rmtree(snapshot)
+
+
+def locked(runtime):
+    fd = os.open(runtime / 'manager.lock', os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        os.close(fd)
+        raise ValueError('Service manager or its process cleanup is already running for this registry') from error
+    return fd
