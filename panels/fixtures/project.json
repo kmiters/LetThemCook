@@ -1,0 +1,12 @@
+{
+  "id": 1, "name": "Atlas release", "description": "Prepare the offline edition of the Atlas field guide.",
+  "tasks": [
+    {"id": 18, "title": "Verify the offline map bundle", "status": "blocked", "description": "Awaiting the revised coastline tiles."},
+    {"id": 17, "title": "Review the pocket edition", "status": "in_progress", "description": "Check captions and page breaks on small screens."},
+    {"id": 16, "title": "Proofread station names", "status": "todo", "description": "Compare labels against the approved glossary."},
+    {"id": 15, "title": "Check the print proofs", "status": "todo", "description": "Inspect line weights at the final print size."},
+    {"id": 14, "title": "Package the local typefaces", "status": "done", "description": "Verify that every weight loads offline."},
+    {"id": 13, "title": "Prepare the index", "status": "done", "description": "Link each region to its map sheet."},
+    {"id": 12, "title": "Produce a foldout insert", "status": "cancelled", "description": "Superseded by the pocket edition."}
+  ]
+}

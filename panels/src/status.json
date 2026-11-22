@@ -1,0 +1,7 @@
+{
+  "todo": "To do",
+  "in_progress": "In progress",
+  "blocked": "Blocked",
+  "done": "Done",
+  "cancelled": "Cancelled"
+}

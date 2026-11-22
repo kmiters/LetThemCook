@@ -1,0 +1,29 @@
+{
+  "name": "@letthemcook/panels",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.23.1",
+    "npm": "10.9.8"
+  },
+  "packageManager": "npm@10.9.8",
+  "scripts": {
+    "build": "python3 scripts/statuses.py && tsc --noEmit && vite build && node --import tsx scripts/package.tsx",
+    "test": "node --import tsx --test src/components.test.tsx"
+  },
+  "dependencies": {
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "22.19.3",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "axe-core": "4.14.0",
+    "tailwindcss": "4.3.5",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "vite": "7.3.6"
+  }
+}

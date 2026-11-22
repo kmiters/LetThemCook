@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "lock": "16801e05d96bc8cbc70d7d6982595e80731555d9f0eedd278ba74c0b901afec6",
+  "files": {
+    ".vite/manifest.json": "a7f6fb9abd4a7d3cb58449adcc6259299f48a5d3ada6fccd187d9adeb3ed1c23",
+    "board.html": "b6b0774101ada421a612232d73562e6aa43f317c4308d720868074e30e43e36e",
+    "usage.html": "990f8c79e9b71840f319c1d0ed146c349430c7c8b2739d86ad17b939abffb938",
+    "report.template.html": "3ae43cd3e3dd9ce73c9cc5a63add554b4a10e3c7e90782dda4cc11807a0c4754",
+    "licenses.txt": "c4d637ef530ff38a54fdbc40b2966f167b8b5c30301263c5c27c3a41d6813783",
+    "assets/InterVariable-DiVDrmQJ.woff2": "693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3",
+    "assets/board-CRWLBYAY.js": "03d8cc4abe49def2574c54571d1f43d95658da1c3a7f94f2249a02fc81aee66b",
+    "assets/dark-DDzibztP.png": "2b7a086dadf9b79950e1252fa5336388211939a7404cf95e20e8f55bf20637e2",
+    "assets/light-vYEBXcBV.png": "b9d053dd515533f80ac7ec905efd345037516cde3f200de0b1e830178db78b7c",
+    "assets/shell-CKAuXtqS.js": "66372f26bbb650cc780b8b8c6b270d79368cd8adbbed7c75e77c17de10e4154b",
+    "assets/shell-DJk8EGYe.css": "ee6e2d7d2b3d125cad4d22ec6694087b90aa670443efa27f4bc8f971ce559c30",
+    "assets/usage-Dlrk7CoX.js": "4d77107ebca39dd032f3bdb8ad6fae155aad4061aa4301cc5d5e61a3c5c84db1"
+  }
+}
