@@ -35,6 +35,7 @@ else:
 ''')
             app.chmod(0o755)
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'], FAKE_STATE=str(root / 'tabs'), FAKE_ARGS=str(root / 'args'))
+            env.pop('LTC_USAGE_PROVENANCE', None)
             cmd = [str(ROOT / 'bin/ltc-chef'), '--db', str(db)]
             first = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
             self.assertEqual(json.loads(first.stdout)[0]['status'], 'started')
@@ -57,8 +58,13 @@ else:
             self.assertIn('default_tools_approval_mode="approve"', policy)
             hook_configs = [argv[i + 1] for i, value in enumerate(argv[:-1])
                             if value == '-c' and argv[i + 1].startswith('hooks.')]
-            self.assertEqual(len(hook_configs), 2)
-            self.assertIn('hooks.SessionStart=[{matcher="^(startup|resume)$"', hook_configs[0])
+            usage_bin = Path(os.environ.get('LTC_TEST_USAGE_BIN', ROOT / 'bin'))
+            with_usage = (usage_bin / 'ltc_usage_attribution.py').is_file()
+            self.assertEqual(len(hook_configs), 4 if with_usage else 2)
+            self.assertIn('{matcher="^(startup|resume)$"', hook_configs[0])
+            if with_usage:
+                self.assertLess(hook_configs[0].index('ltc_usage_provenance.py'),
+                                hook_configs[0].index('ltc_chef_hooks.py'))
             self.assertIn('mcp__ltc_chef__', hook_configs[1])
             self.assertIn('async=true', hook_configs[1])
             self.assertIn(str(db.resolve()), hook_configs[0])

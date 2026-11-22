@@ -17,6 +17,20 @@ EFFORTS = {
 }
 
 
+def toml_value(value):
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return '[' + ','.join(toml_value(item) for item in value) + ']'
+    if isinstance(value, dict):
+        return '{' + ','.join(f'{key}={toml_value(item)}' for key, item in value.items()) + '}'
+    raise TypeError(f'Unsupported TOML value: {type(value).__name__}')
+
+
 @dataclass(frozen=True)
 class CookRoute:
     profile: str
