@@ -1,9 +1,9 @@
 name: Panel distribution
 on:
   pull_request:
-    paths: ['panels/**', 'bin/ltc_board.py', 'bin/ltc_board_panel.py', 'board/board.js', 'board/panel/**', 'usage/index.html', 'usage/panel/**', 'bin/ltc_lavish_report.py', 'usage/fonts/**', 'reports/cook-report.css', 'tests/test_panels.py', 'tests/test_board_panel.py', 'tests/preview_board.py', '.github/workflows/panels.yml']
+    paths: ['panels/**', 'bin/ltc_board.py', 'bin/ltc_board_panel.py', 'board/board.js', 'board/panel/**', 'usage/index.html', 'usage/panel/**', 'bin/ltc_lavish_report.py', 'usage/fonts/**', 'reports/**', 'bin/ltc-lavish', 'tests/test_report_panel.py', 'tests/test_lavish.py', 'tests/test_panels.py', 'tests/test_board_panel.py', 'tests/preview_board.py', '.github/workflows/panels.yml']
   push:
-    paths: ['panels/**', 'bin/ltc_board.py', 'bin/ltc_board_panel.py', 'board/board.js', 'board/panel/**', 'usage/index.html', 'usage/panel/**', 'bin/ltc_lavish_report.py', 'usage/fonts/**', 'reports/cook-report.css', 'tests/test_panels.py', 'tests/test_board_panel.py', 'tests/preview_board.py', '.github/workflows/panels.yml']
+    paths: ['panels/**', 'bin/ltc_board.py', 'bin/ltc_board_panel.py', 'board/board.js', 'board/panel/**', 'usage/index.html', 'usage/panel/**', 'bin/ltc_lavish_report.py', 'usage/fonts/**', 'reports/**', 'bin/ltc-lavish', 'tests/test_report_panel.py', 'tests/test_lavish.py', 'tests/test_panels.py', 'tests/test_board_panel.py', 'tests/preview_board.py', '.github/workflows/panels.yml']
 permissions:
   contents: read
 jobs:
@@ -21,7 +21,9 @@ jobs:
           npm run build
           npm test
       - run: |
-          git diff --exit-code -- panels board/panel usage/panel
-          test -z "$(git ls-files --others --exclude-standard -- panels board/panel usage/panel)"
+          git diff --exit-code -- panels board/panel usage/panel reports/panel
+          test -z "$(git ls-files --others --exclude-standard -- panels board/panel usage/panel reports/panel)"
           python3 -m unittest discover -s tests -p test_panels.py
           python3 -m unittest discover -s tests -p test_board_panel.py
+          python3 -m unittest discover -s tests -p test_report_panel.py
+          python3 -m unittest discover -s tests -p test_lavish.py

@@ -2,17 +2,17 @@
   "version": 1,
   "lock": "16801e05d96bc8cbc70d7d6982595e80731555d9f0eedd278ba74c0b901afec6",
   "files": {
-    ".vite/manifest.json": "b73ea0db41930416d19102ee717af427ef2a683293c98273cdf1bb8c23585979",
-    "board.html": "3e25361d82518798a4076aac0627c0feadcdf3cb41457b1a698c9680ba17f164",
-    "usage.html": "f969e6f22554021b5e2f4929d5d95077d6e12727726aa4dd8e60881500b55e29",
-    "report.template.html": "3ae43cd3e3dd9ce73c9cc5a63add554b4a10e3c7e90782dda4cc11807a0c4754",
+    ".vite/manifest.json": "631b81dd9ab5815960a8b4408859502ee78af732ce83d4947ccaf4697281110b",
+    "board.html": "54902f7fd809ab6b3e94a019d18dab5d54f90ca11558a8aa5694f5ea6a75c733",
+    "usage.html": "9aa7fb6b25ec6d0cadc584d2b5009a22783240eb6e7760d9b055af10b8a5d325",
+    "report.template.html": "a3a3a5bddf4f44f02254e3f3035626bda868d1fb0effc21df31d92175d40efab",
     "licenses.txt": "c4d637ef530ff38a54fdbc40b2966f167b8b5c30301263c5c27c3a41d6813783",
     "assets/InterVariable-DiVDrmQJ.woff2": "693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3",
-    "assets/board-SutuQh8d.js": "60c4b1fb2d9c015ca0c955bccbce0db4b655b15857237f0036302c11098a7f4b",
+    "assets/board-BxjaCBq4.js": "d77c4650298e84e01c84f3953719c8cbefbf1a5c0080d13dee6405f81eecf578",
     "assets/dark-DDzibztP.png": "2b7a086dadf9b79950e1252fa5336388211939a7404cf95e20e8f55bf20637e2",
     "assets/light-vYEBXcBV.png": "b9d053dd515533f80ac7ec905efd345037516cde3f200de0b1e830178db78b7c",
-    "assets/shell-CIXNCjCw.js": "7cd0b3624eb228ccfc679cc50cfc7fb759c1c47cc0007d5e2d211b15b34f91c3",
+    "assets/shell-DEGcNA0I.js": "9e641cc93b6e65118eea7d0732ee4cc7eae53fbba2c8e93ae6372145e99f48d4",
     "assets/shell-DJk8EGYe.css": "ee6e2d7d2b3d125cad4d22ec6694087b90aa670443efa27f4bc8f971ce559c30",
-    "assets/usage-MOtZFhma.js": "0f227eadfcfca055f707b2ea5e609e642dda28a68e3e358af43b30e5a3782ebf"
+    "assets/usage-3XWL2uO0.js": "8cca3c464bb91c755e9dc4329de9ed377668fc2dcf06cab71f585f77ddf7c2ac"
   }
 }

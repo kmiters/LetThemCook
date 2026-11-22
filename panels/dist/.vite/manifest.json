@@ -3,8 +3,8 @@
     "file": "assets/InterVariable-DiVDrmQJ.woff2",
     "src": "../usage/fonts/InterVariable.woff2"
   },
-  "_shell-CIXNCjCw.js": {
-    "file": "assets/shell-CIXNCjCw.js",
+  "_shell-DEGcNA0I.js": {
+    "file": "assets/shell-DEGcNA0I.js",
     "name": "shell",
     "css": [
       "assets/shell-DJk8EGYe.css"
@@ -20,12 +20,12 @@
     "src": "_shell-DJk8EGYe.css"
   },
   "board.html": {
-    "file": "assets/board-SutuQh8d.js",
+    "file": "assets/board-BxjaCBq4.js",
     "name": "board",
     "src": "board.html",
     "isEntry": true,
     "imports": [
-      "_shell-CIXNCjCw.js"
+      "_shell-DEGcNA0I.js"
     ]
   },
   "src/brand/dark.png": {
@@ -37,12 +37,12 @@
     "src": "src/brand/light.png"
   },
   "usage.html": {
-    "file": "assets/usage-MOtZFhma.js",
+    "file": "assets/usage-3XWL2uO0.js",
     "name": "usage",
     "src": "usage.html",
     "isEntry": true,
     "imports": [
-      "_shell-CIXNCjCw.js"
+      "_shell-DEGcNA0I.js"
     ]
   }
 }

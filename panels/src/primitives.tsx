@@ -2,10 +2,12 @@ import { useId, type ReactNode, type KeyboardEvent } from 'react'
 import { labels, type Status } from './model'
 
 export function Card({ title, children, id }: { title: string; children: ReactNode; id?: string }) {
-  return <section data-slot="card"><h2 id={id}>{title}</h2>{children}</section>
+  return <section data-slot="card" aria-labelledby={id}><h2 id={id}>{title}</h2>{children}</section>
 }
 
-export function Badge({ status }: { status: Status }) {
+export function Badge(props: { status: Status } | { children: ReactNode }) {
+  if ('children' in props) return <span data-slot="badge" data-variant="secondary">{props.children}</span>
+  const { status } = props
   return <span data-slot="badge" data-status={status}><i aria-hidden="true" />{labels[status]}</span>
 }
 
