@@ -90,6 +90,8 @@ Include the worktree, changed files, actual checks and omissions, blockers, and 
 
 For a question or blocker, save a report as soon as you need help. Start the outcome with “Decision needed” or “Blocked” and state what you need to continue. The Chef can read it while the Cook is still working and reply with `ltc-cook-control send RUN_ID MESSAGE`. If saving fails, retain the result and error in the session and retry once the cause is resolved. Saving an identical report again returns its original ID. The legacy `--notify` flag is accepted and leaves the report available for pickup without sending a terminal message.
 
+If `ltc-launch-ack` or `ltc-report` says Herdr had insufficient permissions to open its core lock, the Cook's shell sandbox may restrict access even when the Chef can see the terminal. In the assigned Cook terminal and worktree, retry the exact command using the harness's configured approval mechanism for that invocation. For Codex with automatic approval review, request escalated execution of the individual ACK or report command. If both failed, retry the ACK first. Each attempt rechecks the live terminal identity. If approval is unavailable or rejected, retain the command inputs and treat delivery or reporting as blocked until the Cook can retry with access.
+
 The board card shows the latest outcome. The ticket and `ltc-db task show` include up to 20 recent reports. Only explicit user acceptance authorizes final integration.
 
 ## Cook watcher

@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from ltc_registry import ensure_reports, review_url
-from ltc_status import inspect_terminal, launch_evidence
+from ltc_status import HERDR_ACCESS_RECOVERY, inspect_terminal, launch_evidence
 from ltc_workspace import member_for_run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +48,8 @@ def main():
         member_for_run(conn, run)
         status, _ = inspect_terminal(run, run['token'])
         if status['state'] != 'live':
+            if status.get('reason') == 'herdr_core_lock_access_denied':
+                raise ValueError(HERDR_ACCESS_RECOVERY)
             raise ValueError('Could not verify the live reporting Cook')
         ensure_reports(conn)
         report = conn.execute('''SELECT id FROM cook_reports WHERE run_id=? AND
