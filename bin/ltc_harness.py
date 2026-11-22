@@ -38,8 +38,7 @@ class CookRoute:
     model: Optional[str]
     reasoning_effort: Optional[str]
 
-    def command(self, prompt, *, claude_session_id=None, resume=False):
-        """Validate interactive CLI arguments and find the executable."""
+    def validate(self):
         if not isinstance(self.harness, str) or self.harness not in EFFORTS:
             raise ValueError(f'Unknown Cook harness {self.harness!r}. Choose codex, pi or claude.')
         model, effort = self.model, self.reasoning_effort
@@ -54,6 +53,11 @@ class CookRoute:
                 raise ValueError(f'OpenAI model {model!r} cannot be used with Claude Code')
         if effort is not None and effort not in EFFORTS[self.harness]:
             raise ValueError(f'Unsupported {self.harness} reasoning_effort {effort!r}. Choose from {EFFORTS[self.harness]} or null.')
+
+    def command(self, prompt, *, claude_session_id=None, resume=False):
+        """Validate interactive CLI arguments and find the executable."""
+        self.validate()
+        model, effort = self.model, self.reasoning_effort
         executable = shutil.which(self.harness)
         if executable is None:
             raise ValueError(f'Cook harness executable {self.harness!r} was not found on PATH')

@@ -90,6 +90,24 @@ If `ltc-launch-ack` or `ltc-report` says Herdr had insufficient permissions to o
 
 The board card shows the latest outcome. The ticket and `ltc-db task show` include up to 20 recent reports. Only explicit user acceptance authorizes final integration.
 
+## Independent Cook review
+
+For a project with independent review enabled, the Cook stages the reviewed changes in its managed worktree and includes `--source-tree TREE` in the report ready for acceptance. Use the full ID from `git write-tree`. LTC checks the acknowledged launch and Git worktree identity and requires the index and tracked checkout to match. Untracked and ignored content is excluded. Continue using ordinary reports for questions, blockers and legacy launches. If resubmitting changed work, use a new report that describes the revised change and checks.
+
+When the Chef reads a ready report in an enabled project, it calls `review_result` with the report ID. Equivalent commands from the bound Chef terminal are:
+
+```sh
+bin/ltc-review my-app 8
+bin/ltc-review my-app 8 --status
+bin/ltc-review my-app 8 --retry
+```
+
+LTC verifies the reporting run and tree again and supplies the reviewer with the base-to-tree diff, task brief and reported checks. Diffs over 128 KiB fail review. Binary contents, unmodified file context and independent test execution are outside the supplied evidence. The isolated session starts in a temporary directory with a fixed prompt and no shell, file, project or MCP tools. It creates no implementation run or worktree. `ltc-cook --role reviewer` cannot start this session. Review does not change the task status, record acceptance or grant integration rights.
+
+The result identifies the task, implementation run, report, base, tree and review attempt. Each attempt records the requested harness, profile, model and effort, and a digest of the supplied evidence and instructions when prepared. A successful attempt also records the native Codex thread ID or Claude session ID. The Chef relays findings or the saved failure to the user. Reopening a successful review reuses its result and checks that the submission is still current. `--status` retrieves historical results even after the worktree changes. A concurrent request returns the active or busy state. Status identifies an interrupted attempt after its lock is released. Retry failed attempts explicitly after diagnosing the cause. If the submitted tree has changed, request a new versioned report and review that version before presenting it. For required review, wait for completion before requesting acceptance. A complete review still requires the user's explicit acceptance.
+
+`LTC_TEST_NATIVE_REVIEW=1 python3 -m unittest discover -s tests -p test_independent_review.py` also verifies the installed Codex and Claude CLIs against isolated loopback providers. The fixtures check the native tool catalogs using test credentials.
+
 ## Cook watcher
 
 The same supervision rule applies to every project Chef, including the Boss acting as LetThemCook's Chef. The bound Chef owns the project wait and relays reviewed results, decisions and consequential blockers. For work in another project, rely on that project's Chef for those updates. A project wait is scoped to its bound Chef and Space.

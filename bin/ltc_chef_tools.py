@@ -49,6 +49,7 @@ COMMANDS = {
                        ('report_id', 'approval', 'source_tree', 'target', 'target_before', 'supersedes')),
     'cook_finalize': ('ltc-cook-control finalize', ('run_id',), ('source_commit', 'target_after')),
     'cook_finalization_status': ('ltc-cook-control finalization-status', ('run_id',), ()),
+    'review_result': ('ltc-review', ('@project', 'report_id'), ('status_only', 'retry')),
     'close': ('ltc-cook-control close', ('run_id',), ()),
     'cleanup': ('ltc-cook-control cleanup', ('run_id',), ()),
     'cleanup_status': ('ltc-cleanup status', (), ()),
@@ -75,7 +76,8 @@ READS = {
              'with member, and optionally narrow output with a literal path.', (), ('run_id', 'member', 'path')),
 }
 INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset', 'supersedes'}
-FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts', 'confirm_init'}
+FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts', 'confirm_init',
+         'status_only', 'retry'}
 FINALIZATION = {
     'cook_authorize': ('Record explicit user acceptance of the reviewed Cook tree and local target before integration.',
                        {'authorized', 'closing', 'blocked', 'completed'}),
@@ -112,6 +114,10 @@ def definition(name):
         description = 'Shared scheduler health and cleanup results and refusal IDs for the assigned project.'
     if name == 'verify_test':
         description = 'Run an operator-approved test profile on a disposable committed project snapshot.'
+    if name == 'review_result':
+        description = ('Run the enabled independent reviewer for a verified Cook report. '
+                       'Returns review findings or a durable failure for the exact tree. '
+                       'Use status_only for lookup and retry after diagnosing a failure.')
     if name == 'board':
         properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
     required = [k for k in positional if k != '@project']

@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from ltc_registry import ensure_reports, review_url
+from ltc_review_records import bind_source, submitted_tree
 from ltc_status import HERDR_ACCESS_RECOVERY, inspect_terminal, launch_evidence
 from ltc_workspace import member_for_run
 
@@ -21,6 +22,7 @@ def main():
     parser.add_argument('--outcome', required=True)
     parser.add_argument('--validation', required=True, help='Checks and results, including omissions')
     parser.add_argument('--review-url', default='')
+    parser.add_argument('--source-tree', help='Exact staged Git tree for an independent Cook review')
     parser.add_argument('--notify', action='store_true', help='Legacy flag. The Chef retrieves saved reports from the project inbox.')
     args = parser.parse_args()
     fields = (args.outcome.strip(), args.validation.strip(), args.review_url.strip())
@@ -37,7 +39,7 @@ def main():
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute('''SELECT r.*, p.path AS project_path, i.token FROM cook_runs r
+        row = conn.execute('''SELECT r.*, p.path AS project_path, p.space AS current_space, i.token FROM cook_runs r
             JOIN projects p ON p.id=r.project_id JOIN tasks t ON t.project_id=p.id AND t.id=r.task_id
             JOIN registry_identity i ON i.id=1 WHERE r.terminal=? AND r.hc_session=?
             ORDER BY r.id DESC LIMIT 1''', (address, cook_session)).fetchone()
@@ -51,18 +53,30 @@ def main():
             if status.get('reason') == 'herdr_core_lock_access_denied':
                 raise ValueError(HERDR_ACCESS_RECOVERY)
             raise ValueError('Could not verify the live reporting Cook')
+        if args.source_tree is not None and Path.cwd().resolve() != Path(run['worktree']):
+            raise ValueError('Submit the review tree from its assigned Cook worktree')
         ensure_reports(conn)
         report = conn.execute('''SELECT id FROM cook_reports WHERE run_id=? AND
             outcome=? AND validation=? AND review_url=?''', (run['id'], *fields)).fetchone()
         if report:
             report_id = report['id']
+            if args.source_tree is not None and submitted_tree(conn, report_id) != args.source_tree:
+                raise ValueError('This report has different version evidence. Save a distinct outcome or validation for the new snapshot.')
         else:
+            if args.source_tree is not None:
+                from ltc_review import verify_source
+
+                verify_source(conn, run, args.source_tree)
             if conn.execute('SELECT count(*) FROM cook_reports WHERE run_id=?', (run['id'],)).fetchone()[0] >= 20:
                 raise ValueError('This run already has 20 distinct reports')
             report_id = conn.execute('INSERT INTO cook_reports(run_id,outcome,validation,review_url) VALUES (?,?,?,?)',
                                      (run['id'], *fields)).lastrowid
+            if args.source_tree is not None:
+                bind_source(conn, report_id, args.source_tree)
         conn.commit()
         result = {'report_id': report_id, 'run_id': run['id'], 'task_id': run['task_id'], 'saved': True}
+        if args.source_tree is not None:
+            result['source_tree'] = args.source_tree
         if args.notify:
             result['notified'] = False
         print(json.dumps(result))

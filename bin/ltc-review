@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Read or run independent review for a saved Cook report in the bound Chef's project."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+from ltc_review import ROOT, review
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('project')
+    parser.add_argument('report_id', type=int)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--status', '--status-only', action='store_true')
+    actions.add_argument('--retry', action='store_true')
+    args = parser.parse_args()
+    if not 0 < args.report_id < 2**63:
+        parser.error('REPORT_ID must be a positive SQLite integer')
+    db = Path(os.environ.get('LTC_DB', ROOT / '.letthemcook/registry.sqlite3')).expanduser().resolve()
+    print(json.dumps(review(db, args.project, args.report_id, status=args.status, retry=args.retry)))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        sys.exit(f'ltc-review: {error}')

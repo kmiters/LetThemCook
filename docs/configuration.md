@@ -108,6 +108,22 @@ Update the assigned LetThemCook installation. Project registration, local instru
 - Allow active Cooks to reach a safe handoff. If an active Cook needs the rules before that point, the Chef can relay the current installed rules through a verified run. For finished Cooks that need more work, use the normal [guarded resume](operations.md#resume-a-cook). Reconcile any in-flight launch through its existing recovery flow before starting a successor.
 - Prompt hashes include the installed rules. Historical receipts and immutable pilot enrollments retain their original hashes. A historical short-v1 enrollment whose hash differs will refuse short-v1 recovery. Once the prior run is verified finished, the Chef can use `ltc-resume RUN_ID --baseline-prompts` with its recorded profile to continue the same task in its worktree. A combined rollback and profile switch still requires the original paired baseline hash. A mismatch leaves that guarded option blocked. Existing pilot arms must keep their historical definitions.
 
+## Independent reviewer policy
+
+New and existing projects default to `off`. The registry operator can configure one project at a time using the assigned `LTC_DB`.
+
+```sh
+bin/ltc-db project review my-app
+bin/ltc-db project review my-app --mode advisory --harness codex --profile routine
+bin/ltc-db project review my-app --harness claude --profile complex
+bin/ltc-db project review my-app --mode required
+bin/ltc-db project review my-app --mode off
+```
+
+`advisory` allows the Chef to present the result with a review failure disclosed. `required` requires a completed review of the exact report and tree before the Chef asks for acceptance or records managed authorization. In both modes the Chef presents the findings and the user decides acceptance.
+
+The independent reviewer supports `codex` and `claude` independently of the implementation Cook's harness. It uses the selected profile's model and reasoning effort from the installation's `config.json`, configured in the flat fields for Codex and the `claude` object for Claude Code. The defaults are `claude` and `routine`. Older review settings and attempts retain their Claude attribution. Use a provider approved to receive that project's diff and report text. An unavailable CLI, provider or restricted mode is reported as a review failure. [Independent Cook review](operations.md#independent-cook-review)
+
 ## Optional agent shortcuts
 
 In ordinary CLI sessions with the supplied skills installed, Codex accepts `$tasks` and `$whatsup`, also available in its `/skills` picker. Claude Code accepts `/orders` and `/whatsup`. Claude reserves `/tasks` for its own session work. The supplied command helpers accept an optional registered project name. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills) · [Claude Code skills](https://code.claude.com/docs/en/skills) · [Claude Code commands](https://code.claude.com/docs/en/commands)
