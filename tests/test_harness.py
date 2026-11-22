@@ -32,7 +32,8 @@ class HarnessTest(unittest.TestCase):
             (self.commands / tool).symlink_to(shutil.which(tool))
         (self.commands / 'python3').symlink_to(sys.executable)
         self.env = dict(os.environ, PATH=str(self.commands), LTC_DB=str(self.root / 'registry.sqlite'),
-                        HC_TERMINAL_ID='chef', HC_SESSION='isolated', TEST_ROOT=str(self.root))
+                        HC_TERMINAL_ID='chef', HC_SESSION='isolated', TEST_ROOT=str(self.root),
+                        LTC_USAGE_PROVENANCE='0')
         self.env.pop('HC_SOCKET', None)
         self.env['CLAUDE_CONFIG_DIR'] = str(self.root / 'claude-data')
         for harness in ('codex', 'pi', 'claude'):

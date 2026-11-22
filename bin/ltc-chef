@@ -12,7 +12,9 @@ import subprocess
 import sys
 import time
 
+from ltc_harness import toml_value
 from ltc_prompt import short_instructions
+from ltc_usage_provenance import codex_options, enabled as usage_provenance_enabled, hook_groups
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,27 +23,20 @@ def run(argv):
     return subprocess.run(argv, text=True, capture_output=True, check=True).stdout
 
 
-def toml_value(value):
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, bool):
-        return 'true' if value else 'false'
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, list):
-        return '[' + ','.join(toml_value(item) for item in value) + ']'
-    if isinstance(value, dict):
-        return '{' + ','.join(f'{key}={toml_value(item)}' for key, item in value.items()) + '}'
-    raise TypeError(f'Unsupported TOML hook value: {type(value).__name__}')
-
-
 def chef_hook_command(project, db, root, event):
     helper = ROOT / 'bin' / 'ltc_chef_hooks.py'
     return shlex.join([sys.executable, str(helper), event, '--db', str(db),
                        '--project', project, '--root', str(root)])
 
 
-def codex_hook_overrides(project, db, root):
+def merge_hooks(hooks, extra, *, prepend=False):
+    for event, groups in extra.items():
+        existing = hooks.get(event, [])
+        hooks[event] = groups + existing if prepend else existing + groups
+    return hooks
+
+
+def codex_hook_overrides(project, db, root, extra=None):
     start = {'matcher': '^(startup|resume)$', 'hooks': [{
         'type': 'command', 'command': chef_hook_command(project, db, root, 'session-start'),
         'timeout': 5, 'additionalContextLimit': 1200,
@@ -50,11 +45,12 @@ def codex_hook_overrides(project, db, root):
         'type': 'command', 'command': chef_hook_command(project, db, root, 'post-tool-use'),
         'async': True, 'timeout': 5,
     }]}
-    return [('-c', 'hooks.SessionStart=' + toml_value([start])),
-            ('-c', 'hooks.PostToolUse=' + toml_value([completion]))]
+    # Codex hook trust is positional. Keep the Usage hook at the same index as on a Cook.
+    return codex_options(merge_hooks({'SessionStart': [start], 'PostToolUse': [completion]},
+                                    extra or {}, prepend=True))
 
 
-def claude_session_settings(project, db, root, use_native_display):
+def claude_session_settings(project, db, root, use_native_display, extra=None):
     hooks = {
         'SessionStart': [{
             'matcher': 'startup|resume',
@@ -69,7 +65,7 @@ def claude_session_settings(project, db, root, use_native_display):
                        'async': True, 'timeout': 5}],
         }],
     }
-    settings = {'hooks': hooks}
+    settings = {'hooks': merge_hooks(hooks, extra or {})}
     if not use_native_display:
         settings.update(tui='fullscreen', viewMode='focus')
     return json.dumps(settings, separators=(',', ':'))
@@ -168,13 +164,18 @@ def main():
                 db = Path(args.db).expanduser().resolve()
                 server = {'command': sys.executable, 'args': [
                     '-I', '-B', '-u', str(ROOT / 'bin/ltc_chef_tools.py'), harness, str(db), project['name'], str(path)]}
+                evidence_hooks = {}
+                if usage_provenance_enabled(harness):
+                    evidence_hooks = hook_groups(db, harness)
+                if os.environ.get('LTC_USAGE_PROVENANCE') == '0':
+                    server['env'] = {'LTC_USAGE_PROVENANCE': '0'}
                 if harness == 'claude':
                     executable = shutil.which('claude')
                     if not executable:
                         raise ValueError('Claude Code executable was not found on PATH')
                     prompt += '\nRead applicable AGENTS.md and CLAUDE.md files in the assigned checkout.'
                     settings = claude_session_settings(project['name'], db, path,
-                                                       args.use_claude_display_settings)
+                                                       args.use_claude_display_settings, evidence_hooks)
                     argv = [executable, '--settings', settings, '--tools', 'Read,Grep,Glob',
                             '--no-chrome', '--disable-slash-commands', '--strict-mcp-config',
                             '--mcp-config', json.dumps({'mcpServers': {'ltc_chef': server}}),
@@ -198,8 +199,7 @@ def main():
                     argv.extend(['--enable', 'code_mode_host'])
                     if not args.use_codex_display_settings:
                         argv += ['-c', 'tui.fullscreen_transcript=true', '-c', 'tui.collapse_turn_details=true']
-                    for option in codex_hook_overrides(project['name'], db, path):
-                        argv.extend(option)
+                    argv.extend(codex_hook_overrides(project['name'], db, path, evidence_hooks))
                     argv += ['--', prompt]
                 else:
                     raise ValueError('Unknown project Chef harness')

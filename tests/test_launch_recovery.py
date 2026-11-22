@@ -1,9 +1,16 @@
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -11,6 +18,8 @@ import unittest
 from chef_fixture import bind_chef
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
+USAGE_BIN = Path(os.environ.get('LTC_TEST_USAGE_BIN', BIN)).resolve()
+HAS_USAGE = (USAGE_BIN / 'ltc_usage_attribution.py').is_file()
 
 
 class LaunchRecoveryTest(unittest.TestCase):
@@ -31,6 +40,7 @@ class LaunchRecoveryTest(unittest.TestCase):
                         HC_TERMINAL_ID='chef', HC_SESSION='launch-recovery-fixture', LTC_DB=str(self.db),
                         FIXTURE=str(self.root), REAL_GIT=self.git)
         self.env.pop('HC_SOCKET', None)
+        self.env.pop('LTC_USAGE_PROVENANCE', None)
         (self.root / 'codex').symlink_to('/usr/bin/false')
         self.script('git', """import os, signal, sqlite3, subprocess, sys
 argv = [os.environ['REAL_GIT'], *sys.argv[1:]]
@@ -52,7 +62,7 @@ os.execv(argv[0], argv)
 from pathlib import Path
 root = Path(os.environ['FIXTURE'])
 cmd, *args = sys.argv[1:]
-if cmd == 'get' and args == ['chef']:
+if cmd == 'get' and args == [os.environ.get('HC_TERMINAL_ID')] and args[0].startswith('chef'):
     print(os.environ['TEST_CHEF'])
 elif cmd == 'get':
     if mode := os.environ.get('HC_GET_FAULT'):
@@ -75,6 +85,7 @@ elif cmd == 'ls':
 else:
     assert cmd == 'run', args
     flags = args[:args.index('--')]
+    (root / 'launch-argv').write_text(json.dumps(args[args.index('--') + 1:]))
     labels = dict(flags[i+1].split('=', 1) for i, value in enumerate(flags) if value == '--label')
     run = labels['ltc.run']
     (root / (run + '.called')).touch(exist_ok=False)
@@ -177,6 +188,271 @@ else:
         self.assertEqual(self.sql('SELECT resumed_from FROM cook_runs ORDER BY id'), [(None,), (1,)])
         self.assertEqual(uncommitted.read_text(), 'preserve during resume')
         self.assertTrue((self.root / '2.called').exists())
+
+    def usage_env(self):
+        return dict(PYTHONPATH=str(USAGE_BIN),
+                    CODEX_HOME=str(self.root / 'codex-data'),
+                    CLAUDE_CONFIG_DIR=str(self.root / 'claude-data'))
+
+    def usage_hooks(self, harness):
+        argv = json.loads((self.root / 'launch-argv').read_text())
+        if harness == 'claude':
+            hooks = json.loads(argv[argv.index('--settings') + 1])['hooks']
+            return {event: [hook['command'] for group in groups for hook in group['hooks']]
+                    for event, groups in hooks.items()}
+        result = {}
+        for arg in argv:
+            if arg.startswith('hooks.'):
+                event, _, config = arg[6:].partition('=')
+                # Inline TOML uses JSON string literals for the hook commands.
+                matches = re.findall(r'\bcommand=("(?:[^"\\]|\\.)*")', config)
+                result[event] = list(map(json.loads, matches))
+        return result
+
+    def usage_event(self, hooks, run, event, session, path, **fields):
+        command = next(command for command in hooks[event] if 'ltc_usage_provenance.py' in command)
+        root = run['worktree']
+        data = dict(hook_event_name=event, session_id=session, transcript_path=str(path), cwd=root, **fields)
+        result = subprocess.run(shlex.split(command), input=json.dumps(data), text=True,
+                                capture_output=True, cwd=root, timeout=10,
+                                env=self.env | self.usage_env() | {'HC_TERMINAL_ID': run['herdr']['address']})
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+
+    def usage_copy(self):
+        # Exercise additive migration on a copy of the fixture's existing registry.
+        snapshot = self.root / 'before-usage.sqlite'
+        with closing(sqlite3.connect(self.db)) as source, closing(sqlite3.connect(snapshot)) as copy:
+            source.backup(copy)
+        original = self.db
+        self.db = snapshot
+        self.env['LTC_DB'] = str(snapshot)
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name LIKE 'usage_%'"), [])
+        return original
+
+    @staticmethod
+    def append_rows(path, *rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('a') as out:
+            for row in rows:
+                out.write(json.dumps(row) + '\n')
+
+    def close_for_resume(self, run):
+        path = self.root / (run['herdr']['address'] + '.terminal')
+        data = json.loads(path.read_text())
+        path.write_text(json.dumps({**data, 'state': 'finished'}))
+
+    def usage_totals(self):
+        result = subprocess.run([sys.executable, '-c', """
+import json, sys
+from ltc_usage import UsageIndex
+print(json.dumps(UsageIndex(ttl=0, attribution_db=sys.argv[1]).snapshot()))
+""", str(self.db)], text=True, capture_output=True, check=True, timeout=10,
+                                cwd=self.root, env=self.env | self.usage_env())
+        self.assertNotIn('synthetic-private-content', result.stdout)
+        data = json.loads(result.stdout)
+        grouped = defaultdict(Counter)
+        components = ('fresh', 'read', 'write', 'output', 'reasoning')
+        for row in data['attribution']['rows']:
+            grouped[row['day'], row['harness'], row['model']].update({key: row[key] for key in components})
+        self.assertEqual(
+            grouped, {(r['day'], r['harness'], r['model']): Counter({k: r[k] for k in components})
+                      for r in data['rows']})
+        return data['attribution']['rows']
+
+    @unittest.skipUnless(HAS_USAGE, 'requires the #97 adapter and UsageIndex')
+    def test_usage_codex_start_parallel_replay_fork_and_recovery(self):
+        self.assertEqual(self.command('ltc-db', 'task', 'add', 'app', 'Second task').returncode, 0)
+        original = self.usage_copy()
+        code, run = self.cook('1', **self.usage_env())
+        self.assertEqual(code, 0, run)
+        hooks = self.usage_hooks('codex')
+        root = self.root / 'codex-data' / 'sessions'
+        path = root / 'rollout-test-thread-one.jsonl'
+        sid = 'thread-one'
+        self.append_rows(path, {'type': 'session_meta', 'payload': {'id': sid}})
+        self.usage_event(hooks, run, 'SessionStart', sid, path, source='startup')
+        self.usage_event(hooks, run, 'SessionStart', sid, path, source='startup')
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_provenance_v1'), [(1,)])
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name='usage_attribution_v1'"), [])
+
+        def counter(thread, turn, response, stamp):
+            return {'type': 'token_usage_record', 'timestamp': stamp.isoformat(), 'payload': {
+                'thread_id': thread, 'response_id': response, 'turn_id': turn, 'model': 'gpt-6.2-sol',
+                'usage': {'input_tokens': 6, 'cached_input_tokens': 1, 'output_tokens': 3},
+                'fixture': 'synthetic-private-content'}}
+
+        now = datetime.now(timezone.utc)
+        parent = counter(sid, 'turn-one', 'response-one', now)
+        other = counter(sid, 'turn-separate', 'response-separate', now + timedelta(seconds=1))
+        no_owner = counter(sid, 'turn-one', 'missing-owner', now + timedelta(seconds=2))
+        del no_owner['payload']['thread_id']
+        self.append_rows(path, parent, other, no_owner)
+        with ThreadPoolExecutor(max_workers=4) as threads:
+            list(threads.map(lambda _: self.usage_event(hooks, run, 'Stop', sid, path, turn_id='turn-one'),
+                             range(4)))
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1'), [(1,)])
+        self.usage_event(hooks, run, 'Stop', sid, path)  # Missing native turn ID.
+        self.usage_event(hooks, run, 'Stop', sid, path, turn_id='turn-separate', agent_id='subagent')
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1'), [(1,)])
+
+        child = 'thread-fork'
+        fork = root / 'rollout-test-thread-fork.jsonl'
+        self.append_rows(fork, {'type': 'session_meta', 'payload': {'id': child, 'forked_from_id': sid}}, parent)
+        self.usage_event(hooks, run, 'SessionEnd', sid, path)
+        self.usage_event(hooks, run, 'SessionStart', child, fork, source='fork')
+        fresh = counter(child, 'turn-fork', 'response-fork', datetime.now(timezone.utc))
+        self.append_rows(fork, fresh)
+        self.usage_event(hooks, run, 'Stop', child, fork, turn_id='turn-one')
+        self.usage_event(hooks, run, 'Stop', child, fork, turn_id='turn-fork')
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1'), [(2,)])
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_provenance_v1 WHERE predecessor IS NOT NULL'), [(1,)])
+
+        code, parallel = self.cook('2', **self.usage_env())
+        self.assertEqual(code, 0, parallel)
+        parallel_hooks = self.usage_hooks('codex')
+        unrelated = 'thread-unrelated'
+        other_path = root / 'rollout-test-thread-unrelated.jsonl'
+        self.append_rows(other_path, {'type': 'session_meta', 'payload': {'id': unrelated}})
+        self.usage_event(parallel_hooks, parallel, 'SessionStart', unrelated, other_path, source='startup')
+        self.usage_event(hooks, run, 'Stop', unrelated, other_path, turn_id='turn-one')
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1'), [(2,)])
+
+        self.close_for_resume(run)
+        recovered = self.command('ltc-resume', str(run['run_id']), env=self.env | self.usage_env())
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        successor = json.loads(recovered.stdout)
+        restarted = 'thread-restarted'
+        restarted_path = root / 'rollout-test-thread-restarted.jsonl'
+        restarted_hooks = self.usage_hooks('codex')
+        self.assertEqual(restarted_hooks, hooks)  # Restart does not change the native hook trust hash.
+        self.append_rows(restarted_path, {'type': 'session_meta', 'payload': {'id': restarted}})
+        self.usage_event(restarted_hooks, successor, 'SessionStart', restarted, restarted_path, source='startup')
+        self.append_rows(restarted_path, counter(restarted, 'turn-new', 'response-new', datetime.now(timezone.utc)))
+        self.usage_event(restarted_hooks, successor, 'Stop', restarted, restarted_path, turn_id='turn-new')
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1 WHERE predecessor IS NOT NULL'), [(2,)])
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM tasks'), [(2,)])
+        with closing(sqlite3.connect(original)) as old:
+            self.assertEqual(old.execute("SELECT name FROM sqlite_master WHERE name LIKE 'usage_%'").fetchall(), [])
+        rows = self.usage_totals()
+        self.assertEqual(sum(row['observations'] for row in rows if row['project_id'] == 1), 3)
+        self.assertEqual(sum(row['observations'] for row in rows if row['project_id'] is None), 2)
+        self.assertNotIn(b'synthetic-private-content', self.db.read_bytes())
+
+    @unittest.skipUnless(HAS_USAGE, 'requires the #97 adapter and UsageIndex')
+    def test_usage_claude_native_resume_and_unproven_observations(self):
+        self.script('claude', 'pass\n')
+        code, run = self.cook('1', '--harness', 'claude', **self.usage_env())
+        self.assertEqual(code, 0, run)
+        hooks = self.usage_hooks('claude')
+        session = run['claude_session_id']
+        transcript = self.root / 'claude-data' / 'projects' / 'worktree' / (session + '.jsonl')
+        root = run['worktree']
+        self.append_rows(transcript, {'type': 'user', 'sessionId': session, 'cwd': root,
+                                      'message': 'synthetic-private-content'})
+        self.usage_event(hooks, run, 'SessionStart', session, transcript, source='startup')
+
+        def response(message, tool, stamp):
+            return dict(type='assistant', sessionId=session, timestamp=stamp.isoformat(),
+                        requestId='request-' + message, message=dict(
+                            id=message, model='claude-opus-5-5', usage={'input_tokens': 7, 'output_tokens': 2},
+                            content=[{'type': 'tool_use', 'id': tool, 'input': 'synthetic-private-content'}]))
+
+        first = response('message-first', 'tool-one', datetime.now(timezone.utc))
+        self.usage_event(hooks, run, 'PostToolUse', session, transcript, tool_use_id='tool-one')
+        self.usage_event(hooks, run, 'PostToolUse', session, transcript, tool_use_id='tool-one')
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_provenance_pending_v1'), [(1,)])
+        self.append_rows(transcript, first, first)
+        self.usage_event(hooks, run, 'Stop', session, transcript)
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_provenance_pending_v1'), [(0,)])
+        self.close_for_resume(run)
+        resumed = self.command('ltc-resume', str(run['run_id']), env=self.env | self.usage_env())
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        successor = json.loads(resumed.stdout)
+        self.assertEqual(successor['claude_session_id'], session)
+        hooks = self.usage_hooks('claude')
+        self.usage_event(hooks, successor, 'SessionStart', session, transcript, source='resume')
+        self.usage_event(hooks, successor, 'PostToolUse', session, transcript, tool_use_id='tool-one')
+        now = datetime.now(timezone.utc)
+        self.append_rows(transcript, response('message-new', 'tool-new', now),
+                         response('message-shared', 'tool-foreign', now + timedelta(seconds=1)),
+                         response('message-moved', 'tool-moved', now + timedelta(seconds=2)),
+                         response('message-moved', 'tool-moved', now + timedelta(seconds=3)))
+        self.usage_event(hooks, successor, 'PostToolUseFailure', session, transcript, tool_use_id='tool-new')
+        self.usage_event(hooks, successor, 'PostToolUse', session, transcript, tool_use_id='tool-moved')
+        self.usage_event(hooks, successor, 'PostToolUse', session, transcript)
+        self.usage_event(hooks, successor, 'SessionEnd', session, transcript)
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1'), [(2,)])
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_provenance_pending_v1'), [(0,)])
+        self.assertEqual(self.sql('SELECT count(*) FROM usage_attribution_v1 WHERE predecessor IS NOT NULL'), [(1,)])
+        self.assertEqual(self.sql('SELECT COUNT(DISTINCT session), COUNT(DISTINCT generation) FROM usage_attribution_v1'),
+                         [(1, 2)])
+        rows = self.usage_totals()
+        self.assertEqual(sum(row['observations'] for row in rows if row['project_id'] == 1), 2)
+        self.assertEqual(sum(row['observations'] for row in rows if row['project_id'] is None), 2)
+
+    @unittest.skipUnless(HAS_USAGE, 'requires the #97 adapter and UsageIndex')
+    def test_usage_can_be_disabled_for_a_new_cook(self):
+        code, run = self.cook('1', **(self.usage_env() | {'LTC_USAGE_PROVENANCE': '0'}))
+        self.assertEqual(code, 0, run)
+        self.assertEqual(self.usage_hooks('codex'), {})
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name LIKE 'usage_%'"), [])
+
+    @unittest.skipUnless(HAS_USAGE, 'requires the #97 adapter and UsageIndex')
+    def test_usage_chef_conflicting_project_receipts_leave_one_unassigned_observation(self):
+        other = self.root / 'other'
+        other.mkdir()
+        subprocess.run([self.git, 'init', '-q', other], check=True)
+        self.assertEqual(self.command('ltc-db', 'project', 'add', 'other', str(other),
+                                      '--space', 'other-space').returncode, 0)
+        self.script('herdr-app', """import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ['ls']:
+    print(json.dumps({'spaces': [{'id': 'sp'}, {'id': 'other-space'}]}))
+else:
+    Path(os.environ['FIXTURE'], 'launch-argv').write_text(sys.argv[sys.argv.index('--argv') + 1])
+    print('{}')
+""")
+        session = 'thread-shared'
+        path = self.root / 'codex-data' / 'sessions' / 'rollout-usage-thread-shared.jsonl'
+        self.append_rows(path, {'type': 'session_meta', 'payload': {'id': session}})
+        bindings = []
+        for project, checkout, space, address in (
+                ('app', self.project, 'sp', 'chef'), ('other', other, 'other-space', 'chef-other')):
+            self.env['HC_TERMINAL_ID'] = address
+            bind_chef(self.env, space)
+            terminal = json.loads(self.env['TEST_CHEF'])
+            self.env['TEST_CHEF'] = json.dumps({**terminal, 'identity': 'fixture-' + address, 'created_ms': 1})
+            launched = self.command('ltc-chef', project, env=self.env | self.usage_env())
+            self.assertEqual(launched.returncode, 0, launched.stderr)
+            self.assertEqual(json.loads(launched.stdout)[0]['status'], 'started')
+            hooks = self.usage_hooks('codex')
+            self.assertEqual(len(hooks['SessionStart']), 2)
+            if bindings:
+                for event in ('SessionStart', 'Stop', 'SessionEnd'):
+                    self.assertEqual(hooks[event][0], bindings[0][1][event][0])
+            run = {'worktree': str(checkout), 'herdr': {'address': address}}
+            self.usage_event(hooks, run, 'SessionStart', session, path, source='startup')
+            bindings.append((run, hooks, self.env['TEST_CHEF']))
+
+        self.append_rows(path, {'type': 'token_usage_record', 'timestamp': datetime.now(timezone.utc).isoformat(),
+                                'payload': {'thread_id': session, 'turn_id': 'turn-shared',
+                                            'response_id': 'response-shared', 'usage': {
+                                                'input_tokens': 6, 'output_tokens': 3}}})
+        for run, hooks, terminal in bindings:
+            self.env['TEST_CHEF'] = terminal
+            self.usage_event(hooks, run, 'Stop', session, path, turn_id='turn-shared')
+
+        self.assertEqual(self.sql('SELECT DISTINCT project_id FROM usage_attribution_v1 ORDER BY project_id'),
+                         [(1,), (2,)])
+        rows = self.usage_totals()
+        self.assertEqual([(row['project_id'], row['reason'], row['observations']) for row in rows],
+                         [(None, 'conflicting_evidence', 1)])
+        disabled = self.command('ltc-chef', 'other',
+                                env=self.env | self.usage_env() | {'LTC_USAGE_PROVENANCE': '0'})
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        argv = json.loads((self.root / 'launch-argv').read_text())
+        self.assertFalse(any('ltc_usage_provenance.py' in arg for arg in argv))
+        self.assertIn('LTC_USAGE_PROVENANCE="0"', ' '.join(argv))
 
     def test_git_failure_before_add_safe_replay_and_foreign_path_blocked(self):
         self.assertEqual(self.cook(GIT_FAULT='before')[1]['error'], 'git_outcome_unknown')

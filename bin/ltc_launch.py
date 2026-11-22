@@ -14,6 +14,7 @@ import time
 
 from ltc_pilot_evidence import record_acknowledgment
 from ltc_status import terminal_env
+from ltc_usage_provenance import cook_command, enabled as usage_provenance_enabled
 from ltc_workspace import member_for_task, member_label_matches
 from ltc_worktree import (ORIGIN_MARKER, directory_identity, exclude_runtime, git, git_dir, path_is_absent,
                           project_identity, record_creation, registered_worktrees)
@@ -328,6 +329,9 @@ class Launch:
             self.conn.execute("""UPDATE pilot_launch_receipts SET dispatch_requested_at=
                 strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE run_id=?""", (self.id,))
             self.conn.commit()
+        if usage_provenance_enabled(self.run['harness']):
+            db = self.conn.execute('PRAGMA database_list').fetchone()[2]
+            command = cook_command(db, self.run['harness'], command)
         self.save(stage='terminal_requested', terminal_intent_at=time.time())
         try:
             terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
