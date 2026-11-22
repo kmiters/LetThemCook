@@ -6,6 +6,7 @@ import json
 import secrets
 import shutil
 import socket
+import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
@@ -25,11 +26,12 @@ REQUEST_HEADERS = ('Accept', 'Accept-Encoding', 'Range')
 class PreviewGate(ThreadingHTTPServer):
     """Only the owned Serve route knows the upstream path prefix."""
 
-    def __init__(self, origin, reviewers, preview_port, *, interactive=None):
+    def __init__(self, origin, reviewers, preview_port, *, interactive=None, board=None):
         self.origin = origin
         self.authority = origin.split('://', 1)[1]
         self.reviewers = frozenset(reviewers)
         self.preview_port = preview_port
+        self.board = board
         self.forms = frozenset((interactive or {}).get('form_paths', []))
         self.streams = (interactive or {}).get('websocket_paths', {})
         self.tokens = {login: secrets.token_urlsafe(24) for login in reviewers} if self.forms else {}
@@ -49,7 +51,7 @@ class PreviewGate(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         with self.lock:
-            if self.closing or (self.interactive and len(self.clients) >= 24):
+            if self.closing or ((self.interactive or self.board) and len(self.clients) >= 24):
                 self.shutdown_request(request)
                 return
             self.clients.add(request)
@@ -262,16 +264,30 @@ class PreviewRequest(BaseHTTPRequestHandler):
         headers = {field: self.single(field) for field in REQUEST_HEADERS if self.single(field) is not None}
         if body is not None:
             headers.update({'Content-Type': FORM_TYPE, 'Origin': server.origin})
-        # Preserve the reviewed authority for local frameworks with Host validation.
-        headers['Host'] = server.authority
+        # The board accepts only the canonical loopback authority of its owned backend.
+        board = server.board
+        headers['Host'] = f'{HOST}:{board.port}' if board else server.authority
+        if board and path.partition('?')[0] in ('/health', PROBE_PATH):
+            self.reject(404, verified=True)
+            return
         with closing(HTTPConnection(HOST, server.preview_port, timeout=CHECK_TIMEOUT)) as upstream:
             try:
+                if board:
+                    board.verify_registry()
+                    upstream.connect()
+                    board.verify_listener()
                 upstream.request(self.command, path, body=body, headers=headers)
                 response = upstream.getresponse()
-            except (OSError, HTTPException, ValueError):
+            except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
                 self.reject(502, verified=True)
                 return
             with response:
+                if board:
+                    try:
+                        board.verify_registry()
+                    except ValueError:
+                        self.reject(502, verified=True)
+                        return
                 if server.interactive and 300 <= response.status < 400:
                     location = response.getheader('Location')
                     if location and not self.same_origin_redirect(location):

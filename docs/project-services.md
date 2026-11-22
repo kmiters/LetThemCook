@@ -141,6 +141,49 @@ The manager relies on the daemon's foreground listener conflict checks to
 reject concurrent route claims. The manager's host-side probe cannot verify
 the full audience policy.
 
+## Registry board over Tailnet
+
+The manager can serve a read-only board for one explicit registry. The index,
+project list and ticket details include **all projects in that registry**. Use
+this only when every listed reviewer may read the entire registry. Establish
+Tailnet access rules for the chosen port and intended reviewers before queuing.
+
+Use a dedicated, unused loopback port and different Tailnet ports. The manager
+does not adopt an existing `ltc-tasks` listener. Choosing a different local port
+keeps the existing local board available. This example explicitly permits HTTP
+over the Tailnet tunnel. Include a distinct `https_port` to prefer HTTPS.
+
+```json
+{
+  "port": 22098,
+  "tailnet": "approved-tailnet",
+  "http_port": 23106,
+  "reviewer_logins": ["reviewer@example.com"]
+}
+```
+
+```sh
+bin/ltc-services --db "$registry" board --profile board-tailnet.json
+bin/ltc-services --db "$registry" status
+bin/ltc-services --db "$registry" stop board
+```
+
+Run the existing service manager for the same registry, either in the foreground
+or through its installed user LaunchAgent. The `board` command queues desired
+state. It does not install or restart the manager. The manager verifies the
+registry's identity, owned loopback process and health response before starting
+Serve. It restores the board and its private foreground route after restart.
+The route requires the exact MagicDNS authority and an authenticated, listed
+Tailnet login. It forwards GET and HEAD to the loopback Host expected by the
+board and keeps the local health endpoint private. An occupied port, changed
+registry, or missing or unverified Tailnet leaves the Tailnet URL unpublished.
+A deliberate registry replacement requires re-queuing after verifying the new
+registry. Use `--retry` to reset the retry budget after resolving a failure.
+
+Check the URL in `status` from an approved second device and confirm that an
+unapproved account is denied. Stopping the board withdraws only its managed
+route and process. The existing local board remains available on its port.
+
 ## Login and recovery
 
 On macOS, normal root setup and project onboarding from the stable LetThemCook

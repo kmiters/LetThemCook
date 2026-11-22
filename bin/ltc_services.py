@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from ltc_launch import task_lock
 from ltc_registry import review_url
+from ltc_service_board import BoardBackend, registry_identity
 from ltc_service_http import PreviewGate, gate_probe
 from ltc_service_interactive import validate_interactive
 from ltc_service_runtime import (
@@ -72,6 +73,45 @@ def tailnet_ports(settings):
     return [settings[transport] for transport in ('https_port', 'http_port') if transport in settings]
 
 
+def endpoint_settings(data):
+    port = data.get('port')
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise ValueError('Service endpoint port must be between 1024 and 65535')
+    seconds = data.setdefault('startup_seconds', 10)
+    if type(seconds) is not int or not 1 <= seconds <= 60:
+        raise ValueError('startup_seconds must be an integer from 1 to 60')
+
+
+def tailnet_settings(data, *, board=False):
+    label = 'A board' if board else 'A visual preview'
+    if not isinstance(data.get('tailnet'), str) or not data['tailnet'].strip():
+        raise ValueError(f'{label} requires the approved Tailscale tailnet name')
+    ports = tailnet_ports(data)
+    if (not ports or not all(type(value) is int and 1024 <= value <= 65535 and value != data['port']
+                             for value in ports)):
+        raise ValueError(f'{label} requires dedicated Tailnet ports distinct from the loopback port')
+    if len(set(ports)) != len(ports):
+        raise ValueError('HTTP and HTTPS need different Tailnet ports')
+    if board or {'http_port', 'reviewer_logins', 'interactive'} & data.keys():
+        reviewers = data.get('reviewer_logins')
+        if (not isinstance(reviewers, list) or not reviewers
+                or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._%+!&'=/-]+@[A-Za-z0-9.-]+", value)
+                       for value in reviewers)
+                or len(set(reviewers)) != len(reviewers)):
+            raise ValueError('Provide explicit, unique Tailscale reviewer_logins')
+
+
+def board_spec(db, path):
+    data = json.loads(path.read_text())
+    supported = {'port', 'tailnet', 'https_port', 'http_port', 'reviewer_logins', 'startup_seconds'}
+    if not isinstance(data, dict) or set(data) - supported:
+        raise ValueError('Invalid board profile keys')
+    endpoint_settings(data)
+    tailnet_settings(data, board=True)
+    return {'kind': 'board', 'project': None, 'path': str(db),
+            'identity': registry_identity(db), 'profile': data}
+
+
 def profile(path, *, preview):
     data = json.loads(path.read_text())
     supported = {'argv', 'port', 'health', 'fonts', 'startup_seconds',
@@ -83,12 +123,7 @@ def profile(path, *, preview):
         raise ValueError('Service profile needs a nonempty argv array')
     if not any('{port}' in arg for arg in argv):
         raise ValueError('Service command must take the assigned {port}')
-    port = data.get('port')
-    if type(port) is not int or not 1024 <= port <= 65535:
-        raise ValueError('Service endpoint port must be between 1024 and 65535')
-    seconds = data.setdefault('startup_seconds', 10)
-    if type(seconds) is not int or not 1 <= seconds <= 60:
-        raise ValueError('startup_seconds must be an integer from 1 to 60')
+    endpoint_settings(data)
     fonts = data.setdefault('fonts', [])
     health = data.setdefault('health', '/')
     if not isinstance(fonts, list):
@@ -98,21 +133,7 @@ def profile(path, *, preview):
                 or urlsplit(url).fragment or any(ord(char) < 33 or ord(char) > 126 for char in url)):
             raise ValueError('Health and font checks need local URL paths')
     if preview:
-        if not isinstance(data.get('tailnet'), str) or not data['tailnet'].strip():
-            raise ValueError('A visual preview requires the approved Tailscale tailnet name')
-        ports = tailnet_ports(data)
-        if (not ports or not all(type(value) is int and 1024 <= value <= 65535 and value != port
-                                 for value in ports)):
-            raise ValueError('Preview requires dedicated Tailnet ports distinct from the loopback port')
-        if len(set(ports)) != len(ports):
-            raise ValueError('HTTP and HTTPS need different Tailnet ports')
-        reviewers = data.get('reviewer_logins')
-        if 'http_port' in data or 'reviewer_logins' in data or 'interactive' in data:
-            if (not isinstance(reviewers, list) or not reviewers
-                    or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._%+!&'=/-]+@[A-Za-z0-9.-]+", value)
-                           for value in reviewers)
-                    or len(set(reviewers)) != len(reviewers)):
-                raise ValueError('Provide explicit, unique Tailscale reviewer_logins for this preview')
+        tailnet_settings(data)
         if 'interactive' in data:
             validate_interactive(data['interactive'])
             if not data['interactive'].get('allow_http') and 'https_port' not in data:
@@ -263,7 +284,8 @@ def queue(conn, key, spec, *, retry=False):
     conn.execute('BEGIN IMMEDIATE')
     try:
         for row in conn.execute('SELECT key, spec FROM services WHERE enabled=1'):
-            previous = json.loads(row['spec'])['profile']
+            previous_spec = json.loads(row['spec'])
+            previous = previous_spec['profile']
             current = spec['profile']
             if row['key'] == key:
                 if not retry and json.loads(row['spec']) == spec:
@@ -276,6 +298,9 @@ def queue(conn, key, spec, *, retry=False):
                 raise ValueError(f"Local endpoint conflicts with {row['key']}")
             if set(tailnet_ports(current)).intersection(tailnet_ports(previous)):
                 raise ValueError(f"Tailnet port conflicts with {row['key']}")
+            if 'board' in (spec['kind'], previous_spec['kind']) and (
+                    current['port'] in tailnet_ports(previous) or previous['port'] in tailnet_ports(current)):
+                raise ValueError(f"Local and Tailnet ports conflict with {row['key']}")
         conn.execute('''INSERT INTO services (key, spec, generation, enabled) VALUES (?, ?, 1, 1)
             ON CONFLICT(key) DO UPDATE SET spec=excluded.spec, generation=services.generation+1, enabled=1''',
                      (key, json.dumps(spec)))
@@ -465,6 +490,7 @@ class Manager:
 
     def share(self, service, spec):
         settings = spec['profile']
+        is_board = spec.get('kind') == 'board'
         node = tailnet_node(self.tailscale, settings['tailnet'])
         service.https_eligible = node.has_https
         scheme = 'https' if node.has_https and 'https_port' in settings else 'http'
@@ -473,9 +499,11 @@ class Manager:
         port = settings[f'{scheme}_port']
         origin = f'{scheme}://{node.name}:{port}'
         reviewers = settings.get('reviewer_logins')
-        interactive = settings.get('interactive')
+        interactive = None if is_board else settings.get('interactive')
         if scheme == 'http' and interactive and not interactive.get('allow_http'):
             raise ValueError('HTTPS unavailable and interactive HTTP is not authorized for this preview')
+        if is_board and not reviewers:
+            raise ValueError('Tailnet board requires verified reviewer logins')
         if (scheme == 'http' or interactive) and not reviewers:
             raise ValueError('Tailnet HTTP requires verified reviewer logins')
         if reviewers and (not node.native_tunnel or (scheme == 'http' and not node.address)):
@@ -495,16 +523,19 @@ class Manager:
         if service.route is None:
             if list(route_entries(tailnet_config(self.tailscale), port)):
                 raise ValueError(f'Tailscale Serve or Funnel already uses port {port}')
-            if scheme == 'http' and any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
+            if (is_board or scheme == 'http') and any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
                 raise ValueError(f'Local TCP listener already uses Tailnet port {port}')
             if service.route_starts >= RETRIES:
-                raise ValueError('Tailscale Serve retry limit reached; fix the issue and queue the preview again')
+                raise ValueError('Tailscale Serve retry limit reached; fix the issue and queue the service again')
             service.route_starts += 1
             endpoint = service.endpoint
-            target = f'http://{HOST}:{endpoint.port}'
+            local_port = service.backend.port if is_board else endpoint.port
+            target = f'http://{HOST}:{local_port}'
             if reviewers:
                 options = {'interactive': interactive} if interactive else {}
-                service.gate = endpoint = PreviewGate(origin, reviewers, service.endpoint.port, **options)
+                if is_board:
+                    options['board'] = service.backend
+                service.gate = endpoint = PreviewGate(origin, reviewers, local_port, **options)
                 target = endpoint.target
             log = self.runtime / f'{digest(spec)}.serve.log'
             args = [self.tailscale, 'serve', f'--{scheme}={port}', target]
@@ -529,6 +560,48 @@ class Manager:
         service.route_url = f'{origin}/'
         return service.route_url
 
+    def reconcile_board(self, row, service, spec, observation):
+        settings = spec['profile']
+        db = Path(self.source.execute('PRAGMA database_list').fetchone()[2])
+        if str(db) != spec['path'] or registry_identity(db) != spec['identity']:
+            raise ValueError('Board registry identity changed; confirm it and queue the board again')
+        if service.generation != row['generation']:
+            service.close()
+            service.generation = row['generation']
+            service.starts = service.route_starts = 0
+        if service.backend:
+            try:
+                service.backend.probe()
+            except ERRORS:
+                service.close()
+                raise
+        else:
+            if service.starts >= RETRIES:
+                raise ValueError('Board retry limit reached; fix the issue and queue the board again')
+            port = settings['port']
+            if any(number == port for _, _, number in listeners(f'-iTCP:{port}')):
+                raise ValueError(f'Local TCP listener already uses board port {port}')
+            service.starts += 1
+            log = self.runtime / f'{digest(spec)}.board.log'
+            service.backend = BoardBackend.start(spec, port, log, self.lock)
+            deadline = time.monotonic() + settings['startup_seconds']
+            while True:
+                try:
+                    service.backend.probe()
+                    break
+                except ERRORS as error:
+                    if not service.backend.worker.alive() or time.monotonic() >= deadline:
+                        raise ValueError(f'Board failed readiness: {error}; see {log}') from error
+                    time.sleep(0.15)
+        result = {**observation, 'state': 'ready', 'pid': service.backend.worker.process.pid,
+                  'local_url': f'http://{HOST}:{service.backend.port}/'}
+        try:
+            result['url'] = self.share(service, spec)
+        except ERRORS as error:
+            service.close_route()
+            result.update(state='local_only', problem=str(error))
+        return result
+
     def reconcile(self, row, service):
         spec = json.loads(row['spec'])
         is_preview = spec['kind'] == 'preview'
@@ -541,6 +614,8 @@ class Manager:
                                        (row['key'], row['generation']))
             return observation
 
+        if spec['kind'] == 'board':
+            return self.reconcile_board(row, service, spec, observation)
         if is_preview:
             tree, identity = preview_source(self.source, spec['project'], spec['task'], spec['run'])
             if [str(tree), identity] != [spec['path'], spec['identity']]:
