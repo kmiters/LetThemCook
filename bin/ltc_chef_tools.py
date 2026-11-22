@@ -29,6 +29,7 @@ COMMANDS = {
     'status': ('ltc-status', ('@project',), ()),
     'whatsup': ('ltc-whatsup', ('@project',), ('language',)),
     'token_usage': ('ltc-usage', (), ()),
+    'metrics': ('ltc-metrics', ('@project',), ()),
     'task_list': ('ltc-db task list', (), ('@project', 'status')),
     'task_add': ('ltc-db task add', ('@project', 'title'), ('member', *BRIEF)),
     'task_update': ('ltc-db task update', ('task_id',), ('title', 'status', *BRIEF)),

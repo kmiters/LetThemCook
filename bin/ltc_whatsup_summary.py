@@ -170,56 +170,71 @@ def preview_link(url, label):
     return f'[{label}](<{target}>)'
 
 
-def render_summary(report, harness, language, db, launcher, *, review_urls=None):
+def usage_url(launcher):
+    try:
+        result = subprocess.run([str(launcher)], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, check=True, timeout=10)
+        url = result.stdout.strip()
+        parsed = urlsplit(url)
+        if parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' and parsed.port and url == f'http://127.0.0.1:{parsed.port}/':
+            return url
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def render_summary(report, harness, language, db, launcher, *, review_urls=None, task_urls=None):
     project, runs = report['project'], report['runs']
-    summaries, issue = summarize(runs, harness, language)
+    summaries, issue = summarize(runs, harness, language) if harness else ({}, None)
     url = board_url(launcher, db, project)
-    review_urls = review_urls or {}
-    candidates = {review_urls[run['id']] for run in runs if review_urls.get(run['id'])}
-    states = {}
-    if candidates:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            states = dict(zip(candidates, pool.map(preview_state, candidates)))
-    model = SUMMARY_MODELS[harness] + (' / low' if harness == 'codex' else '')
-    lines = [f"**{plain_markdown(project['name'])} Cook progress**"]
-    if runs:
+    usage = usage_url(Path(launcher).with_name('ltc-usage'))
+    task_urls = task_urls or {}
+    # Preserve compatibility for callers providing only per-run review links.
+    for run in runs:
+        link = (review_urls or {}).get(run['id'])
+        if link:
+            task_urls.setdefault(run['task_id'], {}).setdefault('Preview', link)
+    candidates = {link for links in task_urls.values() for link in links.values() if review_url(link)}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        states = dict(zip(candidates, pool.map(preview_state, candidates)))
+    by_task = {}
+    for run in runs:
+        by_task[run['task_id']] = run
+    tasks = report.get('tasks')
+    if tasks is None:
+        tasks = [{'id': r['task_id'], 'title': r['task_title'], 'status': r['task_status'],
+                  'member': r.get('member')} for r in by_task.values()]
+    lines = [f"**{plain_markdown(project['name'])} — tasks**"]
+    if harness and runs:
+        model = SUMMARY_MODELS[harness] + (' / low' if harness == 'codex' else '')
         lines.append(f'Requested summarizer: {harness} / {model}')
     if issue:
         lines.append(f'{issue}. Showing verified status without model synthesis.')
-    if not runs:
-        lines.append('No relevant Cook runs.')
+    if not tasks:
+        lines.append('No tasks.')
     lines.append('')
-    for run in runs:
-        settings = run['launch_settings']
-        launch = ' / '.join(value for value in (settings['harness'], settings['model']) if value)
-        member = f" · {plain_markdown(run['member'])}" if run.get('member') else ''
-        identity = f"#{run['task_id']} {plain_markdown(run['task_title'])}{member} · run #{run['id']}"
-        status = run['cook_state'].replace('_', ' ')
-        if run['cook_state_reason']:
-            status += ' · ' + run['cook_state_reason'].replace('_', ' ')
-        if launch:
-            status += f' · requested launch {plain_markdown(launch)}'
-        if run['observed_app'] and run['observed_app'] != settings['harness']:
-            status += f" · observed {plain_markdown(run['observed_app'])}"
-        if run['task_status'] == 'done':
-            status += ' · registry status done'
-        screen = run['screen_untrusted']
-        if screen['state'] == 'unavailable':
-            status += ' · screen unavailable (' + screen['reason'].replace('_', ' ') + ')'
-        text = summaries.get(run['id'])
-        if text:
-            status += '. ' + plain_markdown(redact_urls(text)[:600])
-        preview = review_urls.get(run['id'])
-        state = states.get(preview)
-        if state == 'verified':
-            status += ' · ' + preview_link(preview, 'Preview')
-        else:
-            if state == 'unverified':
-                status += ' · ' + preview_link(preview, 'Preview (unverified)')
-            elif state == 'unavailable':
-                status += ' · Preview unavailable'
-            if url:
-                status += f" · [Task card]({url}/tasks/{run['task_id']})"
+    for task in tasks:
+        member = f" · {plain_markdown(task['member'])}" if task.get('member') else ''
+        identity = f"#{task['id']} {plain_markdown(task['title'])}{member}"
+        status = 'registry: ' + plain_markdown(task['status'].replace('_', ' '))
+        run = by_task.get(task['id'])
+        if run:
+            identity += f" · run #{run['id']}"
+            status += ' · Cook: ' + run['cook_state'].replace('_', ' ')
+            if run['cook_state_reason']:
+                status += ' (' + run['cook_state_reason'].replace('_', ' ') + ')'
+            if run['screen_untrusted']['state'] == 'unavailable':
+                status += ' · screen unavailable (' + run['screen_untrusted']['reason'].replace('_', ' ') + ')'
+            if summaries.get(run['id']):
+                status += '. ' + plain_markdown(redact_urls(summaries[run['id']])[:600])
+        if url:
+            status += f" · [Task card]({url}/tasks/{task['id']})"
+        for label, link in task_urls.get(task['id'], {}).items():
+            state = states.get(link)
+            if state:
+                suffix = '' if state == 'verified' else f' ({state})'
+                status += ' · ' + preview_link(link, label + suffix)
         lines.append(f'- **{identity}** — {status}')
-    lines.extend(('', f'[Project kanban]({url})' if url else 'Project kanban unavailable.'))
+    lines.extend(('', f'[Project kanban]({url})' if url else 'Project kanban unavailable.',
+                  f'[Token usage]({usage})' if usage else 'Token usage unavailable.'))
     return '\n'.join(lines)

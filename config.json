@@ -10,21 +10,21 @@
       "claude": {}
     },
     "simple": {
-      "description": "A bounded, directly checkable edit such as UI polish, copy, spacing, or a repeatable mechanical change.",
+      "description": "A small, directly checkable edit or repeatable mechanical change without design judgment.",
       "model": "gpt-6-luna",
       "reasoning_effort": "high",
       "pi": {"model": "openai-codex/gpt-6-luna", "reasoning_effort": "high"},
       "claude": {"model": "haiku", "reasoning_effort": "low"}
     },
     "routine": {
-      "description": "Ordinary feature implementation or a localized bug fix with tests.",
+      "description": "Ordinary implementation, multi-component changes, diagnosis, tests, or other non-design work beyond a small edit.",
       "model": "gpt-6.2-sol",
       "reasoning_effort": "medium",
       "pi": {"model": "openai-codex/gpt-6.1-sol", "reasoning_effort": "medium"},
       "claude": {"model": "sonnet", "reasoning_effort": "medium"}
     },
     "complex": {
-      "description": "Cross-component work, an uncertain diagnosis or difficult tradeoffs.",
+      "description": "Design work requiring design judgment, or exceptionally complex programming where Sol is insufficient.",
       "model": "gpt-6.2-astra",
       "reasoning_effort": "high",
       "pi": {"model": "openai-codex/gpt-6-astra", "reasoning_effort": "high"},

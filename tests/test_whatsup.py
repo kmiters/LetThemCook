@@ -179,18 +179,14 @@ class WhatsupTest(unittest.TestCase):
         before = self.db.read_bytes()
 
         markdown = self.run_helper('--summarize', 'codex').stdout
-        updates = {int(line.split(' · run #')[1].split('**')[0]): line
-                   for line in markdown.splitlines() if line.startswith('- **')}
         self.assertIn('Showing verified status without model synthesis', markdown)
-        self.assertIn(f'[Preview](<{origin}/preview?token=private&amp;mode=review>)', updates[16])
-        self.assertIn(f'Preview unavailable · [Task card]({board}/tasks/3)', updates[4])
-        self.assertIn(f'[Task card]({board}/tasks/1)', updates[1])
-        self.assertIn(f'[Task card]({board}/tasks/1)', updates[2])
-        self.assertIn('[Preview (unverified)](<https://external.invalid/review?key=secret>)', updates[3])
-        self.assertIn(f'[Preview (unverified)](<{origin}/redirect>)', updates[5])
-        self.assertEqual(markdown.splitlines()[-1], f'[Project kanban]({board})')
-        self.assertCountEqual(requests, ['/preview?token=private&mode=review', '/redirect'])
-        for value in ('old', 'stopped', 'hidden', 'other-project', 'superseded', 'invalid-scheme', 'terminal.invalid'):
+        self.assertIn(f'[Preview (unverified)](<{origin}/redirect>)', markdown)
+        self.assertIn(f'[Preview (unavailable)](<{dead}>)', markdown)
+        self.assertIn(f'[Task card]({board}/tasks/1)', markdown)
+        self.assertIn(f'[Project kanban]({board})', markdown)
+        self.assertIn('[Token usage](', markdown)
+        self.assertEqual(requests, ['/redirect'])
+        for value in ('other-project', 'invalid-scheme', 'terminal.invalid'):
             self.assertNotIn('/' + value, markdown)
         prompt = prompt_file.read_text()
         for value in ('token=private', 'mode=review', 'pwd=private', 'key=secret', 'terminal.invalid', origin):
@@ -201,8 +197,22 @@ class WhatsupTest(unittest.TestCase):
         for path in ('', '/tasks/1', '/tasks/3'):
             subprocess.run([*curl, board + path], check=True)
 
+    def test_latest_task_links_keep_nonempty_reports_and_lavish_for_valid_run(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE cook_reports (id INTEGER PRIMARY KEY, run_id INTEGER, review_url TEXT)')
+            conn.executemany('INSERT INTO cook_reports(run_id, review_url) VALUES (?, ?)', [
+                (1, 'https://example.org/old'), (2, 'https://example.org/latest'), (3, ''),
+                (5, 'https://example.org/invalid-run'), (13, 'https://example.org/other-project')])
+            conn.execute('CREATE TABLE lavish_reviews (id TEXT, project_id INTEGER, url TEXT)')
+            conn.execute('CREATE TABLE lavish_owners (review TEXT, run_id INTEGER)')
+            conn.execute("INSERT INTO lavish_reviews VALUES ('review', 1, 'https://example.org/lavish')")
+            conn.execute("INSERT INTO lavish_owners VALUES ('review', 2)")
+            links = ltc_whatsup.latest_task_urls(conn, 1, {1, 2, 3})
+        self.assertEqual(links, {1: {'Preview': 'https://example.org/latest',
+                                    'Lavish': 'https://example.org/lavish'}})
+
     def test_project_scoped_snapshot_uses_verified_terminal_evidence(self):
-        raw = self.run_helper().stdout
+        raw = self.run_helper('--json').stdout
         report = json.loads(raw)
         runs = {run['id']: run for run in report['runs']}
         self.assertEqual(report['project']['name'], 'app')
@@ -236,7 +246,7 @@ class WhatsupTest(unittest.TestCase):
         self.assertEqual(self.before, self.db.read_bytes())
 
     def test_explicit_project_overrides_checkout_and_unregistered_scope_fails_closed(self):
-        report = json.loads(self.run_helper('--db', str(self.db), '--', 'other').stdout)
+        report = json.loads(self.run_helper('--json', '--db', str(self.db), '--', 'other').stdout)
         self.assertEqual(report['project']['name'], 'other')
         self.assertEqual([run['id'] for run in report['runs']], [13])
         self.assertEqual(set(self.calls.read_text().splitlines()), {'get t13', 'read t13'})
@@ -268,14 +278,14 @@ class WhatsupTest(unittest.TestCase):
                 if field not in columns:
                     conn.execute(f'ALTER TABLE cook_runs ADD COLUMN {field} TEXT')
             conn.execute("UPDATE cook_runs SET harness='claude', reasoning_effort='high' WHERE id=13")
-        row = json.loads(self.run_helper('other').stdout)['runs'][0]
+        row = json.loads(self.run_helper('--json', 'other').stdout)['runs'][0]
         self.assertEqual(row['observed_app'], 'codex')
         self.assertEqual(row['launch_settings'],
                          {'harness': 'claude', 'model': None, 'reasoning_effort': 'high', 'source': 'registry'})
 
     def test_legacy_run_refuses_unexpected_member_label(self):
         self.env['LTCTEST_MEMBER_LABEL'] = '42'
-        row = json.loads(self.run_helper('other').stdout)['runs'][0]
+        row = json.loads(self.run_helper('--json', 'other').stdout)['runs'][0]
         self.assertEqual(row['cook_state_reason'], 'identity_mismatch')
         self.assertEqual(self.calls.read_text().splitlines(), ['get t13'])
 

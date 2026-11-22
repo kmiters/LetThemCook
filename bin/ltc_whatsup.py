@@ -13,7 +13,7 @@ import sys
 from time import monotonic
 import unicodedata
 
-from ltc_registry import has_reports
+from ltc_registry import has_reports, review_url
 from ltc_status import ROOT, current_runs, inspect_terminal, read_project_status, terminal_env
 from ltc_whatsup_summary import SUMMARY_MODELS, redact_urls, render_summary
 
@@ -199,9 +199,34 @@ def latest_review_urls(conn, project_id):
         WHERE r.project_id=?''', (project_id,)))
 
 
+
+def latest_task_urls(conn, project_id, valid_runs):
+    """Last nonempty report link and last associated Lavish review per task."""
+    links = {}
+    if has_reports(conn):
+        rows = conn.execute('''SELECT r.task_id, r.id, p.review_url FROM cook_reports p
+            JOIN cook_runs r ON r.id=p.run_id
+            JOIN tasks t ON t.id=r.task_id AND t.project_id=r.project_id
+            WHERE r.project_id=? AND p.review_url != '' ORDER BY p.id''', (project_id,))
+        for task_id, run_id, url in rows:
+            if run_id in valid_runs and review_url(url):
+                links.setdefault(task_id, {})['Preview'] = url
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if {'lavish_reviews', 'lavish_owners', 'cook_runs'} <= tables:
+        rows = conn.execute('''SELECT c.task_id, c.id, v.url FROM lavish_reviews v
+            JOIN lavish_owners o ON o.review=v.id JOIN cook_runs c ON c.id=o.run_id
+            JOIN tasks t ON t.id=c.task_id AND t.project_id=c.project_id
+            WHERE v.project_id=? AND c.project_id=? AND v.url IS NOT NULL AND v.url != ''
+            ORDER BY v.rowid''', (project_id, project_id))
+        for task_id, run_id, url in rows:
+            if run_id in valid_runs and review_url(url):
+                links.setdefault(task_id, {})['Lavish'] = url
+    return links
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
+    parser.add_argument('--json', action='store_true', help='Print the raw live-run snapshot as JSON')
     parser.add_argument('--summarize', choices=SUMMARY_MODELS, help='Use the selected CLI to summarize with its fast model')
     parser.add_argument('--language', default='English', help='Language of the model summary')
     parser.add_argument('project', nargs='?', help='Registered project name (default: current repository)')
@@ -214,16 +239,18 @@ def main():
         conn.execute('BEGIN')
         project = resolve_project(conn, args.project, Path.cwd())
         tasks, runs, token, _ = read_project_status(conn, project['id'], include_launch_settings=True)
-        urls = latest_review_urls(conn, project['id']) if args.summarize else {}
+        urls = latest_review_urls(conn, project['id'])
+        task_urls = latest_task_urls(conn, project['id'], {r['id'] for r in runs if not r.get('_member_mismatch')})
         for run in runs:
             if run.get('_member_mismatch'):
                 urls.pop(run['id'], None)
-    report = snapshot(project, tasks, runs, token, redact_links=bool(args.summarize))
-    if args.summarize:
-        print(render_summary(report, args.summarize, args.language, db, ROOT / 'bin' / 'ltc-tasks',
-                             review_urls=urls))
-    else:
+    report = snapshot(project, tasks, runs, token, redact_links=not args.json)
+    if args.json:
         print(json.dumps(report, ensure_ascii=True))
+    else:
+        report['tasks'] = tasks
+        print(render_summary(report, args.summarize, args.language, db, ROOT / 'bin' / 'ltc-tasks',
+                             review_urls=urls, task_urls=task_urls))
     return 0
 
 

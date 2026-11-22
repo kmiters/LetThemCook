@@ -165,7 +165,7 @@ else:
             for cwd in (self.workspace, repo, worktree):
                 with closing(connect(self.db)) as conn:
                     self.assertEqual(select_project(conn, None, cwd)['id'], project['id'])
-                report = self.cli('ltc-whatsup', cwd=cwd)
+                report = self.cli('ltc-whatsup', '--json', cwd=cwd)
                 self.assertEqual(report['project']['id'], project['id'])
                 self.assertEqual(report['runs'][-1]['member'], name)
             self.assertIn('Assigned repository: ' + name, (self.root / 'hc.log').read_text())
@@ -213,7 +213,8 @@ result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture mo
                                      env=self.env, capture_output=True, check=True, text=True, timeout=10)
             self.assertIn('Summary from fixture model.', summary.stdout)
             self.assertIn(NAMES[0], summary.stdout)
-            self.assertEqual(summary.stdout.splitlines()[-1], f'[Project kanban]({url})')
+            self.assertIn(f'[Project kanban]({url})', summary.stdout.splitlines())
+            self.assertIn('[Token usage](', summary.stdout.splitlines()[-1])
             with closing(http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)) as client:
                 client.request('GET', expected)
                 response = client.getresponse()
@@ -247,7 +248,7 @@ result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture mo
             self.cli('ltc-cook-control', 'close', '1', ok=False)
             self.cli('ltc-db', 'task', 'update', '1', '--status', 'in_progress')
             self.assertEqual(self.cli('ltc-status', 'group')['runs'][0]['terminal_status']['reason'], 'identity_mismatch')
-            snapshot = self.cli('ltc-whatsup', 'group')
+            snapshot = self.cli('ltc-whatsup', '--json', 'group')
             self.assertEqual(snapshot['runs'][0]['screen_untrusted']['reason'], 'identity_mismatch')
             calls = (self.root / 'hc.log').read_text().splitlines()[before:]
             self.assertTrue(all(json.loads(args)[0] == 'get' for args in calls))
@@ -294,7 +295,7 @@ result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture mo
         with sqlite3.connect(self.db) as conn:
             conn.execute('UPDATE cook_runs SET worktree = ?, member_id = 2 WHERE id = 1', (launch['worktree'],))
         self.cli('ltc-cook-control', 'check', '1', ok=False)
-        report = self.cli('ltc-whatsup', 'group')
+        report = self.cli('ltc-whatsup', '--json', 'group')
         self.assertEqual(report['runs'][0]['cook_state_reason'], 'task_member_mismatch')
         self.assertTrue(Path(second['worktree']).is_dir())
         self.assertTrue(Path(launch['worktree']).is_dir())

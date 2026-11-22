@@ -95,6 +95,17 @@ Path('app.py').write_text('Cook change')
         self.assertIn('+Cook change', self.success('diff', run_id=run['run_id']))
         self.assertEqual(original.read_text(), 'unsaved user work')
 
+    def test_metrics_is_bound_to_assigned_project(self):
+        other = self.root / 'other'
+        other.mkdir()
+        subprocess.run(['git', 'init', '-q', str(other)], env=self.env, check=True)
+        self.registry('project', 'add', 'other', str(other), '--space', 'other-space')
+        self.registry('task', 'add', 'other', 'Private task')
+        result = json.loads(self.success('metrics'))
+        self.assertEqual(result['project'], 'test')
+        self.assertEqual(result['task_count'], 0)
+        self.assertTrue(self.call('metrics', project='other').get('isError'))
+
     def test_forbidden_tools_fields_paths_and_cross_project_ids(self):
         original = self.project / 'app.py'
         (self.project / 'outside').symlink_to(self.root)

@@ -82,7 +82,7 @@ class WhatsupSummaryTest(unittest.TestCase):
 
     def test_kanban_uses_same_registry_and_project_after_model_summary(self):
         url = 'http://127.0.0.1:30100/projects/7'
-        with patch.object(summary, 'request_summary', return_value=RESPONSE):
+        with patch.object(summary, 'request_summary', return_value=RESPONSE), patch.object(summary, 'usage_url', return_value='http://127.0.0.1:30169/'):
             with patch.object(summary.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, url + '\n', 'PID 20')) as run:
                 markdown = summary.render_summary(REPORT, 'codex', 'English', REGISTRY, BOARD)
         self.assertEqual(run.call_args.args[0], [str(BOARD), '--db', str(REGISTRY), '--no-open', '--', PROJECT['name']])
@@ -90,14 +90,15 @@ class WhatsupSummaryTest(unittest.TestCase):
         self.assertIn('Ship \\[report\\]', markdown)
         self.assertIn('The Cook reported that three tests passed.', markdown)
         self.assertIn(f'[Task card]({url}/tasks/3)', markdown)
-        self.assertEqual(markdown.splitlines()[-1], '[Project kanban](' + url + ')')
+        self.assertIn('[Project kanban](' + url + ')', markdown)
+        self.assertEqual(markdown.splitlines()[-1], '[Token usage](http://127.0.0.1:30169/)')
 
     def test_model_links_are_removed_and_external_previews_are_never_probed(self):
         response = {'runs': [{'id': 9, 'summary': 'Ready. [click](https://fake.invalid/?a=secret) '
                                                 'or www.fake.invalid or //fake.invalid.'}]}
         url = 'https://preview.example/review?key=secret'
         with patch.object(summary, 'request_summary', return_value=response):
-            with patch.object(summary, 'board_url', return_value='http://127.0.0.1:30100/projects/7'):
+            with patch.object(summary, 'board_url', return_value='http://127.0.0.1:30100/projects/7'), patch.object(summary, 'usage_url', return_value=None):
                 with patch.object(summary.subprocess, 'run') as run:
                     markdown = summary.render_summary(REPORT, 'claude', 'English', REGISTRY, BOARD,
                                                       review_urls={9: url})
@@ -115,8 +116,8 @@ class WhatsupSummaryTest(unittest.TestCase):
                         markdown = summary.render_summary(REPORT, 'codex', 'English', REGISTRY, BOARD)
                 model.assert_called_once()
                 self.assertIn('Showing verified status without model synthesis', markdown)
-                self.assertIn('run #9** — idle', markdown)
-                self.assertEqual(markdown.splitlines()[-1], 'Project kanban unavailable.')
+                self.assertIn('Cook: idle', markdown)
+                self.assertIn('Project kanban unavailable.', markdown)
                 self.assertNotIn(url, markdown)
 
     def test_bad_model_response_has_no_control_over_visible_runs(self):
@@ -129,11 +130,32 @@ class WhatsupSummaryTest(unittest.TestCase):
         self.assertNotIn('Accepted', markdown)
         self.assertNotIn('42', markdown)
 
+    def test_all_tasks_and_saved_links_survive_without_live_runs_or_model(self):
+        report = {'project': PROJECT, 'runs': [], 'tasks': [
+            {'id': 3, 'title': 'Done work', 'status': 'done'},
+            {'id': 4, 'title': 'Not started', 'status': 'todo'},
+        ]}
+        links = {3: {'Preview': 'http://127.0.0.1:1234/old',
+                     'Lavish': 'https://example.org/review'}}
+        with patch.object(summary, 'board_url', return_value='http://127.0.0.1:30100/projects/7'), \
+             patch.object(summary, 'usage_url', return_value='http://127.0.0.1:30169/'), \
+             patch.object(summary, 'preview_state', side_effect=['unavailable', 'unavailable']):
+            markdown = summary.render_summary(report, None, 'Polish', REGISTRY, BOARD, task_urls=links)
+        self.assertIn('#3 Done work', markdown)
+        self.assertIn('registry: done', markdown)
+        self.assertIn('#4 Not started', markdown)
+        self.assertIn('registry: todo', markdown)
+        self.assertIn('[Preview (unavailable)](<http://127.0.0.1:1234/old>)', markdown)
+        self.assertIn('[Lavish (unavailable)](<https://example.org/review>)', markdown)
+        self.assertEqual(markdown.splitlines()[-2:], [
+            '[Project kanban](http://127.0.0.1:30100/projects/7)',
+            '[Token usage](http://127.0.0.1:30169/)'])
+
     def test_empty_project_links_kanban_without_calling_a_model(self):
         with patch.object(summary, 'request_summary') as model, patch.object(summary, 'board_url', return_value=None):
             markdown = summary.render_summary({'project': PROJECT, 'runs': []}, 'codex', 'English', REGISTRY, BOARD)
         model.assert_not_called()
-        self.assertIn('No relevant Cook runs.', markdown)
+        self.assertIn('No tasks.', markdown)
         self.assertIn('Project kanban unavailable.', markdown)
 
 

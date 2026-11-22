@@ -53,9 +53,9 @@ The shipped [config.json](../config.json) chooses `codex` and the `default` prof
 
 | Profile | Intended work | Codex | Pi | Claude Code |
 | --- | --- | --- | --- | --- |
-| `simple` | Bounded edit with a clear check | `gpt-6-luna`, high | `openai-codex/gpt-6-luna`, high | `haiku` |
-| `routine` | Ordinary feature or localized fix | `gpt-6.2-sol`, medium | `openai-codex/gpt-6.1-sol`, medium | `sonnet` |
-| `complex` | Cross-component work or diagnosis | `gpt-6.2-astra`, high | `openai-codex/gpt-6-astra`, high | `opus` |
+| `simple` | Small, directly checkable edit without design judgment | `gpt-6-luna`, high | `openai-codex/gpt-6-luna`, high | `haiku` |
+| `routine` | Ordinary programming, multi-component work or diagnosis | `gpt-6.2-sol`, medium | `openai-codex/gpt-6.1-sol`, medium | `sonnet` |
+| `complex` | Design judgment or exceptionally complex programming | `gpt-6.2-astra`, high | `openai-codex/gpt-6-astra`, high | `opus` |
 
 See the Claude profile entries for current effort settings. These mappings are startup requests. Availability depends on account, provider, deployment and CLI version. Check the model picker in Codex or `pi --list-models` in Pi. Alias resolution and supported efforts in Claude Code depend on the deployment. [Shipped config](../config.json) · [Codex models](https://learn.chatgpt.com/docs/models) · [Pi CLI reference](https://docs.pi.dev/latest/cli) · [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
 

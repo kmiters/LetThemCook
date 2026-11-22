@@ -4,7 +4,7 @@
 
 ## Give an order and follow up
 
-Tell the Chef what you want, any boundaries, and how you want to check the result. The Chef records the brief, chooses a Cook, reviews the diff and checks, and brings you a result. Mention any edits still in your main checkout. The Cook starts from a committed revision and those edits are outside its worktree.
+Tell the Chef what you want, any boundaries, and how you want to check the result. The Chef records the brief, launches a registered Cook for every implementation and revision, reviews the diff and checks, and brings you a result. The Chef does not write project code or implement a fix, even a small one; if dispatch is blocked, the Chef reports the blocker. Mention any edits still in your main checkout. The Cook starts from a committed revision and those edits are outside its worktree.
 
 You can say “Add a keyboard shortcut for search. Keep the existing button and show me how to try both.” If you want changes after review, tell the Chef what to revise so it can follow up on the same ticket.
 
@@ -76,7 +76,7 @@ Report reviews use the same receiver, status, resume and end commands as preview
 
 Ask the Chef what is running or blocked. From the LetThemCook checkout, use `bin/ltc-status my-app` for tasks and recorded terminal status, or `bin/ltc-status --all my-app` for full history.
 
-If you've enabled the [optional agent shortcuts](configuration.md#optional-agent-shortcuts), use `$tasks` in Codex or `/orders` in Claude Code to open the board. Use `$whatsup` in Codex or `/whatsup` in Claude Code for summarized progress with reported preview links, task cards where needed, and the project kanban. The progress summary sends URL-redacted terminal excerpts to the configured model provider. [What the progress helper reads](operations.md#progress-evidence)
+If you've enabled the [optional agent shortcuts](configuration.md#optional-agent-shortcuts), use `$tasks` in Codex or `/orders` in Claude Code to open the board. Use `$whatsup` in Codex or `/whatsup` in Claude Code for all project tasks with saved preview and Lavish links, task cards, the project kanban, and token usage. The progress summary sends URL-redacted terminal excerpts to the configured model provider. [What the progress helper reads](operations.md#progress-evidence)
 
 ## Review and accept the dish
 
