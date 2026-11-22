@@ -91,23 +91,25 @@ def target_tip(project, target):
             or git(project, 'check-ref-format', target, check=False).returncode != 0
             or git(project, 'symbolic-ref', '--quiet', '--no-recurse', target, check=False).returncode != 1):
         raise ValueError('Expected an exact local branch ref under refs/heads/')
-    return oid(project, target)
+    commit = git(project, 'show-ref', '--verify', '--hash', target).stdout.decode().strip()
+    return exact_oid(project, commit)
 
 
 @contextmanager
-def pinned_target(project, ref, tip, fd):
-    """Hold Git's native ref lock through removal without changing the ref."""
+def pinned_refs(project, refs, fd):
+    """Hold Git's native ref locks through removal without changing the refs."""
     with subprocess.Popen(['git', '-C', project, 'update-ref', '--stdin'],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           bufsize=0, pass_fds=(fd,)) as process:
         def expect(commands, response):
             process.stdin.write(commands)
             if not select.select([process.stdout], [], [], 5)[0] or process.stdout.readline() != response:
-                raise ValueError('Cannot pin the exact target ref for cleanup; inspect branch movement or lock')
+                raise ValueError('Cannot pin the target and retained refs for cleanup; inspect ref movement or locks')
 
         try:
             expect(b'start\n', b'start: ok\n')
-            expect(f'option no-deref\nverify {ref} {tip}\nprepare\n'.encode(), b'prepare: ok\n')
+            checks = ''.join(f'option no-deref\nverify {ref} {commit}\n' for ref, commit in refs.items())
+            expect((checks + 'prepare\n').encode(), b'prepare: ok\n')
             # The removing child keeps the pipe open even if its parent exits.
             yield process.stdin.fileno()
             expect(b'abort\n', b'abort: ok\n')
@@ -239,9 +241,14 @@ def confirm_integration(saved, run, identity, source, target_after, *, absent):
     exact_oid(project, source)
     exact_oid(project, target_after)
     tip = target_tip(project, saved['target'])
-    if not saved['integrated_at'] and tip != target_after:
-        raise ValueError('Target ref no longer names the confirmed integration commit')
     ancestor(project, target_after, tip, 'Target no longer descends from the confirmed integration commit')
+    if not saved['integrated_at'] and tip != target_after:
+        # A side parent can contain the source even if its merge omitted the
+        # approved content. Only the target's first-parent history can supply
+        # an integration snapshot that was not recorded while at the tip.
+        commits = git(project, 'rev-list', '--first-parent', f'{target_after}..{tip}').stdout.splitlines()
+        if not commits or oid(project, commits[-1].decode() + '^1') != target_after:
+            raise ValueError('Historical integration commit is outside the target first-parent history')
     if oid(project, source, 'tree') != saved['source_tree']:
         raise ValueError('Integrated source tree differs from the user-approved tree')
     approved_head = saved['source_head']
@@ -253,9 +260,8 @@ def confirm_integration(saved, run, identity, source, target_after, *, absent):
     ancestor(project, saved['target_before'], target_after, 'Target changed by a non-fast-forward update')
     ancestor(project, source, target_after, 'Target does not contain the exact Cook commit')
     ancestor(project, run['base'], source, 'Cook revision does not descend from its registered base')
-    if (not changed_paths_match(project, run['base'], source, target_after)
-            or (tip != target_after and not changed_paths_match(project, run['base'], source, tip))):
-        raise ValueError('Target must retain the approved content on every changed path')
+    if not changed_paths_match(project, run['base'], source, target_after):
+        raise ValueError('The integration commit must contain the approved content on every changed path')
     if not absent:
         verify_managed_tree(project, worktree, identity)
         if oid(worktree, 'HEAD') != source:
@@ -263,11 +269,13 @@ def confirm_integration(saved, run, identity, source, target_after, *, absent):
     return tip
 
 
-def verify_clean_tree(project, worktree, identity, target):
-    verify_removable_history(project, worktree, identity['admin'][0], target)
+def verify_clean_tree(project, worktree, identity, target, source):
+    retained = verify_removable_history(project, worktree, identity['admin'][0], target, source,
+                                        base=identity['run']['base'])
     if git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching').stdout:
         raise ValueError('Cook worktree contains tracked, untracked or ignored changes')
     verify_tracked_files(worktree)
+    return retained
 
 
 def update(conn, saved, clause, *values):
@@ -341,7 +349,7 @@ def finish(conn, db, run, identity, saved, args):
     deploy_integrated_branch(conn, db, run, saved['target'], args.target_after, tip)
     if not absent:
         preview_withdrawn(db, run['project_id'], run['task_id'], request=True)
-        verify_clean_tree(project, worktree, identity, tip)
+        retained = verify_clean_tree(project, worktree, identity, tip, args.source_commit)
     verify(cache, path, pending=bool(saved['cache_intent_at']))
     if not saved['terminal_closed_at']:
         saved = finish_terminals(conn, run, project, identity, saved)
@@ -351,9 +359,10 @@ def finish(conn, db, run, identity, saved, args):
         if not absent:
             fd = run['_operation_fd']
             tip = target_tip(project, saved['target'])
-            with pinned_target(project, saved['target'], tip, fd) as ref_fd:
+            with pinned_refs(project, {saved['target']: tip, **retained}, fd) as ref_fd:
                 confirm_integration(saved, run, identity, args.source_commit, args.target_after, absent=False)
-                verify_clean_tree(project, worktree, identity, tip)
+                if verify_clean_tree(project, worktree, identity, tip, args.source_commit) != retained:
+                    raise ValueError('Cook history or retained refs changed before removal')
                 verify_terminal_absence(conn, identity)
                 verify(cache, path)
                 saved = update(conn, saved, 'removal_target_tip=?', tip)

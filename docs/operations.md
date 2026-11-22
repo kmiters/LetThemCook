@@ -203,9 +203,26 @@ bin/ltc-cook-control finalize --source-commit=COOK_COMMIT --target-after=INTEGRA
 bin/ltc-cook-control finalization-status RUN_ID
 ```
 
-Finalization checks the accepted tree, exact source ancestry, the named branch and its changed paths. It records integration before starting Herdr operations, verifies terminal absence in the recorded session, then removes the checkout with unforced Git removal while holding Git's lock on the verified target ref. Finally it removes any sealed managed cache. It records dated outcomes for each phase and keeps the report, acceptance history and all run records. Unlanded HEAD history, unexpected Git administrative files, tracked changes, ignored or untracked entries, submodules and unsupported file types block removal. Keep other processes out of the Cook checkout during finalization.
+Finalization compares every path changed since the registered base against the supplied integration commit. That commit must contain the exact accepted Cook commit and descend from the target tip recorded at acceptance. If the target has already advanced when integration is first recorded, the supplied integration commit must be on its first-parent history. This prevents a merge's side parent from serving as proof that the merge result contained the approved content.
 
-On interruption, repeat the same finalization using the same run and commit IDs. A branch advance can proceed if the branch still contains the recorded integration and the approved contents of its changed paths. A rewrite, content drift, ambiguous terminal, or partial Git removal requires inspection. A blocked result contains the completed phase timestamps and a reason. The Chef reports the task, Cook and exact reason and distinguishes integrated work from resources still awaiting removal. Finalization uses the launcher task lock, so a simultaneous operation on that task can return `busy`.
+Finalization records integration before starting Herdr operations, verifies terminal absence in the recorded session, then removes the checkout with unforced Git removal while holding Git locks on the verified target and any required retained refs. Finally it removes any sealed managed cache. It records dated outcomes for each phase and keeps the report, acceptance history and all run records. Unexplained HEAD history, unexpected Git administrative files, tracked changes, ignored or untracked entries, submodules and unsupported file types block removal. Keep other processes out of the Cook checkout during finalization.
+
+On interruption, repeat the same finalization using the same run and commit IDs. Later commits may edit paths touched by the Cook as long as the target still contains the verified integration commit. A target that loses the verified integration, differing content at the integration commit, an ambiguous terminal, or partial Git removal requires inspection. A blocked result contains the completed phase timestamps and a reason. The Chef reports the task, Cook and exact reason and distinguishes integrated work from resources still awaiting removal. Finalization uses the launcher task lock, so a simultaneous operation on that task can return `busy`.
+
+#### Preserve revisions and local data before retrying
+
+The managed cleanup checks the Cook's HEAD reflog from creation through the confirmed source commit and checks `ORIG_HEAD`. Each commit must be reachable from the target or be part of a recorded amend chain with identical ordered parents at each step, ending at a commit reachable from the target. For an amend, retain each replaced commit outside the worktree. The finalizer requires a direct ref to the exact old commit, including its original tree and metadata. An unrelated revision or an incomplete reflog still blocks removal.
+
+When the finalizer reports a missing retained ref, the Chef verifies the old commit, its amend successor, their parents and their tree diff. After approval to retain the revision, create its ref in the assigned repository using the full reported OID. The empty old value requires that the ref be absent.
+
+```sh
+git update-ref "refs/ltc/retained-amendments/$OLD_COMMIT" "$OLD_COMMIT" ""
+git rev-parse --verify "refs/ltc/retained-amendments/$OLD_COMMIT"
+```
+
+Keep that ref as long as the old revision needs to be recoverable. A ref whose value disagrees with the reported OID requires inspection.
+
+Use `ltc-cook-control check --target=REF -- RUN_ID` to inspect local entries. Treat a database or unknown ignored file as user data. Stop its writers and arrange a verified backup outside the checkout, including any companion files needed by the database. Relocate the original data outside the checkout only after the user authorizes the destination and the preservation check succeeds. For confirmed reproducible cache files already inside the checkout, arrange separately authorized cleanup. A name, extension or ignore rule alone supplies no evidence of reproducibility. Future dependency runs can use the managed cache described below.
 
 #### Managed dependency cache
 
@@ -221,7 +238,7 @@ bin/ltc-cook-control cache-seal --recipe='How to reconstruct these files from pi
 
 ### Chef MCP connection for managed finalization
 
-Use `check` with the exact target before recording acceptance and again after the Cook integrates the approved commit. The targeted result includes `target_commit` and `worktree_commit`. Call `cook_authorize` after the user accepts the identified report, tree and target, then relay the scoped authorization to the Cook. After verifying the integrated result, recording the outcome and marking the task done, call `cook_finalize` with the verified commit IDs. The project-bound tools verify the active Chef, project, Space, task and member using the configured registry. They run fixed commands and reject extra fields.
+Use `check` with the exact target before recording acceptance and again after the Cook integrates the approved commit. The targeted result includes `target_commit` and `worktree_commit`. Its `safe_to_remove` field uses the legacy current-tip check. The managed receipt and its phase timestamps are available through `cook_finalization_status`. Call `cook_authorize` after the user accepts the identified report, tree and target, then relay the scoped authorization to the Cook. After verifying the integrated result, recording the outcome and marking the task done, call `cook_finalize` with the verified commit IDs. The project-bound tools verify the active Chef, project, Space, task and member using the configured registry. They run fixed commands and reject extra fields.
 
 | MCP tool | Fields | Fixed CLI route |
 | --- | --- | --- |

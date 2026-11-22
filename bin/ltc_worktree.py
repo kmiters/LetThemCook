@@ -9,6 +9,7 @@ from uuid import uuid4
 
 WEEK = 7 * 24 * 60 * 60
 ORIGIN_MARKER = 'ltc-worktree-origin'
+RETAINED_AMENDMENTS = 'refs/ltc/retained-amendments/'
 
 
 def git(directory, *args, check=True):
@@ -225,8 +226,8 @@ def is_owned_file(path):
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
 
 
-def verify_removable_history(project, worktree, admin, target):
-    """Retain extra Git state and revisions reachable only from the checkout."""
+def verify_removable_history(project, worktree, admin, target, source, *, base):
+    """Require every Cook revision to survive removal on the target or an archive ref."""
     if git(worktree, 'symbolic-ref', '--quiet', 'HEAD', check=False).returncode != 1:
         raise ValueError('Managed cleanup requires a detached Cook HEAD')
     allowed = {'HEAD', 'ORIG_HEAD', 'gitdir', 'commondir', 'index', ORIGIN_MARKER, 'logs', 'refs', 'COMMIT_EDITMSG'}
@@ -248,20 +249,70 @@ def verify_removable_history(project, worktree, admin, target):
     index = git(worktree, 'ls-files', '-v', '-z').stdout.split(b'\0')
     if any(entry and not entry.startswith(b'H ') for entry in index):
         raise ValueError('Cook index contains hidden, sparse or unresolved entries')
-    revisions = set()
+    revisions = {source}
+    amendments = []
     log = Path(admin) / 'logs' / 'HEAD'
-    if log.is_file():
-        for line in log.read_bytes().splitlines():
-            hashes = line.split(b' ', 2)[:2]
-            if len(hashes) != 2:
-                raise ValueError('Cannot verify Cook HEAD reflog')
-            revisions.update(raw.decode('ascii', errors='replace') for raw in hashes if raw.strip(b'0'))
+    zero = '0' * len(target)
+    previous = zero
+
+    def valid_hash(value):
+        return len(value) == len(target) and all(char in '0123456789abcdef' for char in value)
+
+    if not log.is_file():
+        raise ValueError('Missing Cook HEAD reflog')
+    entries = log.read_bytes().split(b'\n')
+    if entries.pop() != b'':
+        raise ValueError('Incomplete Cook HEAD reflog entry')
+    for line in entries:
+        details, _, action = line.partition(b'\t')
+        hashes = details.decode('ascii', errors='replace').split(' ', 2)
+        if (len(hashes) != 3 or hashes[0] != previous
+                or not valid_hash(hashes[1]) or hashes[1] == zero
+                or (previous == zero and hashes[1] != base)):
+            raise ValueError('Cannot verify Cook HEAD reflog continuity')
+        old, new = hashes[:2]
+        revisions.add(new)
+        if old != zero and action.startswith(b'commit (amend):'):
+            amendments.append((old, new))
+        previous = new
+    if previous != source:
+        raise ValueError('Cook HEAD reflog does not end at the confirmed source commit')
     if (Path(admin) / 'ORIG_HEAD').is_file():
         revisions.add((Path(admin) / 'ORIG_HEAD').read_text().strip())
-    for revision in revisions:
-        if (len(revision) != len(target) or any(char not in '0123456789abcdef' for char in revision)
-                or git(project, 'merge-base', '--is-ancestor', revision, target, check=False).returncode != 0):
-            raise ValueError('Cook Git history has a revision outside the approved target')
+
+    landed = set()
+    for revision in sorted(revisions):
+        if not valid_hash(revision):
+            raise ValueError('Cannot verify Cook Git revision')
+        result = git(project, 'merge-base', '--is-ancestor', revision, target, check=False)
+        if result.returncode == 0:
+            landed.add(revision)
+        elif result.returncode != 1:
+            raise ValueError(f'Cannot verify Cook Git revision {revision}')
+
+    def parents(revision):
+        headers = git(project, 'cat-file', 'commit', revision).stdout.split(b'\n\n', 1)[0]
+        return [line for line in headers.split(b'\n') if line.startswith(b'parent ')]
+
+    # Follow actual amend transitions backwards from integrated history.
+    # A tree can change in an amend, so preserve the exact old commit object.
+    superseded = set()
+    for old, new in reversed(amendments):
+        if old not in landed and (new in landed or new in superseded) and parents(old) == parents(new):
+            superseded.add(old)
+    unlanded = revisions - landed - superseded
+    if unlanded:
+        raise ValueError(f'Cook Git history has a revision outside the approved target: {min(unlanded)}')
+
+    refs = {}
+    for revision in sorted(superseded):
+        ref = RETAINED_AMENDMENTS + revision
+        direct = git(project, 'show-ref', '--verify', '--hash', ref, check=False)
+        if (direct.returncode != 0 or direct.stdout.strip() != revision.encode()
+                or git(project, 'symbolic-ref', '--quiet', '--no-recurse', ref, check=False).returncode != 1):
+            raise ValueError(f'Cook amended revision {revision} requires an exact retained ref: {ref}')
+        refs[ref] = revision
+    return refs
 
 
 def verify_tracked_files(worktree):
