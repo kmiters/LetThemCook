@@ -10,6 +10,12 @@ Po równoległym wejściu fundamentu paneli #84 na `main` (`9e7948a`) próbny `g
 
 Na dokładnym drzewie commita przeszło 18/18 testów launcherów (34,797 s). Pełne `python3 -m unittest discover -s tests` z dostępem do loopback zakończyło się kodem 0 (147,299 s). Z 176 testów zaliczono 174, a dwa natywne testy CLI pozostały pominięte. Zmiany na `main` sprawdzono w próbie połączenia. Pełny zestaw dotyczył drzewa commita #82/#86.
 
+## Integracja na lokalnym `main`
+
+Commit `1328c4f99f16e515f22a575ffeec015b0595ef38` przeniesiono na lokalny `main` jako `d276fa476abd96c517773d9eb39d8e1388a541c6`, z rodzicem `b7b9b8efcb475ccad9992f6fb91cc1c713fe0cc9`. Drzewo 17 zmienionych plików było identyczne z przetestowanym cherry-pickiem w izolowanej kopii. Porównanie diffów przed i po integracji potwierdziło zachowanie wszystkich 14 ówczesnych zmian roboczych, w tym dopisania narzędzia `metrics` w `bin/ltc_chef_tools.py`. Indeks pozostał pusty, a worktree #82 i #83 zachowano.
+
+Na drzewie commita `python3 -m unittest discover -s tests` wykonał 183 testy w 131,048 s. Zaliczył 178 i pominął 5 natywnych testów CLI. Kopia z ówczesnymi zmianami roboczymi wykonała 186 testów w 130,557 s. Zaliczyła 179, pominęła 5, a dwa testy otrzymały `Token usage unavailable`: `test_summary_fallback_probes_only_current_project_previews_and_links_cards` i `test_board_cli_opens_the_workspace_from_member_and_linked_worktree`. Oba błędy odtworzono na rodzicu `b7b9b8e` z tymi samymi zmianami roboczymi. Raport #89 zadania #83 odnotował je również na `87a262a`.
+
 ## Rozwiązanie konfliktów
 
 | Plik | Porównanie z bazą 87a262a i rozwiązanie |
