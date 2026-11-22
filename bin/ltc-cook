@@ -25,6 +25,7 @@ def main():
     parser.add_argument('--harness', choices=EFFORTS, help='Cook CLI')
     parser.add_argument('--role', choices=ROLES, help='Cook specialization (default: generic)')
     add_dispatch_options(parser)
+    parser.add_argument('--short-prompts', action='store_true', help='Use short-v1 for an enrolled prompt candidate')
     parser.add_argument('--config', help='JSON configuration')
     args = parser.parse_args()
     if args.profile and args.legacy_profile:
@@ -63,6 +64,8 @@ def main():
                        ('--routing-reason', args.routing_reason), ('--routing-note', args.routing_note)):
         if value is not None:
             command.append(key + '=' + value)
+    if args.short_prompts:
+        command.append('--short-prompts')
     os.execv(launcher, command)
 
 

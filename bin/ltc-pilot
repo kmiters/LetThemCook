@@ -185,12 +185,13 @@ def main():
     fingerprint.add_argument('--config', default=str(ROOT / 'config.json'))
     fingerprint.add_argument('--harness', choices=EFFORTS, required=True)
     fingerprint.add_argument('--role', choices=ROLES, default='generic')
+    fingerprint.add_argument('--short-prompts', action='store_true', help='Fingerprint the short-v1 Cook pack')
     args = parser.parse_args()
     if args.command == 'fingerprint':
         path = Path(args.config).expanduser().resolve(strict=True)
         config = json.loads(path.read_text())
         print(json.dumps(fingerprints(config, args.harness, args.role,
-                                      cook_instructions(config, path.parent, args.role))))
+                                      cook_instructions(config, path.parent, args.role, short=args.short_prompts))))
         return
 
     db = Path(args.db).expanduser().resolve(strict=True)

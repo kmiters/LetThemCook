@@ -24,6 +24,8 @@ The count of uncertain launches refers to registry launch states such as `starti
 
 Use one approved project, one harness and one Cook role per experiment. Decide task classes before dispatch and pair similar tasks by class and workspace member. Declare both variants before evaluating outcomes. Enroll each eligible `todo` task before its first recorded attempt. Specify its planned profile separately from its task class. For a prompt experiment compare tasks with the same planned profile. In a routing experiment the planned profile may be part of the intervention. Document the selection policy in advance.
 
+For the built-in short-v1 candidate, use the same configuration with the opt-in flag and track the Chef instruction receipt separately. [Short prompt pilot](prompt-pilot.md)
+
 For each variant compute the fingerprints from the configuration and role that will actually be supplied to the launcher. The following example uses a prompt experiment. Substitute the version and digests printed by each fingerprint command.
 
 ```sh

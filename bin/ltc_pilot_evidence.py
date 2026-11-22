@@ -42,6 +42,46 @@ def ensure_evidence(conn):
         dispatch_requested_at TEXT, terminal_acknowledged_at TEXT, first_message_sent INTEGER)''')
 
 
+def verify_short_assignment(conn, project_id, task_id, config, route, role, instructions):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pilot_enrollments'").fetchone():
+        raise ValueError('short-v1 requires a declared prompt candidate enrollment')
+    arm = conn.execute('''SELECT a.fingerprint_version, a.harness, a.role, e.planned_profile,
+        a.prompt_hash, a.routing_hash FROM pilot_enrollments e JOIN pilot_arms a ON a.id=e.arm_id
+        WHERE e.task_id=? AND a.project_id=? AND a.experiment='prompt' AND a.variant='candidate'
+        AND EXISTS (SELECT 1 FROM pilot_arms b WHERE b.project_id=a.project_id
+            AND b.experiment=a.experiment AND b.variant='baseline' AND b.routing_hash=a.routing_hash)''',
+                       (task_id, project_id)).fetchone()
+    if arm is None:
+        raise ValueError('short-v1 requires a prompt candidate enrollment and paired baseline in this project')
+    hashes = fingerprints(config, route.harness, role, instructions)
+    expected = (FINGERPRINT_VERSION, route.harness, role, route.profile,
+                hashes['prompt_hash'], hashes['routing_hash'])
+    if tuple(arm) != expected or resolve_route(config, route.profile, route.harness) != route:
+        raise ValueError('short-v1 prompt, route or profile differs from the candidate enrollment')
+
+
+def verify_profile_rollback(conn, run, instructions):
+    """Check the historical candidate and paired baseline without resolving the old route."""
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'pilot_arms', 'pilot_enrollments', 'pilot_launch_receipts'} <= tables:
+        raise ValueError('Profile rollback requires the recorded prompt cohort and launch receipt')
+    baseline = conn.execute('''SELECT b.prompt_hash FROM pilot_enrollments e
+        JOIN pilot_arms a ON a.id=e.arm_id
+        JOIN pilot_launch_receipts r ON r.run_id=? AND r.fingerprint_version=a.fingerprint_version
+            AND r.prompt_hash=a.prompt_hash AND r.routing_hash=a.routing_hash AND r.route_matches_mapping=1
+        JOIN pilot_arms b ON b.project_id=a.project_id AND b.experiment=a.experiment AND b.variant='baseline'
+            AND b.harness=a.harness AND b.role=a.role AND b.fingerprint_version=a.fingerprint_version
+            AND b.routing_hash=a.routing_hash
+        WHERE e.task_id=? AND a.project_id=? AND a.experiment='prompt' AND a.variant='candidate'
+            AND a.fingerprint_version=? AND a.harness=? AND a.role=? AND e.planned_profile=?''',
+                            (run['id'], run['task_id'], run['project_id'], FINGERPRINT_VERSION,
+                             run['harness'], run['role'], run['profile'])).fetchone()
+    if baseline is None:
+        raise ValueError('Profile rollback requires the verified candidate launch and its paired baseline')
+    if baseline[0] != digest({'role': run['role'], 'instructions': instructions}):
+        raise ValueError('Profile rollback instructions differ from the paired baseline')
+
+
 def record_inputs(conn, run_id, task_id, config, route, role, instructions, argv_prompt, continuation):
     enrolled = conn.execute("""SELECT 1 FROM sqlite_master
         WHERE type='table' AND name='pilot_enrollments'""").fetchone()

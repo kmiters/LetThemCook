@@ -13,11 +13,11 @@ from pathlib import Path
 
 from ltc_endpoint import verify_callback
 from ltc_harness import EFFORTS, resolve_route
-from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs
-from ltc_prompt import ROLES, cook_instructions
+from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs, verify_short_assignment
+from ltc_prompt import ROLES, cook_instructions, record_short_brief, short_brief
 from ltc_routing import RoutingDecision, add_dispatch_options, requires_handoff
 from ltc_workspace import check_member_worktree, checked_member_path, member_for_task, member_prompt
-from ltc_registry import connect, cook_reporting_context, ensure_runs, start_run, terminal_name
+from ltc_registry import connect, cook_reporting_context, ensure_runs, get_brief, start_run, terminal_name
 from ltc_worktree import record_creation
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,9 +42,12 @@ def main():
     parser.add_argument('--task-id', type=int, help='Registry task ID for recording this launch')
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')), help='Registry database')
     parser.add_argument('--config', default=str(ROOT / 'config.json'), help='JSON configuration')
+    parser.add_argument('--short-prompts', action='store_true', help='Use short-v1 for an enrolled prompt candidate')
     args = parser.parse_args()
     if not re.fullmatch(r'[a-z0-9_-]{1,32}', args.name) or not re.fullmatch(r'[a-zA-Z0-9_-]+', args.space) or not args.task.strip():
         parser.error('Invalid name, space or empty task')
+    if args.short_prompts and (args.task_id is None or not (args.chef or os.environ.get('HC_TERMINAL_ID'))):
+        parser.error('short-v1 requires a registered task and verified Chef')
 
     config_path = Path(args.config).resolve()
     config = json.loads(config_path.read_text())
@@ -66,7 +69,9 @@ def main():
             raise ValueError(f'Registry not found: {db_path}')
         conn = connect(db_path)
         conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute('SELECT projects.id, projects.path, projects.space, tasks.title, tasks.status, projects.name FROM tasks JOIN projects ON projects.id = tasks.project_id WHERE tasks.id = ?', (args.task_id,)).fetchone()
+        row = conn.execute('''SELECT projects.id, projects.path, projects.space, tasks.title, tasks.status,
+            projects.name, tasks.description FROM tasks JOIN projects ON projects.id = tasks.project_id
+            WHERE tasks.id = ?''', (args.task_id,)).fetchone()
         if row is None or row[2] != args.space:
             raise ValueError('Task, project checkout and Space do not match the registry')
         if row[4] in ('done', 'cancelled'):
@@ -98,8 +103,15 @@ def main():
         if conn is not None and requires_handoff(conn, args.task_id, decision):
             raise ValueError('This routing task already has an allocated run; inspect it and use verified resume')
         failure = 'prompt_preparation'
-        cook_prompt = cook_instructions(config, config_path.parent, args.role)
-        prompt = cook_prompt + '\n\n# Task\n' + args.task + '\n\nYour worktree: ' + str(target) + context
+        cook_prompt = cook_instructions(config, config_path.parent, args.role, short=args.short_prompts)
+        if args.short_prompts:
+            verify_short_assignment(conn, row[0], args.task_id, config, route, args.role, cook_prompt)
+            brief = short_brief({'id': args.task_id, 'title': row[3], 'description': row[6],
+                                 'brief': get_brief(conn, args.task_id)})
+            task_prompt = '\n\n# Assigned task data\n' + brief
+        else:
+            task_prompt = '\n\n# Task\n' + args.task
+        prompt = cook_prompt + task_prompt + '\n\nYour worktree: ' + str(target) + context
         failure = 'harness_preparation'
         harness_cmd = route.command(prompt, claude_session_id=session_id)
     except (OSError, KeyError, TypeError, ValueError):
@@ -112,6 +124,8 @@ def main():
         run_id = start_run(conn, args.task_id, row[0], args.space, target, base,
                            os.environ.get('HC_SESSION') or 'default', args.name, route, session_id, role=args.role)
         decision.record(conn, args.task_id, route, run_id=run_id)
+        if args.short_prompts:
+            record_short_brief(conn, run_id, brief)
         measured = record_inputs(conn, run_id, args.task_id, config, route, args.role,
                                  cook_prompt, harness_cmd[-1], 'initial')
         if member:

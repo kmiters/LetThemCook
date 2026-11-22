@@ -34,8 +34,10 @@ COMMANDS = {
     'task_update': ('ltc-db task update', ('task_id',), ('title', 'status', *BRIEF)),
     'task_show': ('ltc-db task show', ('task_id',), ('report',)),
     'run_show': ('ltc-db run show', ('run_id',), ()),
-    'dispatch': ('ltc-cook', ('@project', 'task_id'), ('profile', 'role', 'harness', 'routing_reason', 'routing_note')),
-    'resume': ('ltc-resume', ('run_id',), ('native', 'fresh', 'profile', 'escalation_reason', 'routing_note')),
+    'dispatch': ('ltc-cook', ('@project', 'task_id'),
+                 ('profile', 'role', 'harness', 'routing_reason', 'routing_note', 'short_prompts')),
+    'resume': ('ltc-resume', ('run_id',),
+               ('native', 'fresh', 'profile', 'escalation_reason', 'routing_note', 'baseline_prompts')),
     'send': ('ltc-cook-control send', ('run_id', 'message'), ()),
     'check': ('ltc-cook-control check', ('run_id',), ()),
     'close': ('ltc-cook-control close', ('run_id',), ()),
@@ -62,7 +64,7 @@ READS = {
              'with member, and optionally narrow output with a literal path.', (), ('run_id', 'member', 'path')),
 }
 INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset'}
-FLAGS = {'fresh', 'native', 'check', 'installation'}
+FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts'}
 
 
 def definition(name):

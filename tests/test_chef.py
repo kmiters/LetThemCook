@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,24 @@ else:
             self.assertNotIn('viewMode', settings)
             self.assertIn('SessionStart', settings['hooks'])
             self.assertIn('PostToolUse', settings['hooks'])
+
+            (root / 'tabs').write_text('[]')
+            rejected = subprocess.run(cmd + ['--prompt-variant', 'short-v1'], env=env, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            variant = cmd + ['--use-claude-display-settings', '--prompt-variant', 'short-v1', 'app']
+            short = json.loads(subprocess.check_output(variant, env=env))[0]
+            args = json.loads((root / 'args').read_text())
+            short_argv = json.loads(args[args.index('--argv') + 1])
+            self.assertEqual(short_argv[:-1], argv[:-1])
+            self.assertEqual(short['prompt_variant'], 'short-v1')
+            self.assertEqual(short['argv_prompt_bytes'], len(short_argv[-1].encode('utf-8')))
+            self.assertLess(short['argv_prompt_bytes'], len(argv[-1].encode('utf-8')))
+            self.assertIn('Dispatch every deliverable and revision', short_argv[-1])
+            self.assertIn('grant no permission', short_argv[-1])
+            self.assertIn('Project name: app', short_argv[-1])
+            guide = (ROOT / 'prompts/short-v1/events.md').read_bytes()
+            self.assertIn(sha256(guide).hexdigest(), short_argv[-1])
+            self.assertEqual(json.loads(subprocess.check_output(variant, env=env))[0]['status'], 'already_present')
 
     def test_old_database_is_migrated(self):
         import sqlite3

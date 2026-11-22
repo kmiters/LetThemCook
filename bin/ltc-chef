@@ -2,6 +2,7 @@
 """Start one project Chef in each registered, open Herdr Space."""
 import argparse
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+from ltc_prompt import short_instructions
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -77,6 +80,8 @@ def main():
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
     parser.add_argument('--watch', action='store_true', help='Keep synchronizing open Spaces')
     parser.add_argument('--onboarding', action='store_true', help='Deliver the pending setup handoff to one Chef')
+    parser.add_argument('--prompt-variant', choices=('baseline', 'short-v1'),
+                        help='Select and fingerprint the prompt for one new Chef')
     parser.add_argument('--use-codex-display-settings', action='store_true',
                         help='Use your Codex transcript and folding settings for new Chefs')
     parser.add_argument('--use-claude-display-settings', action='store_true',
@@ -86,6 +91,8 @@ def main():
     args = parser.parse_args()
     if args.onboarding and (not args.project or args.watch):
         parser.error('--onboarding requires a single project and a one-shot launch')
+    if args.prompt_variant and (not args.project or args.watch or args.onboarding):
+        parser.error('--prompt-variant requires one project without --watch or --onboarding')
     if args.interval < 1:
         parser.error('--interval must be positive')
     if args.watch:
@@ -133,7 +140,10 @@ def main():
             if matching:
                 report.update(status='already_present', tabs=[t['id'] for t in matching])
             else:
-                prompt = (ROOT / 'prompts' / 'chef.md').read_text()
+                prompt = (short_instructions('chef') if args.prompt_variant == 'short-v1'
+                          else (ROOT / 'prompts' / 'chef.md').read_text())
+                if args.prompt_variant:
+                    instructions_sha256 = sha256(prompt.encode('utf-8')).hexdigest()
                 prompt += ('\n\n# Assigned project\nProject name: ' + project['name'] + '\nCheckout: ' + str(path)
                            + '\nHerdr Space ID: ' + space_id + '\nRegistry: ' + str(Path(args.db).expanduser().resolve())
                            + '\nLetThemCook directory: ' + str(ROOT)
@@ -195,6 +205,9 @@ def main():
                     raise ValueError('Unknown project Chef harness')
                 output = run(['herdr-app', 'do', 'tab.new', '--name', name, '--space', space_id,
                               '--folder', str(path), '--argv', json.dumps(argv), '--focus', 'false'])
+                if args.prompt_variant:
+                    report.update(prompt_variant=args.prompt_variant, instructions_sha256=instructions_sha256,
+                                  argv_prompt_bytes=len(prompt.encode('utf-8')))
                 report.update(harness=harness, readiness='Awaiting Chef registration. Review and trust native hooks only if desired. Check hook, workspace trust, or sign-in prompts.')
                 report.update(status='started', result=json.loads(output))
         except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
