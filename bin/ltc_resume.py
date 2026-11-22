@@ -221,7 +221,12 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         if member:
             prompt += member_prompt(member, run['project_path'])
         failure = 'harness_preparation'
-        harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id, resume=native)
+        from ltc_cook_isolation import enabled, wrap
+
+        if native and enabled(db):
+            raise ValueError('Isolated Cook cannot use host conversation storage. Resume with --fresh.')
+        harness_cmd = wrap(db, delivery, route.command(prompt + ack_prompt(ROOT, db, delivery),
+                                                        claude_session_id=session_id, resume=native))
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         decision.record(conn, run['task_id'], route, failure=failure)
         reject(conn, run['task_id'], failure)
