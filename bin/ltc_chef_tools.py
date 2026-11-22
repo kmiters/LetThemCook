@@ -24,6 +24,8 @@ from ltc_workspace import checked_member_path, check_member_worktree, member_for
 # @project is supplied by the launcher. No request can select a DB, config, shell,
 # executable, environment, worktree destination or unregistered terminal.
 BRIEF = ('description', *BRIEF_FIELDS)
+ONBOARD_OPTIONS = ('goal', 'name', 'space', 'harness', 'retry_missing')
+BOSS_ONBOARDING = {'onboard_project', 'create_project'}
 COMMANDS = {
     'bind': ('ltc-watch start', ('@project',), ()),
     'status': ('ltc-status', ('@project',), ()),
@@ -47,7 +49,8 @@ COMMANDS = {
     'wait': ('ltc-wait', ('@project',), ('ack', 'check')),
     'board': ('ltc-tasks', ('@project',), ()),
     'receive_handoff': ('ltc-onboard receive', ('@project',), ()),
-    'onboard_project': ('ltc-onboard project', ('folder',), ('goal', 'name', 'space')),
+    'onboard_project': ('ltc-onboard project', ('folder',), ONBOARD_OPTIONS),
+    'create_project': ('ltc-onboard create', ('folder',), (*ONBOARD_OPTIONS, 'confirm_init')),
     'review_open': ('ltc-lavish open', ('@project', 'url'), ('member',)),
     'review_html': ('ltc-lavish html', ('@project', 'file'), ('member',)),
     'review_resume': ('ltc-lavish resume', ('@project', 'review'), ('member',)),
@@ -65,7 +68,7 @@ READS = {
              'with member, and optionally narrow output with a literal path.', (), ('run_id', 'member', 'path')),
 }
 INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset'}
-FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts'}
+FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts', 'confirm_init'}
 
 
 def definition(name):
@@ -93,8 +96,15 @@ def definition(name):
     if name == 'board':
         properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
     required = [k for k in positional if k != '@project']
-    if name == 'onboard_project':
+    if name in BOSS_ONBOARDING:
         required.append('goal')
+        properties['harness']['enum'] = ['codex', 'claude']
+        properties['retry_missing'].update(enum=['space', 'chef'], description=(
+            'Use only after checking the same local Herdr Desktop and confirming the prior request has finished '
+            'and the resource is absent. Ordinary retries omit this field.'))
+    if name == 'create_project':
+        required.append('confirm_init')
+        properties['confirm_init']['description'] = 'True after the user approves Git initialization and the empty initial commit.'
     return {'name': name, 'description': description, 'inputSchema': {
         'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}}
 
@@ -208,7 +218,7 @@ def execute(name, args, db, project, root, harness, pages):
             if run['space'] != row['space']:
                 raise ValueError('Run is outside the current project Space')
             require_split_cleanup(BIN)
-        if name == 'onboard_project' and root != BIN.parent:
+        if name in BOSS_ONBOARDING and root != BIN.parent:
             raise ValueError('Only the installation Chef can register projects')
         if name == 'diff':
             directory, base = root, 'HEAD'
@@ -300,7 +310,8 @@ def serve(db, project, root, harness):
                 result = {'protocolVersion': version, 'capabilities': {'tools': {}},
                           'serverInfo': {'name': 'ltc_chef', 'version': '1'}}
             elif method == 'tools/list':
-                result = {'tools': [definition(k) for k in (*COMMANDS, *READS)]}
+                result = {'tools': [definition(k) for k in (*COMMANDS, *READS)
+                                    if k not in BOSS_ONBOARDING or root == BIN.parent]}
             elif method == 'tools/call':
                 params = req['params']
                 try:

@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -17,6 +19,9 @@ from pathlib import Path
 state = Path(os.environ['DESKTOP_STATE'])
 spaces = json.loads(state.read_text())
 args = sys.argv[1:]
+if args == ['--version']:
+    print('herdr-app test-version')
+    sys.exit()
 if args == ['ls']:
     if os.environ.get('WINDOW_CLOSED'): sys.exit('window closed')
     print(json.dumps({'spaces': spaces}))
@@ -24,7 +29,9 @@ if args == ['ls']:
 assert args[0] == 'do'
 fields = dict(zip(args[2::2], args[3::2]))
 assert fields['--focus'] == 'false'
+if os.environ.get('FAIL_BEFORE') == args[1]: sys.exit('dispatch failed')
 if args[1] == 'space.new':
+    assert fields['--machine'] == ''
     sid = 's' + str(len(spaces) + 1)
     spaces.append({'id': sid, 'name': fields['--name'], 'machine': None,
                    'folder': fields['--folder'], 'tabs': []})
@@ -37,6 +44,7 @@ else:
                           'terminals': [{'terminal': 'term-' + tab}]})
     result = {'space': space['id'], 'tab': tab}
 state.write_text(json.dumps(spaces))
+if os.environ.get('LOSE_REPLY') == args[1]: sys.exit('response lost')
 print(json.dumps(result))
 """
 
@@ -46,7 +54,9 @@ from pathlib import Path
 state = Path(os.environ['CORE_STATE'])
 terminals = json.loads(state.read_text())
 args = sys.argv[1:]
-if args[0] == 'get':
+if args == ['--version']:
+    print('hc test-version')
+elif args[0] == 'get':
     if args[1] not in terminals: sys.exit(3)
     print(json.dumps(terminals[args[1]]))
 elif args[0] == 'label':
@@ -73,7 +83,8 @@ class OnboardingTest(unittest.TestCase):
         self.install = self.tmp / 'LTC clone'
         self.project = self.tmp / 'App Design'
         for path in (self.install, self.project):
-            subprocess.run(['git', 'clone', '--quiet', '--no-local', '--depth=1', str(ROOT), str(path)],
+            subprocess.run(['git', '-c', 'advice.detachedHead=false', 'clone', '--quiet', '--no-local',
+                            '--depth=1', str(ROOT), str(path)],
                            check=True)
         # Overlay precisely the working copy under test onto a committed clone with a fresh registry.
         for directory in ('bin', 'prompts'):
@@ -89,13 +100,15 @@ class OnboardingTest(unittest.TestCase):
         self.core.write_text('{}')
         commands = self.tmp / 'commands'
         commands.mkdir()
-        for name, code in [('herdr-app', DESKTOP), ('hc', CORE), ('codex', '#!/bin/sh\nexit 0'),
-                           ('claude', '#!/bin/sh\nexit 0')]:
+        for name, code in [('herdr-app', DESKTOP), ('hc', CORE), ('codex', '#!/bin/sh\necho codex-test'),
+                           ('claude', '#!/bin/sh\necho claude-test')]:
             path = commands / name
             path.write_text(code)
             path.chmod(0o755)
         self.env = dict(os.environ, PATH=f'{commands}:/usr/bin:/bin', DESKTOP_STATE=str(self.desktop),
-                        CORE_STATE=str(self.core))
+                        CORE_STATE=str(self.core), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                        GIT_AUTHOR_NAME='Onboarding test', GIT_AUTHOR_EMAIL='author@example.invalid',
+                        GIT_COMMITTER_NAME='Onboarding test', GIT_COMMITTER_EMAIL='committer@example.invalid')
         for key in ('HC_TERMINAL_ID', 'HC_SESSION', 'HC_SOCKET', 'LTC_DB'):
             self.env.pop(key, None)
 
@@ -127,6 +140,21 @@ class OnboardingTest(unittest.TestCase):
         self.call('ltc-watch', 'start', name, address=address)
         self.call('ltc-status', name, address=address)
         return address
+
+    def boss(self):
+        self.onboard('root', '--harness', 'codex')
+        return self.bind(self.spaces()[1], 'LetThemCook')
+
+    def boss_rpc(self, address, method, env=None, **params):
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
+        result = subprocess.run([sys.executable, '-I', str(self.install / 'bin/ltc_chef_tools.py'),
+                                 'codex', str(self.db), 'LetThemCook', str(self.install)],
+                                input=json.dumps(request) + '\n', capture_output=True, text=True,
+                                check=True, timeout=15, env=dict(self.env, HC_TERMINAL_ID=address, **(env or {})))
+        return json.loads(result.stdout)['result']
+
+    def git(self, path, *args):
+        return subprocess.check_output(['git', '-C', str(path), *args], env=self.env, text=True).strip()
 
     def flow(self, harness):
         args = ('root', '--harness', harness, '--language', 'Polish')
@@ -238,3 +266,162 @@ class OnboardingTest(unittest.TestCase):
         self.onboard(*args, '--space', 'remote', error='no longer available')
         self.assertEqual(self.onboard(*args, '--space', 'two')['space'], 'Kitchen two')
         self.assertEqual([len(s['tabs']) for s in self.spaces()], [0, 0, 1])
+
+    def test_preflight_reports_versions_and_missing_dependency_without_registry(self):
+        result = self.onboard('preflight', '--harness', 'codex')
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['dependencies']['hc']['version'], 'hc test-version')
+        self.assertEqual(result['desktop']['status'], 'reachable')
+        self.assertFalse(result['dependencies']['tailscale']['required'])
+        self.assertFalse(result['dependencies']['chrome']['required'])
+        (self.tmp / 'commands/claude').unlink()
+        blocked = self.onboard('preflight', '--harness', 'claude', WINDOW_CLOSED='1')
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('brew install --cask claude-code', blocked['dependencies']['claude']['next'])
+        self.assertIn('Open Herdr Desktop', blocked['desktop']['next'])
+        self.assertFalse(self.db.exists())
+        self.assertEqual(self.spaces(), [self.other])
+
+    def test_legacy_registry_preserves_project_and_task_history(self):
+        self.db.parent.mkdir()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript('''CREATE TABLE projects (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id),
+                title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'todo',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);''')
+            conn.execute('INSERT INTO projects(id,name,path,description) VALUES (7,?,?,?)',
+                         ('Existing app', str(self.project), 'Keep this'))
+            conn.execute("INSERT INTO tasks(id,project_id,title,status) VALUES (77,7,'Earlier work','done')")
+        boss = self.boss()
+        self.onboard('add', '--goal', 'Follow up', str(self.project), address=boss)
+        project = self.call('ltc-db', 'project', 'show', 'Existing app')
+        self.assertEqual((project['id'], project['description'], project['chef_harness']), (7, 'Keep this', 'codex'))
+        task = self.call('ltc-db', 'task', 'show', '77')
+        self.assertEqual((task['project'], task['title'], task['status']), ('Existing app', 'Earlier work', 'done'))
+
+    def test_add_reconciles_lost_space_and_chef_responses_without_touching_checkout(self):
+        boss = self.boss()
+        original = self.git(self.project, 'rev-parse', 'HEAD')
+        (self.project / 'draft.txt').write_text('preserve this local work')
+        args = ('add', '--harness', 'claude', '--goal', 'Review design', str(self.project))
+        self.onboard(*args, address=boss, LOSE_REPLY='space.new', error='Uncertain Space creation')
+        self.onboard(*args, address=boss, WINDOW_CLOSED='1', error='Open Herdr Desktop')
+        self.onboard(*args, address=boss, LOSE_REPLY='tab.new', error='Uncertain Chef launch')
+        result = self.onboard(*args, address=boss)
+        self.assertEqual(result['status'], 'awaiting_registration')
+        project_space = self.spaces()[2]
+        self.assertEqual(len(self.spaces()), 3)
+        self.assertEqual(len(project_space['tabs']), 1)
+        self.assertEqual(self.call('ltc-db', 'project', 'show', self.project.name)['chef_harness'], 'claude')
+        chef = self.bind(project_space, self.project.name)
+        self.assertEqual(self.onboard('receive', self.project.name, address=chef), {'goal': 'Review design'})
+        self.assertEqual(self.onboard(*args, address=boss)['status'], 'bound')
+        self.assertEqual(self.git(self.project, 'rev-parse', 'HEAD'), original)
+        self.assertEqual(self.git(self.project, 'status', '--short'), '?? draft.txt')
+
+    def test_absent_results_require_explicit_retry_for_each_external_action(self):
+        boss = self.boss()
+        args = ('add', '--goal', 'Goal', str(self.project))
+        self.onboard(*args, address=boss, FAIL_BEFORE='space.new', error='Uncertain Space creation')
+        self.onboard(*args, address=boss, error='--retry-missing space')
+        self.assertEqual(len(self.spaces()), 2)
+        self.onboard(*args, '--retry-missing', 'space', address=boss, FAIL_BEFORE='tab.new',
+                     error='Uncertain Chef launch')
+        self.onboard(*args, address=boss, error='--retry-missing chef')
+        self.assertEqual(self.spaces()[2]['tabs'], [])
+        self.onboard(*args, '--retry-missing', 'chef', address=boss)
+        self.assertEqual(len(self.spaces()), 3)
+        self.assertEqual(len(self.spaces()[2]['tabs']), 1)
+
+    def test_registration_failure_reuses_the_observed_space(self):
+        boss = self.boss()
+        args = ('add', '--goal', 'Goal', str(self.project))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""CREATE TRIGGER test_registration_failure BEFORE INSERT ON projects
+                BEGIN SELECT RAISE(ABORT,'simulated registration failure'); END""")
+        self.onboard(*args, address=boss, error='simulated registration failure')
+        space = self.spaces()[2]
+        self.assertEqual(space['tabs'], [])
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('DROP TRIGGER test_registration_failure')
+        self.assertEqual(self.onboard(*args, address=boss)['space_id'], space['id'])
+        self.assertEqual(len(self.spaces()), 3)
+        self.assertEqual(len(self.spaces()[2]['tabs']), 1)
+
+    def test_boss_mcp_create_requires_boolean_consent_and_forwards_verified_retry(self):
+        boss = self.boss()
+        listed = self.boss_rpc(boss, 'tools/list')['tools']
+        create = next(tool for tool in listed if tool['name'] == 'create_project')
+        self.assertIn('confirm_init', create['inputSchema']['required'])
+        handoff = self.boss_rpc(boss, 'tools/call', name='receive_handoff')
+        self.assertEqual(json.loads(handoff['content'][0]['text'])['question_language'], 'English')
+        path = self.tmp / 'New project via Boss'
+
+        def create_via_mcp(address=boss, env=None, **options):
+            return self.boss_rpc(address, 'tools/call', env=env, name='create_project', arguments={
+                'folder': str(path), 'goal': 'Local project', **options})
+
+        for options in ({}, {'confirm_init': 'true'}, {'confirm_init': False},
+                        {'confirm_init': True, 'address': 'unbound'}):
+            self.assertTrue(create_via_mcp(**options)['isError'])
+        self.assertFalse(path.exists())
+        interrupted = create_via_mcp(confirm_init=True, env={'FAIL_BEFORE': 'tab.new'})
+        self.assertTrue(interrupted['isError'])
+        self.assertIn('Uncertain Chef launch', interrupted['content'][0]['text'])
+        self.assertEqual(self.git(path, 'log', '-1', '--format=%s'), 'Initial commit')
+        result = create_via_mcp(confirm_init=True)
+        self.assertIn('--retry-missing chef', result['content'][0]['text'])
+        resumed = create_via_mcp(confirm_init=True, retry_missing='chef')
+        self.assertFalse(resumed.get('isError'), resumed)
+        self.assertEqual(json.loads(resumed['content'][0]['text'])['status'], 'awaiting_registration')
+        self.assertEqual(len(self.spaces()), 3)
+        self.assertEqual(len(self.spaces()[2]['tabs']), 1)
+
+    def test_create_requires_consent_and_resumes_initial_commit_failure(self):
+        boss = self.boss()
+        path = self.tmp / 'Fresh repo'
+        args = ('create', '--goal', 'New local project', str(path))
+        self.onboard(*args, address=boss, error='--confirm-init')
+        self.onboard(*args, '--confirm-init', address='other-terminal', error='does not match')
+        self.onboard(*args, '--confirm-init', address=boss, WINDOW_CLOSED='1', error='Open Herdr Desktop')
+        self.assertFalse(path.exists())
+        self.onboard(*args, '--confirm-init', address=boss, GIT_AUTHOR_NAME='', error='First commit could not be confirmed')
+        self.assertTrue((path / '.git').is_dir())
+        self.assertEqual(len(self.spaces()), 2)
+        self.onboard(*args, address=boss, LOSE_REPLY='space.new', error='Uncertain Space creation')
+        first_head = self.git(path, 'rev-parse', 'HEAD')
+        self.assertEqual(self.git(path, 'branch', '--show-current'), 'main')
+        self.assertEqual(self.git(path, 'remote'), '')
+        self.assertEqual(self.git(path, 'ls-tree', '-r', 'HEAD'), '')
+        self.onboard(*args, address=boss)
+        self.onboard(*args, address=boss)
+        self.assertEqual(self.git(path, 'rev-parse', 'HEAD'), first_head)
+        self.assertEqual(len(self.spaces()), 3)
+        self.assertEqual(len(self.spaces()[2]['tabs']), 1)
+
+    def test_create_refuses_existing_nested_and_replaced_folders(self):
+        boss = self.boss()
+        link = self.tmp / 'link'
+        destination = self.tmp / 'unused'
+        link.symlink_to(destination)
+        for path, error in [(self.project, 'needs a new folder'),
+                            (self.project / 'nested', 'outside any existing Git repository'),
+                            (link, 'symbolic link')]:
+            self.onboard('create', '--goal', 'Goal', '--confirm-init', str(path), address=boss, error=error)
+        path = self.tmp / 'replaced'
+        args = ('create', '--goal', 'Goal', '--confirm-init', str(path))
+        self.onboard(*args, address=boss, GIT_AUTHOR_NAME='', error='First commit could not be confirmed')
+        (path / '.git').rename(path / 'old-git')
+        self.git(path, 'init', '-q', '--initial-branch=main', '--template=')
+        self.onboard(*args, address=boss, error='repository identity changed')
+        path.rename(self.tmp / 'original')
+        path.mkdir()
+        self.onboard(*args, address=boss, error='Uncertain folder creation')
+        self.assertEqual(list(path.iterdir()), [])
+        self.assertFalse((self.project / 'nested').exists())
+        self.assertFalse(destination.exists())
+        self.assertEqual(len(self.spaces()), 2)
