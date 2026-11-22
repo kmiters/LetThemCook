@@ -264,7 +264,10 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
         if preview := previews.get(task['id']):
             phase = plain_markdown(preview['state'].replace('_', ' '))
             link = preview.get('url')
-            status += ' · ' + (preview_link(link, 'Live preview') if link else 'Live preview ' + phase)
+            label = 'Interactive preview' if preview.get('interactive') else 'Live preview'
+            status += ' · ' + (preview_link(link, label) if link else label + ' ' + phase)
+            if preview.get('notice'):
+                status += ' · ' + plain_markdown(preview['notice'])
         lines.append(f'- **{identity}** — {status}')
     for service in services:
         if service['kind'] != 'branch':

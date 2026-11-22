@@ -123,10 +123,9 @@ HTTP traffic between Tailnet devices is encrypted by the tunnel. Browsers
 still see HTTP, so HTTPS-only browser features are unavailable. The
 guarded preview supports read-only pages and assets, including font downloads.
 Use a trusted app whose GET and HEAD endpoints are safe to invoke.
-The current guard permits only GET and HEAD on both HTTP and HTTPS.
-The interactive follow-up covers same-origin forms, app sessions and
-WebSocket/HMR. Review those features on the host until that profile is
-available. [Tailscale HTTPS and browser behavior](https://tailscale.com/docs/how-to/set-up-https-certificates)
+The default guard permits only GET and HEAD on both HTTP and HTTPS.
+A separately opted-in interactive profile can exercise same-origin forms and
+WebSockets with disposable data. [Tailscale HTTPS and browser behavior](https://tailscale.com/docs/how-to/set-up-https-certificates)
 
 The host-side probe can confirm it reached the protected gateway without
 being a listed reviewer. Before sharing, have a reviewer on an approved
@@ -234,58 +233,77 @@ text with project-scoped and stale observations. Before enabling the workflow
 on a real project, approve its profile, login agent and Tailnet port grants.
 Live approval still requires the reviewer-device checks described above.
 
-### Interactive preview follow-up
+### Interactive Tailnet preview
 
-Keep the GET/HEAD profile as the default. Add a separate, opt-in interactive
-profile with browser-trusted HTTPS and WSS. It depends on the guarded reviewer
-check, a verified certificate for the preview origin, and dedicated test
-backends with disposable data and credentials. The normal lifecycle must
-already be able to withdraw a preview, close its connections and prevent
-cleanup from removing its worktree until shutdown is recorded. The current
-node's lack of HTTPS certificate eligibility leaves interactive Tailnet
-review pending. Scope the follow-up to one pilot application and its approved
-recipient list. Before enabling live acceptance, confirm these prerequisites:
+Use this opt-in only with a trusted preview backend running on disposable data
+without production accounts or credentials. Verify the reviewers' exact
+Tailscale logins and establish port grants before starting the preview. Add an
+`interactive` block to the guarded profile on a dedicated port:
 
-- A dedicated preview origin with a browser-trusted certificate and grants
-  for the pilot recipients. The operator owns any Tailnet certificate or
-  policy change.
-- A disposable app backend with known same-origin form actions, CSRF
-  validation and known WebSocket/HMR paths and subprotocols. Use fixture
-  credentials and data.
-- A review of the chosen WebSocket runtime and separate dependency approval
-  if it is needed. Validate it through the repository's approved test runner
-  and the managed finalization path.
-- A second authorized user-owned Tailnet device and a denied-account check
-  for the pilot, including withdrawal of an established socket before
-  cleanup can remove the worktree.
+```json
+{
+  "http_port": 23105,
+  "reviewer_logins": ["reviewer@example.com"],
+  "interactive": {
+    "allow_http": true,
+    "form_paths": ["/feedback"],
+    "websocket_paths": {"/events": "preview-v1"}
+  }
+}
+```
 
-- **Forms.** Allow explicit method and path pairs on the assigned backend,
-  starting with same-origin POST to declared form actions. Check the exact
-  origin and reviewer before forwarding. Require the app's CSRF token
-  validation before writes. Set body and upload limits, timeouts and per-user
-  request limits. Scope any preview session to the current task, reviewer and
-  origin. Use Secure, HttpOnly and appropriate SameSite cookies for app
-  sessions and keep production credentials out of the fixture. Test an
-  allowed submission, invalid or missing CSRF, a different origin, an
-  unlisted user, and an oversized body.
-  [OWASP CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
-- **WebSocket and HMR.** Allow upgrades on declared paths and subprotocols.
-  Verify the reviewer and exact browser origin before opening the upstream
-  connection. Use a maintained WebSocket implementation with per-reviewer
-  connection limits, message-size limits and idle deadlines. Keep
-  app-level authorization for messages that change state. Track active
-  sockets and close them on withdrawal, access revocation, expiry or
-  backend replacement. Test an allowed WSS/HMR flow, wrong or missing
-  Origin, missing identity, a rejected upgrade, oversized messages and
-  closure of an active socket.
-  [OWASP WebSocket security](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
+Also supply `tailnet` and the ordinary backend fields. An optional
+`https_port` lets the manager prefer HTTPS/WSS if a trusted certificate is
+available. `allow_http` explicitly opts this preview into HTTP and `ws://`
+inside the encrypted Tailnet when HTTPS is unavailable. The URL remains
+HTTP to the browser. Whatsup and the JSON status expose the certificate
+limitation when HTTP is selected. Browsers or app features requiring a secure
+origin may still require HTTPS. HTTPS-only interactive profiles stay
+local-only if the node cannot obtain a certificate.
+[Tailscale HTTPS and browser behavior](https://tailscale.com/docs/how-to/set-up-https-certificates)
 
-Run the follow-up against isolated loopback fixtures first, then verify a
-form submission and a WebSocket reconnect from an approved second Tailnet
-device. Include a denied reviewer as a negative check and confirm the
-existing GET/HEAD profile still refuses POST and Upgrade. The follow-up
-depends on an approved HTTPS endpoint and, if needed, separate authorization
-to install a WebSocket dependency.
+- **Forms.** The gateway accepts bounded URL-encoded POST only on literal
+  listed paths. The request needs the exact browser Origin and a
+  reviewer-bound CSRF token. Same-origin JavaScript obtains the token from
+  `GET /.well-known/ltc-preview-csrf` and sends it as
+  `X-LTC-Preview-CSRF` on submit. A plain form needs a small submit handler
+  to set that header. Preserve the app's validation and authorization before
+  writes. The gateway withholds cookies, authorization headers and the
+  gateway token from the backend. Cross-origin redirects are refused in
+  interactive profiles. Forms that require cookies, credentials, file uploads
+  or JSON bodies remain outside this mode.
+- **WebSocket.** The gateway verifies the reviewer, exact Origin, literal
+  upgrade path and the configured subprotocol before it opens the backend
+  connection. Use `null` for a path with no subprotocol. It validates the
+  backend's 101 handshake and relays a bounded stream. The app remains
+  responsible for parsing frames, authorizing messages, and enforcing
+  application-specific message limits. Connections are limited per reviewer,
+  idle time and total lifetime. Withdrawal closes both sides and waits for
+  active streams to drain before recording the stop receipt. URL queries,
+  WebSocket extensions, and HMR setups that rely on query tokens are outside
+  this mode. [OWASP WebSocket security](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
+
+An example same-origin form handler sends only synthetic data:
+
+```js
+const auth = await fetch("/.well-known/ltc-preview-csrf", { credentials: "omit" });
+if (!auth.ok) throw new Error("Preview reviewer verification failed");
+const { token } = await auth.json();
+const result = await fetch("/feedback", {
+  method: "POST",
+  credentials: "omit",
+  headers: { "X-LTC-Preview-CSRF": token },
+  body: new URLSearchParams({ message: "Synthetic preview feedback" })
+});
+if (!result.ok) throw new Error("Preview form submission failed");
+```
+
+For live acceptance, use an approved second Tailnet device to check the page,
+fonts, one allowed form submission and a WebSocket reconnect. Confirm a
+different account is denied and that withdrawing the preview disconnects an
+active socket before cleanup. Isolated tests exercise the gateway and
+simulated Serve path. A live review still depends on approved port grants,
+reviewer access and actual browser support for the selected origin.
 
 ### When HTTPS is unavailable
 

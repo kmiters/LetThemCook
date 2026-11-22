@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from ltc_launch import task_lock
 from ltc_registry import review_url
 from ltc_service_http import PreviewGate, gate_probe
+from ltc_service_interactive import validate_interactive
 from ltc_service_runtime import (
     Endpoint, HOST, Owned, check_listener, http_ok, listeners, route_entries,
     tailnet_config, tailnet_node, verified_route,
@@ -74,7 +75,7 @@ def tailnet_ports(settings):
 def profile(path, *, preview):
     data = json.loads(path.read_text())
     supported = {'argv', 'port', 'health', 'fonts', 'startup_seconds',
-                 'tailnet', 'https_port', 'http_port', 'reviewer_logins'}
+                 'tailnet', 'https_port', 'http_port', 'reviewer_logins', 'interactive'}
     if not isinstance(data, dict) or set(data) - supported:
         raise ValueError('Invalid service profile keys')
     argv = data.get('argv')
@@ -106,13 +107,17 @@ def profile(path, *, preview):
         if len(set(ports)) != len(ports):
             raise ValueError('HTTP and HTTPS need different Tailnet ports')
         reviewers = data.get('reviewer_logins')
-        if 'http_port' in data or 'reviewer_logins' in data:
+        if 'http_port' in data or 'reviewer_logins' in data or 'interactive' in data:
             if (not isinstance(reviewers, list) or not reviewers
                     or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._%+!&'=/-]+@[A-Za-z0-9.-]+", value)
                            for value in reviewers)
                     or len(set(reviewers)) != len(reviewers)):
                 raise ValueError('Provide explicit, unique Tailscale reviewer_logins for this preview')
-    elif {'tailnet', 'https_port', 'http_port', 'reviewer_logins'} & data.keys():
+        if 'interactive' in data:
+            validate_interactive(data['interactive'])
+            if not data['interactive'].get('allow_http') and 'https_port' not in data:
+                raise ValueError('Interactive previews require https_port or explicit interactive.allow_http')
+    elif {'tailnet', 'https_port', 'http_port', 'reviewer_logins', 'interactive'} & data.keys():
         raise ValueError('Branch service profiles have a loopback endpoint')
     return data
 
@@ -306,7 +311,7 @@ def status_rows(conn):
 def project_observations(db, project, valid_runs):
     """Read only the observations Whatsup can show to this project."""
     allowed = ('kind', 'task', 'run', 'member', 'branch', 'state', 'url',
-               'revision', 'target_revision', 'observed_at')
+               'revision', 'target_revision', 'observed_at', 'interactive', 'notice')
     try:
         path = service_db(db)
         if not path.exists():
@@ -363,6 +368,7 @@ class Service:
         self.route = None
         self.session = None
         self.route_url = None
+        self.https_eligible = None
         self.gate = None
         self.route_binding = None
         self.generation = None
@@ -460,13 +466,17 @@ class Manager:
     def share(self, service, spec):
         settings = spec['profile']
         node = tailnet_node(self.tailscale, settings['tailnet'])
+        service.https_eligible = node.has_https
         scheme = 'https' if node.has_https and 'https_port' in settings else 'http'
         if f'{scheme}_port' not in settings:
             raise ValueError('Tailscale HTTPS is not enabled for this MagicDNS name')
         port = settings[f'{scheme}_port']
         origin = f'{scheme}://{node.name}:{port}'
         reviewers = settings.get('reviewer_logins')
-        if scheme == 'http' and not reviewers:
+        interactive = settings.get('interactive')
+        if scheme == 'http' and interactive and not interactive.get('allow_http'):
+            raise ValueError('HTTPS unavailable and interactive HTTP is not authorized for this preview')
+        if (scheme == 'http' or interactive) and not reviewers:
             raise ValueError('Tailnet HTTP requires verified reviewer logins')
         if reviewers and (not node.native_tunnel or (scheme == 'http' and not node.address)):
             raise ValueError('Protected Serve needs a native Tailscale tunnel and a verified address for HTTP')
@@ -493,7 +503,8 @@ class Manager:
             endpoint = service.endpoint
             target = f'http://{HOST}:{endpoint.port}'
             if reviewers:
-                service.gate = endpoint = PreviewGate(origin, reviewers, service.endpoint.port)
+                options = {'interactive': interactive} if interactive else {}
+                service.gate = endpoint = PreviewGate(origin, reviewers, service.endpoint.port, **options)
                 target = endpoint.target
             log = self.runtime / f'{digest(spec)}.serve.log'
             args = [self.tailscale, 'serve', f'--{scheme}={port}', target]
@@ -605,6 +616,12 @@ class Manager:
                           source_dirty=bool(git(tree, 'status', '--porcelain').stdout))
             try:
                 result['url'] = self.share(service, spec)
+                if spec['profile'].get('interactive'):
+                    result['interactive'] = True
+                    if result['url'].startswith('http://'):
+                        message = ('The profile selected HTTP.' if service.https_eligible
+                                   else 'Tailscale HTTPS certificates are unavailable for this node.')
+                        result['notice'] = message + ' Interactive HTTP uses the Tailnet tunnel.'
             except ERRORS as error:
                 service.close_route()
                 result.update(state='local_only', url=None, problem=str(error))
