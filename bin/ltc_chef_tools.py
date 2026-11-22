@@ -66,6 +66,7 @@ COMMANDS = {
     'review_ack': ('ltc-lavish ack', ('@project', 'batch'), ('member',)),
     'review_report': ('ltc-lavish report', ('@project', 'task_id'), ('member', 'report_id')),
     'review_end': ('ltc-lavish end', ('@project', 'review'), ('member',)),
+    'verify_test': ('ltc-chef-test', ('@project', 'test_profile'), ('member',)),
 }
 READS = {
     'read_path': ('Read a regular text file or list a directory in the project or LTC installation. '
@@ -109,6 +110,8 @@ def definition(name):
         properties['cursor'] = {'type': 'string', 'description': 'Continuation from this Chef session'}
     if name == 'cleanup_status':
         description = 'Shared scheduler health and cleanup results and refusal IDs for the assigned project.'
+    if name == 'verify_test':
+        description = 'Run an operator-approved test profile on a disposable committed project snapshot.'
     if name == 'board':
         properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
     required = [k for k in positional if k != '@project']

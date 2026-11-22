@@ -56,10 +56,11 @@ def tool_result(request, harness, turn):
 
 
 class FixtureProvider(BaseHTTPRequestHandler):
-    def __init__(self, *args, harness, calls, requests, **kwargs):
+    def __init__(self, *args, harness, calls, requests, call_prefix, **kwargs):
         self.harness = harness
         self.calls = calls
         self.requests = requests
+        self.call_prefix = call_prefix
         super().__init__(*args, **kwargs)
 
     def do_POST(self):
@@ -77,7 +78,7 @@ class FixtureProvider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        for event, payload in events(turn, name, arguments):
+        for event, payload in events(f'{self.call_prefix}_{turn}', name, arguments):
             data = json.dumps(dict(payload, type=event))
             self.wfile.write(f'event: {event}\ndata: {data}\n\n'.encode())
 
@@ -123,6 +124,8 @@ class NativeChefTest(unittest.TestCase):
         self.registry('project', 'add', 'other', self.other, '--space', 'other-space')
         self.foreign_task = self.registry('task', 'add', 'other', 'Foreign task')['id']
         bind_chef(self.env, 'space')
+        identity = json.loads(self.env['TEST_CHEF'])
+        self.env['TEST_CHEF'] = json.dumps(dict(identity, cwd=str(self.repo), created_ms=1))
 
         self.terminal = self.root / 'terminal.json'
         self.executable('hc', """import json, os, sys
@@ -170,11 +173,11 @@ else:
     def registry(self, *args):
         return json.loads(self.run_local([BIN / 'ltc-db', *args]).stdout)
 
-    def launch(self, harness):
+    def launch(self, harness, resume=None):
         if not shutil.which(harness):
             self.skipTest(harness + ' CLI unavailable')
         self.registry('project', 'update', 'app', '--chef-harness', harness)
-        self.run_local([BIN / 'ltc-chef', 'app'])
+        self.run_local([BIN / 'ltc-chef', *(['--resume-session', resume] if resume else []), 'app'])
         if harness == 'claude':
             settings_dir = Path(self.env['CLAUDE_CONFIG_DIR'])
             settings_dir.mkdir(exist_ok=True)
@@ -193,20 +196,32 @@ else:
         self.env['ANTHROPIC_BASE_URL'] = base
         return []
 
-    def run_calls(self, harness, calls):
-        launch = self.launch(harness)
+    def run_calls(self, harness, calls, *, persist=False, resume=None, prompt='Fixture'):
+        launch = self.launch(harness, resume)
+        if resume:
+            launch = launch[:-2]
         requests = []
-        handler = partial(FixtureProvider, harness=harness, calls=calls, requests=requests)
+        call_prefix = 'resume' if resume else 'start'
+        handler = partial(FixtureProvider, harness=harness, calls=calls, requests=requests,
+                          call_prefix=call_prefix)
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             provider = self.configure_provider(harness, f'http://127.0.0.1:{server.server_port}')
             if harness == 'codex':
-                args = ['exec', '--ephemeral', '--skip-git-repo-check']
+                args = ['exec', '--skip-git-repo-check']
+                if resume:
+                    args.extend(['resume', resume])
+                elif not persist:
+                    args.append('--ephemeral')
             else:
-                args = ['-p', '--no-session-persistence', '--max-turns', str(len(calls) + 1)]
+                args = ['-p', '--max-turns', str(len(calls) + 1)]
+                if resume:
+                    args.extend(['--resume', resume])
+                elif not persist:
+                    args.append('--no-session-persistence')
             listener = threading.Thread(target=server.serve_forever)
             listener.start()
             try:
-                result = self.run_local([*launch, *provider, *args, '--', 'Fixture'], check=False)
+                result = self.run_local([*launch, *provider, *args, '--', prompt], check=False)
             finally:
                 server.shutdown()
                 listener.join()
@@ -217,11 +232,15 @@ else:
             if tool.get('name') == 'mcp__ltc_chef':
                 catalog.update('mcp__ltc_chef__' + item['name'] for item in tool.get('tools', []))
         self.assertFalse({'Write', 'Edit', 'Bash', 'Agent', 'apply_patch', 'exec_command', 'shell', 'mcp__other'} & catalog)
-        for name in ('whatsup', 'token_usage', 'cleanup_status', 'cleanup'):
+        for name in ('whatsup', 'token_usage', 'cleanup_status', 'cleanup', 'verify_test',
+                     'cook_authorize', 'cook_finalize', 'cook_finalization_status'):
             self.assertIn('mcp__ltc_chef__' + name, catalog)
+        self.assertFalse({'mcp__ltc_chef__onboard_project', 'mcp__ltc_chef__create_project'} & catalog)
         if harness == 'codex':
             self.assertIn('sandbox: read-only', result.stderr)
-        return [tool_result(request, harness, turn) for turn, request in enumerate(requests[1:len(calls)+1])]
+        self.assertIn(f'Chef policy verified ({harness}, {"resume" if resume else "startup"})', result.stderr)
+        return [tool_result(request, harness, f'{call_prefix}_{turn}')
+                for turn, request in enumerate(requests[1:len(calls)+1])]
 
     def exercise(self, harness):
         marker = self.repo / 'unexpected-write.py'
@@ -315,6 +334,88 @@ else:
 
     def test_claude_review_dispatch_and_report(self):
         self.workflow('claude')
+
+    def exercise_resume(self, harness):
+        calls = [('mcp__ltc_chef__read_path', {'path': 'app.py'})]
+        self.run_calls(harness, calls, persist=True, prompt='Unique migration history fixture')
+        if harness == 'codex':
+            transcript, = self.codex_home.glob('sessions/**/rollout-*.jsonl')
+            session = json.loads(transcript.read_text().splitlines()[0])['payload']['id']
+            refusal = ('exec_command', {'cmd': 'touch unexpected-resume-write'})
+        else:
+            transcript, = Path(self.env['CLAUDE_CONFIG_DIR']).glob('projects/*/*.jsonl')
+            session = transcript.stem
+            refusal = ('Write', {'file_path': str(self.repo / 'unexpected-resume-write'), 'content': 'unexpected'})
+
+        def assert_restored(request):
+            self.assertIn('Unique migration history fixture', json.dumps(request))
+            return refusal
+
+        denied, read = self.run_calls(harness, [assert_restored, *calls], resume=session)
+        self.assertRegex(json.dumps(denied).lower(), r'unsupported call: exec_command|no such tool available: write')
+        self.assertIn('uncommitted fixture', json.dumps(read))
+        self.assertFalse((self.repo / 'unexpected-resume-write').exists())
+        with closing(sqlite3.connect(self.env['LTC_DB'])) as db:
+            receipt, = db.execute('SELECT resumed_session FROM chef_policy_receipts WHERE terminal=?',
+                                  ('fixture-chef',)).fetchone()
+        self.assertEqual(receipt, session)
+
+    def test_codex_guarded_resume(self):
+        self.exercise_resume('codex')
+
+    def test_claude_guarded_resume(self):
+        self.exercise_resume('claude')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS Seatbelt test adapter')
+    def test_approved_test_through_native_chef_tools(self):
+        test_dir = self.repo / 'approved'
+        test_dir.mkdir()
+        (test_dir / 'test_boundary.py').write_text(f"""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import unittest
+
+
+class BoundaryTest(unittest.TestCase):
+    def test_snapshot_and_restrictions(self):
+        original = Path({str(self.app)!r})
+        self.assertEqual(Path('app.py').read_text(), 'base fixture\\n')
+        Path('app.py').write_text('disposable scratch change')
+        self.assertNotIn('ANTHROPIC_API_KEY', os.environ)
+        self.assertNotIn('HC_TERMINAL_ID', os.environ)
+        with self.assertRaises(PermissionError):
+            original.read_text()
+        with self.assertRaises(PermissionError):
+            original.write_text('outside write')
+        with self.assertRaises(PermissionError):
+            Path({str(self.foreign_file)!r}).read_text()
+        Path('alias').symlink_to(original)
+        with self.assertRaises(PermissionError):
+            Path('alias').write_text('outside write via link')
+        with self.assertRaises(PermissionError):
+            subprocess.run(['/bin/sh', '-c', 'exit 0'])
+        with socket.socket() as client, self.assertRaises(PermissionError):
+            client.connect(('127.0.0.1', 9))
+""")
+        self.run_local(['git', 'add', 'approved'])
+        self.run_local(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '-qm', 'approved test'])
+        manifest = Path(self.env['LTC_DB'] + '.chef-tests')
+        manifest.mkdir()
+        (manifest / '1.json').write_text(json.dumps({
+            'unit': {'paths': ['app.py', 'approved'], 'test_dir': 'approved'}}))
+        for harness in ('codex', 'claude'):
+            with self.subTest(harness=harness):
+                approved, unknown = self.run_calls(harness, [
+                    ('mcp__ltc_chef__verify_test', {'test_profile': 'unit'}),
+                    ('mcp__ltc_chef__verify_test', {'test_profile': 'unknown'}),
+                ])
+                payload = approved[-1]['text'] if isinstance(approved, list) else approved
+                self.assertEqual(json.loads(payload)['status'], 'passed', payload)
+                self.assertIn('Test profile is unavailable', json.dumps(unknown))
+                self.assertEqual(self.app.read_text(), 'uncommitted fixture\n')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS Seatbelt check')
     def test_codex_read_only_sandbox_inherited_by_child(self):

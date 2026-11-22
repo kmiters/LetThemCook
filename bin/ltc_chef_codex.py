@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -52,20 +53,33 @@ def main():
     executable = shutil.which('codex')
     if not executable:
         raise ValueError('Cannot find Codex in Chef terminal')
+    argv = sys.argv[1:]
+    metadata = None
+    if argv[:1] == ['--ltc-policy']:
+        metadata, argv = argv[1:6], argv[6:]
     restrictions = []
     for name in server_names(executable):
         restrictions.extend(['-c', f'mcp_servers.{name}.enabled=false'])
-    server = next((arg for arg in sys.argv[1:] if arg.startswith('mcp_servers.ltc_chef=')), None)
+    server = next((arg for arg in argv if arg.startswith('mcp_servers.ltc_chef=')), None)
     if server is None:
         raise ValueError('Missing Chef server configuration')
     effective = inventory(executable, [*restrictions, '-c', server])
     if [s['name'] for s in effective if s['enabled']] != ['ltc_chef']:
         raise ValueError('Cannot confirm exclusive Chef MCP configuration')
-    os.execv(executable, [executable, *restrictions, *sys.argv[1:]])
+    if metadata:
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from ltc_chef_policy import guarded_launch
+
+        policy_end = next(i for i, arg in enumerate(argv) if arg in ('--', 'resume', 'exec'))
+        guarded_launch('codex', executable, metadata, [*restrictions, *argv[:policy_end]],
+                       [*restrictions, *argv])
+    os.execv(executable, [executable, *restrictions, *argv])
 
 
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration,
+            sqlite3.Error, subprocess.SubprocessError) as error:
         sys.exit(f'Chef startup blocked before Codex launch: {error}')
