@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from chef_fixture import bind_chef, CHEF_GET
+from usage_fixture import serve_usage
 from urllib.parse import urlsplit
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
@@ -209,12 +210,13 @@ assert 'fixture output' in sys.stdin.read()
 result = Path(sys.argv[sys.argv.index('--output-last-message') + 1])
 result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture model.'}]}))
 """)
+            usage = serve_usage(self, self.env, self.root, self.db)
             summary = subprocess.run([BIN / 'ltc-whatsup', '--summarize', 'codex'], cwd=launch['worktree'],
                                      env=self.env, capture_output=True, check=True, text=True, timeout=10)
             self.assertIn('Summary from fixture model.', summary.stdout)
             self.assertIn(NAMES[0], summary.stdout)
             self.assertIn(f'[Project kanban]({url})', summary.stdout.splitlines())
-            self.assertRegex(summary.stdout.splitlines()[-1], r'^(\[Token usage(?: \([^)]*\))?\]\(|Token usage unavailable\.$)')
+            self.assertEqual(f'[Token usage]({usage})', summary.stdout.splitlines()[-1])
             with closing(http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)) as client:
                 client.request('GET', expected)
                 response = client.getresponse()

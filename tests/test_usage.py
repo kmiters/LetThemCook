@@ -1,6 +1,8 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import time
@@ -10,6 +12,7 @@ from unittest.mock import patch
 BIN = Path(__file__).resolve().parents[1] / 'bin'
 sys.path.insert(0, str(BIN))
 from ltc_usage import FIELDS, UsageIndex
+from ltc_usage_attribution import record_range
 from ltc_usage_prices import STANDARD, estimate
 
 STAMP = '2026-10-25T00:15:00Z'
@@ -49,6 +52,116 @@ class UsageTest(unittest.TestCase):
 
     def response(self, key, **extra):
         return line('token_usage_record', dict(response_id=key, turn_id='a', usage=usage(), **extra))
+
+    def test_project_attribution_partition_reconciles_across_resume_fork_and_rotation(self):
+        db = self.codex.parent / 'registry.sqlite3'
+        self.index.attribution_db = db
+        first = '2026-10-25T00:00:00Z'
+        resume = '2026-10-25T01:00:00Z'
+        fork = '2026-10-25T02:00:00Z'
+        end = '2026-10-25T03:00:00Z'
+        path = self.codex / 'source.jsonl'
+        parent = line('token_usage_record', {'response_id': 'r1', 'thread_id': 'parent', 'usage': usage()}, first)
+        self.append(path, line('session_meta', {'id': 'parent'}, first), parent,
+                    line('token_usage_record', {'response_id': 'r2', 'thread_id': 'parent', 'usage': usage()}, resume),
+                    line('token_usage_record', {'response_id': 'tie', 'thread_id': 'parent', 'usage': usage()}, resume),
+                    self.response('inferred'), self.response('no-evidence', thread_id='loose'),
+                    self.response(None, thread_id='parent'))
+        self.append(self.codex / 'fork.jsonl', line('session_meta', {'id': 'child', 'forked_from_id': 'parent'}, fork),
+                    parent, line('token_usage_record', {'response_id': 'r3', 'thread_id': 'child',
+                                                         'usage': usage()}, fork))
+        message = {'type': 'assistant', 'timestamp': first, 'sessionId': 'parent',
+                   'message': {'id': 'r1', 'model': 'gpt-6.2-sol', 'usage': {'input_tokens': 0, 'output_tokens': 0},
+                               'content': SECRET}}
+        self.append(self.claude / 'live.jsonl', message)
+        self.append(self.claude / 'copy.jsonl', message,
+                    {**message, 'sessionId': None, 'message': {**message['message'], 'id': 'missing-session'}},
+                    {**message, 'message': {**message['message'], 'id': 'missing-counter', 'usage': None}})
+        # An old registry and an unavailable database both preserve the accounting rows.
+        unavailable = self.index.snapshot()
+        self.assertEqual(unavailable['attribution']['evidence'], 'unavailable')
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute('CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)')
+            conn.execute('CREATE TABLE project_members (id INTEGER PRIMARY KEY, project_id INTEGER)')
+            conn.execute('CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT)')
+            conn.executemany('INSERT INTO projects VALUES (?, ?)', [(1, 'A'), (2, 'B')])
+            conn.execute('INSERT INTO project_members VALUES (3, 2)')
+            conn.execute("INSERT INTO tasks VALUES (97, 'history')")
+            conn.commit()
+            before = self.index.snapshot()
+            self.assertEqual(before['attribution']['evidence'], 'no_evidence')
+            self.assertEqual(unavailable['rows'], before['rows'])
+            conn.execute('BEGIN IMMEDIATE')
+
+            def record(receipt, project, harness, thread, key, start, stop, predecessor=None, member=None):
+                record_range(conn, receipt=receipt, project_id=project, member_id=member, harness=harness,
+                             session=thread, generation=receipt, predecessor=predecessor,
+                             first_response=key, starts_at=start, ends_before=stop)
+
+            record('g1', 1, 'Codex', 'parent', 'r1', first, resume)
+            record('g1', 1, 'Codex', 'parent', 'r1', first, resume)
+            with self.assertRaisesRegex(ValueError, 'different metadata'):
+                record('g1', 2, 'Codex', 'parent', 'r1', first, resume)
+            with self.assertRaisesRegex(ValueError, 'Unverified project membership'):
+                record('wrong-member', 1, 'Codex', 'parent', 'r2', resume, end, member=3)
+            record('g2', 1, 'Codex', 'parent', 'r2', resume, end, predecessor='g1')
+            record('g3', 2, 'Codex', 'child', 'r3', fork, end, predecessor='g1', member=3)
+            record('g4', 2, 'Claude Code', 'parent', 'r1', first, end)
+            record('conflict', 2, 'Codex', 'child', 'r3', fork, end)
+            conn.commit()
+            self.assertEqual(conn.execute('SELECT * FROM tasks').fetchall(), [(97, 'history')])
+            self.assertEqual(conn.execute('SELECT count(*) FROM usage_attribution_v1').fetchone(), (5,))
+        result = self.index.snapshot()
+        self.assertEqual(before['rows'], result['rows'])
+        self.assertEqual(before['sources'], result['sources'])
+        partition = result['attribution']['rows']
+        totals = {}
+        for row in partition:
+            group = totals.setdefault((row['day'], row['harness'], row['model']), dict.fromkeys(FIELDS, 0))
+            for field in FIELDS:
+                group[field] += row[field]
+        self.assertEqual(totals, {(r['day'], r['harness'], r['model']): {f: r[f] for f in FIELDS}
+                                  for r in result['rows']})
+        counts = {(r['harness'], r['project_id'], r['reason']): r['observations'] for r in partition}
+        self.assertEqual(counts, {('Codex', 1, None): 2, ('Codex', None, 'conflicting_evidence'): 1,
+                                  ('Codex', None, 'missing_session_identity'): 1,
+                                  ('Codex', None, 'no_verified_range'): 1,
+                                  ('Codex', None, 'unverified_boundary'): 1,
+                                  ('Claude Code', 2, None): 1,
+                                  ('Claude Code', None, 'missing_session_identity'): 1})
+        self.assertEqual([tuple(r[f] for f in FIELDS) for r in partition if r['harness'] == 'Claude Code'],
+                         [(0,) * len(FIELDS)] * 2)
+        self.assertIn('missing_identity', result['sources']['Codex']['gaps']['2026-10-25'])
+        self.assertIn('missing_counters', result['sources']['Claude Code']['gaps']['2026-10-25'])
+        self.assertNotIn(SECRET, json.dumps(result))
+        self.assertNotIn('"parent"', json.dumps(result))
+        path.rename(self.codex / 'rotated.jsonl')
+        self.assertEqual(self.index.snapshot()['attribution'], result['attribution'])
+        self.assertEqual(UsageIndex(self.index.roots, attribution_db=db).snapshot()['attribution'],
+                         result['attribution'])
+
+    def test_progression_that_crosses_verified_boundary_keeps_global_volume(self):
+        db = self.codex.parent / 'registry.sqlite3'
+        self.index.attribution_db = db
+        first = '2026-10-25T00:00:00Z'
+        end = '2026-10-25T01:00:00Z'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)')
+            conn.execute("INSERT INTO projects VALUES (1, 'A')")
+            record_range(conn, receipt='range', project_id=1, member_id=None, harness='Claude Code',
+                         session='session', generation='gen', first_response='first', starts_at=first, ends_before=end)
+        event = {'type': 'assistant', 'sessionId': 'session', 'requestId': 'req', 'timestamp': first,
+                 'message': {'id': 'first', 'usage': {'input_tokens': 50, 'output_tokens': 2}}}
+        self.append(self.claude / 'records.jsonl', event)
+        self.assertEqual(self.index.snapshot()['attribution']['rows'][0]['project_id'], 1)
+        self.append(self.claude / 'records.jsonl', {**event, 'timestamp': end, 'message': {
+            **event['message'], 'usage': {'input_tokens': 50, 'output_tokens': 4}}})
+        result = self.index.snapshot()
+        row, = result['attribution']['rows']
+        self.assertIsNone(row['project_id'])
+        self.assertEqual(row['reason'], 'unverified_boundary')
+        self.assertEqual(row['output'], result['rows'][0]['output'])
+        self.assertEqual(row['latest_source_at'], end.replace('Z', '+00:00'))
 
     def test_components_dedup_across_copies_turns_and_streamed_blocks(self):
         path = self.codex / '1.jsonl'
