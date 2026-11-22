@@ -1,0 +1,4 @@
+.report { max-width: 48rem; margin: auto; padding: clamp(1rem, 4vw, 3rem) }
+.report header p { margin-block: .75rem; color: var(--muted-foreground) }
+.report section { margin-block: 1.25rem }
+.report section p { margin-block: .7rem; white-space: pre-wrap }

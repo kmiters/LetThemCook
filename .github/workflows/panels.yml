@@ -1,0 +1,26 @@
+name: Panel distribution
+on:
+  pull_request:
+    paths: ['panels/**', 'bin/ltc_board.py', 'bin/ltc_lavish_report.py', 'usage/fonts/**', 'reports/cook-report.css', 'tests/test_panels.py', '.github/workflows/panels.yml']
+  push:
+    paths: ['panels/**', 'bin/ltc_board.py', 'bin/ltc_lavish_report.py', 'usage/fonts/**', 'reports/cook-report.css', 'tests/test_panels.py', '.github/workflows/panels.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: panels/.node-version
+      - run: npm install --global npm@10.9.8
+      - working-directory: panels
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - run: |
+          git diff --exit-code -- panels
+          test -z "$(git ls-files --others --exclude-standard -- panels)"
+          python3 -m unittest discover -s tests -p test_panels.py

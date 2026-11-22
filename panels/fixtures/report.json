@@ -1,0 +1,6 @@
+{
+  "task_id": 14, "report_id": 3, "run_id": 9, "context": "Atlas release · Synthetic data",
+  "title": "Package the local typefaces", "date": "2026-04-18 09:30",
+  "outcome": "Bundled the reading and display weights with the offline edition.",
+  "validation": "Opened the field guide without a network connection.\nChecked the index and map captions at 200% zoom."
+}

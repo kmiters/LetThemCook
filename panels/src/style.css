@@ -1,0 +1,56 @@
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source inline("sr-only");
+@import "./tokens.css";
+@font-face {
+  font-family: Inter; src: url('../../usage/fonts/InterVariable.woff2') format('woff2');
+  font-style: normal; font-weight: 100 900; font-display: swap;
+}
+.wrap { width: min(100% - 2rem, 66rem); margin-inline: auto }
+.mast { background: var(--card); border-bottom: 1px solid var(--border) }
+.mast-row, .brand, nav, .foot, .page-head { display: flex; align-items: center; flex-wrap: wrap }
+.mast-row { gap: 0 clamp(1.5rem, 5vw, 4rem) }
+.brand { gap: .5rem; font-weight: 650; letter-spacing: -.035em }
+.brand img { display: block }
+nav { gap: 1.6rem }
+nav a, [role="tab"] { display: inline-block; padding: 1rem .1rem; color: var(--muted-foreground); font: inherit; font-size: .9rem; text-decoration: none; border: 0; border-bottom: 3px solid transparent; background: transparent; cursor: pointer }
+nav [aria-current], [aria-selected="true"] { border-bottom-color: var(--active); color: var(--foreground); font-weight: 600 }
+nav a:hover, [role="tab"]:hover { color: var(--foreground) }
+.skip { position: absolute; left: .75rem; top: .75rem; padding: .5rem; background: var(--card); transform: translateY(-200%) }
+.skip:focus { transform: none }
+.page-head { padding-block: clamp(1.75rem, 5vw, 3.5rem) 1.75rem; gap: 1.25rem; justify-content: space-between; align-items: flex-end }
+.kicker { margin-bottom: .5rem; color: var(--muted-foreground); font-size: .73rem; letter-spacing: .09em; font-weight: 650; text-transform: uppercase }
+.subtitle { margin-top: .6rem; color: var(--muted-foreground) }
+.select-label { display: grid; gap: .3rem; color: var(--muted-foreground); font-size: .8rem }
+select { min-height: 2.5rem; padding: .4rem 2rem .4rem .65rem; font: inherit; font-size: .9rem; color: var(--foreground); background: var(--card); border: 1px solid var(--control-border); border-radius: .4rem }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); border-block: 1px solid var(--border); margin-bottom: 2.25rem; font-variant-numeric: tabular-nums }
+.metrics div { padding: 1rem 0 }
+.metrics dt { color: var(--muted-foreground); font-size: .83rem }
+.metrics dd { font-size: clamp(1.75rem, 3vw, 2.3rem); font-weight: 550; line-height: 1.3; letter-spacing: -.045em }
+.usage-metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
+[role="tablist"] { display: flex; flex-wrap: wrap; gap: 1.2rem; margin-top: .4rem }
+[role="tab"] { padding-block: .65rem }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: .9rem; text-align: left }
+th, td { vertical-align: middle; padding: .85rem 1rem; border-bottom: 1px solid var(--border) }
+thead th { background: var(--muted); color: var(--muted-foreground); font-weight: 500; font-size: .78rem; padding-block: .55rem }
+tbody th { font-weight: 550 }
+tbody th a { display: inline-block; text-decoration: none }
+tbody th a:hover { text-decoration: underline }
+tbody th small { display: inline-block; margin-right: .7rem; font-weight: 450; color: var(--muted-foreground) }
+tbody th p, .notice p { color: var(--muted-foreground); font-size: .86rem; font-weight: 400; margin-top: .2rem }
+td:last-child, th:last-child { text-align: right }
+h2 + table, .pricing { margin-top: 1rem }
+.notice { padding: 1.5rem; border: 1px dashed var(--control-border); border-radius: var(--radius) }
+.notice button { margin-top: 1rem }
+.pricing { color: var(--warning); margin-bottom: .65rem }
+.foot { justify-content: space-between; gap: .6rem; padding-block: 1rem 2rem; margin-top: 2rem; border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: .8rem }
+@media (max-width: 36rem) {
+  .mast-row { gap: 0 1rem }
+  .brand { padding-block: .55rem }
+  nav { gap: 1rem }
+  nav a { padding-block: .65rem }
+  .metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .metrics div { padding-block: .75rem }
+  th, td { padding-inline: .4rem }
+  tbody th small { display: block }
+  [data-slot="badge"] { font-size: .76rem }
+}
