@@ -140,6 +140,7 @@ def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=tim
     refs = args.ack
     failures = 0
     idle_since = None
+    mail_error = None
     while True:
         try:
             with conn:
@@ -158,12 +159,15 @@ def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=tim
             refs = []
             result = None
             mail_pending = False
-            mail_unavailable = False
             if mailbox is not None:
                 try:
                     mail_pending = mailbox({'operation': 'pending'})
-                except (OSError, sqlite3.Error, mail.BrokerError):
-                    mail_unavailable = True
+                except mail.BrokerError as error:
+                    mail_error = str(error)
+                    mailbox = None
+                except (OSError, sqlite3.Error):
+                    mail_error = 'storage_unavailable'
+                    mailbox = None
             if busy or feedback:
                 idle_since = None
             elif idle_since is None:
@@ -172,8 +176,6 @@ def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=tim
                 idle_since = now()
             if mail_pending:
                 result = {'status': 'updates', 'updates': updates, 'lavish_batches': batches, 'mail_pending': True}
-            elif mail_unavailable:
-                result = {'status': 'mail_unavailable', 'updates': updates, 'lavish_batches': batches}
             elif updates or batches:
                 result = {'status': 'updates', 'updates': updates, 'lavish_batches': batches}
             elif (busy or unknown or not feedback) and not watcher_running(lock):
@@ -189,6 +191,8 @@ def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=tim
                     raise ValueError('Chef binding changed. Retry from the current bound Chef terminal.')
                 next_verify = now() + VERIFY_INTERVAL
             if result:
+                if mail_error is not None:
+                    result['mail_error'] = mail_error
                 return result
         sleep(POLL if deadline is None else min(POLL, max(0, deadline - now())))
 

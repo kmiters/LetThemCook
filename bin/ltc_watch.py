@@ -2,6 +2,7 @@
 """Record Cook transitions and let the bound Chef retrieve project updates."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import fcntl
 import hashlib
 import json
@@ -16,7 +17,7 @@ import ltc_lavish_inbox as lavish_inbox
 from ltc_mail_client import broker_for, storage_path
 from ltc_mail_signal import mail_signal
 from ltc_mail_wake import deliver
-from ltc_endpoint import chef_binding, verify_callback
+from ltc_endpoint import chef_binding, verify_callback, verify_live_binding
 from ltc_registry import cleanup_report_condition, has_reports
 from ltc_status import inspect_run, stale_start
 
@@ -56,6 +57,83 @@ def info(session, terminal):
     return result
 
 
+def watcher_name(db, project_id):
+    suffix = hashlib.sha256((str(db) + ':' + str(project_id)).encode()).hexdigest()[:16]
+    return 'ltc-watch-' + suffix
+
+
+def watcher_running(lock_path):
+    try:
+        with lock_path.open('rb') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def start_watcher(db, project, binding):
+    chef, session, _, token = binding
+    name = watcher_name(db, project['id'])
+    script = str(Path(__file__).resolve())
+    labels = {'ltc.watch.registry': token, 'ltc.watch.project': str(project['id'])}
+
+    def existing_watcher():
+        try:
+            existing = info(session, name)
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 3:
+                raise
+            return None
+        if existing.get('state') == 'finished':
+            return None
+        live_labels = existing.get('labels') or {}
+        argv = (existing.get('argv') or []) + ((existing.get('foreground') or {}).get('argv') or [])
+        if (existing.get('state') != 'live' or script not in argv
+                or any(live_labels.get(k) != v for k, v in labels.items())):
+            raise ValueError('Watcher name is already in use by another terminal')
+        return {'status': 'already_running', 'watcher': existing.get('address'), 'chef': chef}
+
+    existing = existing_watcher()
+    if existing is not None:
+        return existing
+    cmd = ['run', '--bg', '--no-parent', '--outlive-parent', '--no-notify', '--name', name,
+           '--label', 'ltc.watch.registry=' + token, '--label', 'ltc.watch.project=' + str(project['id']),
+           '--', sys.executable, script, '--db', str(db), 'supervise', project['name']]
+    try:
+        response = json.loads(call_hc(session, *cmd, timeout=30).stdout)
+    except subprocess.CalledProcessError:
+        existing = existing_watcher()
+        if existing is None:
+            raise
+        return existing
+    return {'status': 'started', 'watcher': response, 'chef': chef}
+
+
+def ensure_bound_watcher(db, project_id):
+    """Recover a missing watcher when authenticated mail reaches a bound project."""
+    lock = db.parent / ('.' + watcher_name(db, project_id) + '.lock')
+    if watcher_running(lock):
+        return
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
+        conn.row_factory = sqlite3.Row
+        project = conn.execute('SELECT id, name FROM projects WHERE id=?', (project_id,)).fetchone()
+        binding = chef_binding(conn, project_id)
+        verify_live_binding(project_id, binding)
+        if chef_binding(conn, project_id) == binding:
+            start_watcher(db, project, binding)
+
+
+def supervise(db, project):
+    argv = [sys.executable, str(Path(__file__).resolve()), '--db', str(db), 'run', project]
+    while True:
+        result = subprocess.run(argv)
+        print(f'ltc-watch: worker exited ({result.returncode}); restarting in 2s', file=sys.stderr, flush=True)
+        time.sleep(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
@@ -66,6 +144,7 @@ def main():
     run.add_argument('project')
     run.add_argument('--interval', type=int, default=15)
     run.add_argument('--once', action='store_true', help='Record one observation cycle, then exit')
+    commands.add_parser('supervise', help='Keep the project watcher worker running').add_argument('project')
     inbox = commands.add_parser('inbox', help='Read new Cook report IDs and transitions from the bound Chef terminal')
     inbox.add_argument('project')
     inbox.add_argument('--recent', action='store_true', help='Re-read recent entries without acknowledging them')
@@ -89,9 +168,10 @@ def main():
     if args.command == 'inbox':
         print(json.dumps(read_inbox(conn, project_id, args.recent)))
         return 0
-    suffix = hashlib.sha256((str(db) + ':' + str(project_id)).encode()).hexdigest()[:16]
-    watcher_name = 'ltc-watch-' + suffix
-    watcher_labels = {'ltc.watch.registry': token, 'ltc.watch.project': str(project_id)}
+    if args.command == 'supervise':
+        conn.close()
+        supervise(db, args.project)
+        return 0
     chef_labels = {'ltc.chef.registry': token, 'ltc.chef.project': str(project_id), 'herdr.space': project['space']}
     if args.command == 'start':
         chef = os.environ.get('HC_TERMINAL_ID')
@@ -109,29 +189,10 @@ def main():
             ON CONFLICT(project_id) DO UPDATE SET chef=excluded.chef, session=excluded.session, space=excluded.space''',
                      (project_id, chef, session, project['space']))
         conn.commit()
-        try:
-            existing = info(session, watcher_name)
-        except subprocess.CalledProcessError as error:
-            if error.returncode != 3:
-                raise
-            existing = None
-        if existing is not None:
-            labels = existing.get('labels') or {}
-            argv = existing.get('argv') or []
-            foreground = existing.get('foreground') or {}
-            running_argv = foreground.get('argv') or []
-            if existing.get('state') != 'live' or str(Path(__file__).resolve()) not in argv + running_argv or any(labels.get(k) != v for k, v in watcher_labels.items()):
-                raise ValueError('Watcher name is already in use by another terminal')
-            print(json.dumps({'status': 'already_running', 'watcher': existing.get('address'), 'chef': chef}))
-            return 0
-        cmd = ['run', '--bg', '--no-parent', '--outlive-parent', '--no-notify', '--name', watcher_name,
-               '--label', 'ltc.watch.registry=' + token, '--label', 'ltc.watch.project=' + str(project_id),
-               '--', sys.executable, str(Path(__file__).resolve()), '--db', str(db), 'run', args.project]
-        response = json.loads(call_hc(session, *cmd, timeout=30).stdout)
-        print(json.dumps({'status': 'started', 'watcher': response, 'chef': chef}))
+        print(json.dumps(start_watcher(db, project, (chef, session, project['space'], token))))
         return 0
 
-    lock_path = db.parent / ('.ltc-watch-' + suffix + '.lock')
+    lock_path = db.parent / ('.' + watcher_name(db, project_id) + '.lock')
     with lock_path.open('a') as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -337,6 +337,16 @@ class Broker:
             return conn.execute(f'SELECT 1 FROM messages m WHERE {READY} LIMIT 1',
                                 (recipient['address'], int(time.time()), recipient['generation'])).fetchone() is not None
 
+    def delivery_project(self, credential, message_id):
+        """Find the project with outstanding mail after a verified send."""
+        with self.transaction() as conn:
+            sender = self.authenticate(conn, credential)
+            row = conn.execute('''SELECT p.project_id FROM messages m
+                JOIN principals p ON p.address=m.recipient
+                WHERE m.id=? AND m.sender=? AND m.acknowledged_at IS NULL''',
+                               (message_id, sender['address'])).fetchone()
+            return row['project_id'] if row else None
+
     def wake_batches(self, project_id, registry_identity, now):
         """Trusted watcher view. Unread messages are the durable work queue."""
         with self.transaction() as conn:

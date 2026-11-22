@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 
 from ltc_cook_control import checked_terminal, get_run, is_closed, open_registry
 from ltc_endpoint import verify_callback
@@ -15,7 +16,7 @@ from ltc_workspace import member_for_run
 INSTALLATION = Path(__file__).resolve().parents[1]
 
 
-def bind_mailbox(broker, read_identity, expected_generation):
+def bind_mailbox(broker, registry, read_identity, expected_generation):
     identity = read_identity()
     address, project_id, task_id, registry_identity, endpoint = identity
     broker.bind_registry(registry_identity)
@@ -32,7 +33,19 @@ def bind_mailbox(broker, read_identity, expected_generation):
     def call(request):
         if read_identity() != identity:
             raise BrokerError('endpoint_unavailable')
-        return dispatch(broker, session['credential'], request)
+        credential = session['credential']
+        result = dispatch(broker, credential, request)
+        if request['operation'] == 'send':
+            try:
+                from ltc_watch import ensure_bound_watcher
+
+                recipient_project = broker.delivery_project(credential, result['id'])
+                if recipient_project is not None:
+                    ensure_bound_watcher(registry, recipient_project)
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+                # The message has committed. A watcher outage must not turn send into a failure.
+                pass
+        return result
 
     return call
 
@@ -41,8 +54,30 @@ def verified(read):
     """Return one generic failure to the tool caller and avoid registry or Herdr details."""
     try:
         return read()
+    except BrokerError:
+        raise
     except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError):
         raise BrokerError('endpoint_unavailable') from None
+
+
+def parent_pid(pid):
+    if sys.platform != 'darwin':
+        parent = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'ppid='],
+                                         text=True, timeout=2, stderr=subprocess.DEVNULL)
+        return int(parent.strip())
+
+    import ctypes
+
+    # <sys/proc_info.h>: PROC_PIDT_SHORTBSDINFO (13) returns a pid,
+    # ppid and fourteen more 32-bit words. Avoid the setuid /bin/ps,
+    # which a macOS sandbox can forbid executing.
+    info = (ctypes.c_uint32 * 16)()
+    get_info = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidinfo
+    get_info.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    get_info.restype = ctypes.c_int
+    if get_info(pid, 13, 0, info, ctypes.sizeof(info)) != ctypes.sizeof(info) or info[0] != pid:
+        raise OSError('Process ancestry is unavailable')
+    return info[1]
 
 
 def verify_process_origin(terminal):
@@ -58,10 +93,11 @@ def verify_process_origin(terminal):
             return
         if process <= 1:
             break
-        parent = subprocess.check_output(['/bin/ps', '-p', str(process), '-o', 'ppid='],
-                                         text=True, timeout=2)
-        process = int(parent.strip())
-    raise ValueError('Caller does not belong to the registered Herdr process')
+        try:
+            process = parent_pid(process)
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            raise BrokerError('terminal_origin_unavailable') from None
+    raise BrokerError('terminal_origin_mismatch')
 
 
 def bind_chef(broker, registry, project_id, checkout, *, expected_generation=None):
@@ -83,7 +119,7 @@ def bind_chef(broker, registry, project_id, checkout, *, expected_generation=Non
             address = 'boss' if root == INSTALLATION else f'chef:{project_id}'
             return address, project_id, None, token, (terminal, session, space, terminal_info.get('created_ms'), str(root))
 
-    return bind_mailbox(broker, lambda: verified(read), expected_generation)
+    return bind_mailbox(broker, registry, lambda: verified(read), expected_generation)
 
 
 def bind_cook(broker, registry, run_id, *, expected_generation=None):
@@ -102,7 +138,7 @@ def bind_cook(broker, registry, run_id, *, expected_generation=None):
                 launch.get('delivery'), run['project_path'], run['worktree'], run.get('member_id'),
             )
 
-    return bind_mailbox(broker, lambda: verified(read), expected_generation)
+    return bind_mailbox(broker, registry, lambda: verified(read), expected_generation)
 
 
 def cook_endpoint(conn, run_id, *, context=None):

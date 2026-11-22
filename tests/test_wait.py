@@ -53,6 +53,55 @@ class WaitTest(unittest.TestCase):
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_mail_failure_keeps_legacy_wait_and_ack_for_cook_events(self):
+        self.start()
+        self.update_cook('blocked')
+        self.scan()
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed == 4:
+                self.report()
+
+        with self.watcher(), patch.dict(os.environ, self.env), sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            args = Namespace(ack=[('event', 1)], timeout=10, check=False)
+            with patch.object(ltc_wait.mail, 'chef_mailbox', side_effect=ltc_wait.mail.BrokerError(
+                    'terminal_origin_unavailable')) as open_mail:
+                result = ltc_wait.wait(conn, self.db, 1, args,
+                                       mailbox=lambda request: ltc_wait.mail.chef_mailbox(
+                                           self.db, 1, self.root)(request),
+                                       now=lambda: elapsed, sleep=sleep)
+            open_mail.assert_called_once()
+            self.assertEqual(conn.execute('SELECT delivered FROM watch_events WHERE id=1').fetchone()[0], 1)
+        self.assertEqual(elapsed, 4)
+        self.assertEqual(result['status'], 'updates')
+        self.assertEqual(result['mail_error'], 'terminal_origin_unavailable')
+        self.assertEqual([update['ref'] for update in result['updates']], ['report:1'])
+
+    def test_mail_storage_failure_preserves_single_check_and_deadline(self):
+        self.start()
+        with self.watcher(), patch.dict(os.environ, self.env), sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            for check, status, expected_time in ((True, 'waiting', 0), (False, 'deadline', 4)):
+                elapsed = 0
+
+                def sleep(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                with patch.object(ltc_wait.mail, 'chef_mailbox', side_effect=sqlite3.OperationalError(
+                        'untrusted path in an error')) as open_mail:
+                    result = ltc_wait.wait(conn, self.db, 1, Namespace(ack=[], timeout=4, check=check),
+                                           mailbox=lambda request: ltc_wait.mail.chef_mailbox(
+                                               self.db, 1, self.root)(request),
+                                           now=lambda: elapsed, sleep=sleep)
+                self.assertEqual(elapsed, expected_time)
+                self.assertEqual(result, {'status': status, 'mail_error': 'storage_unavailable'})
+                open_mail.assert_called_once()
+
     def test_empty_polls_blocked_report_resume_and_end(self):
         self.start()
         self.update_cook('blocked')

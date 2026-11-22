@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'bin'
 sys.path.insert(0, str(BIN))
 from ltc_launch import ack_prompt
+from ltc_message_binding import parent_pid
 from ltc_watch import schema
 
 
@@ -139,6 +140,10 @@ class MailClientTest(unittest.TestCase):
         self.assertEqual(self.chef('mail_acknowledge', message_id=received['id'],
                                    receipt=received['receipt'])['state'], 'acknowledged')
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process lookup')
+    def test_darwin_parent_lookup_uses_kernel_process_info(self):
+        self.assertEqual(parent_pid(os.getpid()), os.getppid())
+
     def test_boss_cross_project_and_exact_operator_consent(self):
         for project in self.projects:
             self.chef('mail_peers', project=project)
@@ -183,8 +188,8 @@ class MailClientTest(unittest.TestCase):
                 records['t-chef']['pid'] = foreign.pid
                 records['t-cook1']['pid'] = foreign.pid
                 self.terminal_file.write_text(json.dumps(records))
-                self.assertEqual(self.denied('mail_wait', seconds=0), 'endpoint_unavailable')
-                self.assertEqual(json.loads(self.cook(1, 'peers').stdout), {'error': 'endpoint_unavailable'})
+                self.assertEqual(self.denied('mail_wait', seconds=0), 'terminal_origin_mismatch')
+                self.assertEqual(json.loads(self.cook(1, 'peers').stdout), {'error': 'terminal_origin_mismatch'})
             finally:
                 foreign.terminate()
                 foreign.wait(timeout=3)
