@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Optional
 
+from ltc_usage_attribution import Attribution, identifier, instant, timestamp
 from ltc_usage_prices import COMPONENTS, VERSION, estimate
 
 UNKNOWN = 'Model nieznany'
@@ -27,25 +28,10 @@ def source_roots():
             'Claude Code': [claude / 'projects']}
 
 
-def identifier(value):
-    if not isinstance(value, str) or not value or len(value) > 512:
-        raise ValueError('missing identifier')
-    return blake2s(value.encode(), digest_size=16).digest()
-
-
 def model_name(value):
     if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}(?:\[[0-9]+[kKmM]\])?', value):
         return value
     return UNKNOWN
-
-
-def instant(value):
-    stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    if stamp.tzinfo is None:
-        raise ValueError('missing timezone')
-    seconds = stamp.timestamp()
-    datetime.fromtimestamp(seconds)  # Check the dashboard's local calendar range.
-    return seconds
 
 
 def counters(usage, claude=False):
@@ -87,6 +73,14 @@ class Observation:
     total: tuple = ()
     reported_model: bool = False
     single: bool = True
+    explicit_owner: bool = False
+
+
+@dataclass(frozen=True)
+class AttributionKey:
+    response: bytes
+    owner: bytes
+    latest_stamp: float
 
 
 @dataclass
@@ -140,6 +134,7 @@ class FileState:
                 self.turns.setdefault(turn, set()).add(self.model)
         elif kind == 'token_usage_record':
             owner = optional_id(p.get('thread_id'))
+            explicit_owner = bool(owner)
             stamp = instant(row['timestamp'])
             if self.fork and not owner:
                 self.structured.add(b'')
@@ -168,7 +163,8 @@ class FileState:
                 self.uncertain_threads.add(owner)
                 self.gaps.add((stamp, 'missing_identity'))
                 return
-            self.responses[key][Observation(stamp, model, counts, split, owner, turn, total, reported)] = None
+            self.responses[key][Observation(stamp, model, counts, split, owner, turn, total, reported,
+                                            explicit_owner=explicit_owner)] = None
         elif kind == 'event_msg' and p.get('type') == 'token_count':
             info = p.get('info')
             if isinstance(info, dict) and info.get('total_token_usage') is not None:
@@ -233,8 +229,9 @@ class FileState:
         if not key:
             self.gaps.add((stamp, 'missing_identity'))
             return
+        owner = optional_id(row.get('sessionId'))
         event = Observation(stamp, model_name(msg.get('model')), counts, writes,
-                            optional_id(row.get('sessionId')), optional_id(row.get('requestId')))
+                            owner, optional_id(row.get('requestId')), explicit_owner=bool(owner))
         self.responses[key][event] = None
 
     def parse(self, line, harness):
@@ -405,13 +402,14 @@ def read_file(path, harness, state):
 
 
 class UsageIndex:
-    def __init__(self, roots=None, ttl=60):
+    def __init__(self, roots=None, ttl=60, attribution_db=None):
         self.roots = source_roots() if roots is None else roots
         self.ttl = ttl
         self.files = {}
         self.lock = threading.Lock()
         self.expires = 0
         self.result = None
+        self.attribution_db = Path(attribution_db).expanduser().resolve() if attribution_db else None
 
     def refresh(self):
         files = {}
@@ -438,6 +436,8 @@ class UsageIndex:
             sources[harness] = {'available': bool(seen), 'errors': len(errors), 'files': 0, 'skipped': 0}
         self.files = files
         rows = []
+        project_rows = []
+        attribution = Attribution.load(self.attribution_db)
         for harness, status in sources.items():
             responses = defaultdict(list)
             snapshots = defaultdict(set)
@@ -460,7 +460,7 @@ class UsageIndex:
                     snapshots[key].update(events)
             resolved = []
             response_observations = []
-            for copies in responses.values():
+            for key, copies in responses.items():
                 events = set().union(*copies) if len(copies) > 1 else copies[0]
                 try:
                     event = resolve_response(events, harness == 'Claude Code', copies)
@@ -473,20 +473,31 @@ class UsageIndex:
                     response_observations.append((event, stamps))
                 elif not event.single:
                     gaps.update((item.stamp, 'stream_incomplete') for item in events)
-                resolved.append(event)
+                owner = event.owner if any(item.explicit_owner for item in events) else b''
+                resolved.append((event, AttributionKey(key, owner, max(item.stamp for item in events))))
             if snapshots:
-                resolved.extend(resolve_snapshots(snapshots, structured, uncertain_threads, response_observations, gaps))
+                resolved.extend((event, AttributionKey(b'', b'', event.stamp)) for event in
+                                resolve_snapshots(snapshots, structured, uncertain_threads, response_observations, gaps))
             dated = defaultdict(set)
             for stamp, reason in gaps:
                 dated[event_day(stamp) if stamp is not None else None].add(reason)
             status['undated_gaps'] = sorted(dated.pop(None, ()))
             status['gaps'] = {day: sorted(reasons) for day, reasons in sorted(dated.items())}
             groups = defaultdict(Counter)
-            for event in resolved:
+            partitions = defaultdict(Counter)
+            latest = {}
+            for event, identity in resolved:
                 day, model = event_day(event.stamp), event.model
                 counts, split, single = event.counts, event.split, event.single
                 group = groups[day, model]
-                group.update(dict(zip(FIELDS, counts)))
+                components = dict(zip(FIELDS, counts))
+                group.update(components)
+                project, reason = attribution.assign(harness, identity.owner, identity.response,
+                                                     event.stamp, identity.latest_stamp)
+                bucket = (day, model, project, reason)
+                partitions[bucket].update(components)
+                partitions[bucket]['observations'] += 1
+                latest[bucket] = max(latest.get(bucket, identity.latest_stamp), identity.latest_stamp)
                 costs = estimate(model, counts, split, single)
                 if costs is not None:
                     group['priced_requests'] += 1
@@ -504,9 +515,17 @@ class UsageIndex:
                                  priced_tokens=counts['priced_tokens'], unpriced_observations=counts['unpriced_observations'],
                                  assumed_write_tokens=counts['assumed_write_tokens'],
                                  **{key: counts[key] for key in FIELDS}))
+            for bucket, counts in sorted(partitions.items(), key=lambda item: (
+                    item[0][0], item[0][1], item[0][2] is None, item[0][2] or 0, item[0][3] or '')):
+                day, model, project, reason = bucket
+                project_rows.append(dict(day=day, harness=harness, model=model, project_id=project,
+                                         reason=reason, latest_source_at=timestamp(latest[bucket]), **counts))
         now = datetime.now().astimezone()
         return dict(pricing_version=VERSION, rows=rows, sources=sources, today=now.date().isoformat(),
-                    updated=now.isoformat(timespec='seconds'), zone=now.tzname())
+                    updated=now.isoformat(timespec='seconds'), zone=now.tzname(),
+                    attribution=dict(version=1, evidence=attribution.state, rows=project_rows,
+                                     projects={key: attribution.projects[key] for key in sorted({
+                                         row['project_id'] for row in project_rows if row['project_id'] is not None})}))
 
     def snapshot(self):
         with self.lock:

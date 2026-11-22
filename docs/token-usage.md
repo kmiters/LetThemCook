@@ -10,9 +10,9 @@ Choose a source and model and one of six periods: **Dzień** (today), **Tydzień
 
 The **Historia** chart uses one time axis. Bars always show all tokens on the left scale, and the line shows estimated USD on the right. A missing price breaks the line. Hover for both values. Click or tap a day, or focus the chart and use the arrow keys, Home or End to select it and read the tooltip. Escape dismisses the keyboard tooltip.
 
-**Źródło i model** and **Okres** both filter the USD total, chart and **Rozbicie na modele**. Choose **Dzień** below the chart to inspect a particular date. Open **Szczegóły dnia** or expand a model name for the input, cache and output breakdown.
+**Źródło i model** and **Okres** filter the USD total, chart, **Zużycie według projektu** and **Rozbicie na modele**. Choose **Dzień** below the chart to inspect a particular date. Open **Szczegóły dnia** or expand a model name for the input, cache and output breakdown.
 
-An empty day within the selected source's observed history contributes zero when the index detects no gap. Before the first observation, history is unavailable. Days with a detected gap and no confirmed volume show **Niepełne dane**. A day with both measured volume and a gap shows the measured subtotal as partial. Gaps apply to every model filter for the affected source because the missing model may be unknown. Missing sources, read failures and undated gaps apply across the selected period. The source footer summarizes detected gaps. Deleted logs, cloud-only accounts and other devices can also reduce coverage.
+A day with no matching observations displays **Brak obserwacji**. A confirmed zero requires a counter. Days with a detected gap and no confirmed volume show **Niepełne dane**. A day with both measured volume and a gap shows the measured subtotal as partial. Gaps apply to every model filter for the affected source because the missing model may be unknown. Missing sources, read failures and undated gaps apply across the selected period. The source footer summarizes detected gaps. Deleted logs, cloud-only accounts and other devices can also reduce coverage.
 
 ## Counters and privacy
 
@@ -25,6 +25,38 @@ An empty day within the selected source's observed history contributes zero when
 The first visit indexes the local history. An open visible page requests new aggregate data about once a minute. After a minute, the next request checks file metadata, reads appended complete lines, and rebuilds changed or replaced files when needed. A partial last line waits for its newline. Files removed from the source trees drop out of the next aggregate. Timestamps use the system timezone and its daylight-saving transitions.
 
 The index is private to the process and disappears when it stops. The launcher writes no index to disk. The HTTP API serves daily per-model counters and source status. The additive fields `sources[harness].gaps` and `undated_gaps` report coverage reasons by local date and without a date, respectively. `rows[].unpriced_observations` counts measured observations with no estimate, including observed zeros without a matching rate. Missing identity or required counters leave a gap without an invented counter row. The API excludes conversations, paths and response IDs. Assets and fonts are local. The dashboard makes no provider or external network requests. Any local process with access to the loopback URL can read the aggregates.
+
+## Project attribution
+
+**Zużycie według projektu** partitions local observed tokens and observation counts for the current period, source and model. **Nieprzypisane** includes reconciled volume with insufficient or conflicting project evidence. The coverage line uses observed totals as its denominator. Source gaps can hide additional volume of unknown size. The latest source time is UTC and describes the newest counter used in the selection. Daily buckets follow the host's local calendar and the earliest observation timestamp for each deduplicated response.
+
+Usage opens the registry read-only and refreshes evidence on the same schedule as counters. `--attribution-db DATABASE` selects it explicitly. The default is `LTC_USAGE_DB` or `.letthemcook/registry.sqlite3` in the checkout containing Usage. Usage settings are independent of the project and registry selected for task commands. The registry path participates in listener identity. Stop an older owned listener before upgrading on the same port. Whatsup continues to show a link to Usage and inherits `LTC_USAGE_DB` and `LTC_USAGE_PORT` for that service. `--port` overrides `LTC_USAGE_PORT`.
+
+### Registry contract for #95 and later producers
+
+The trusted launch integration owns the verification and writes through `ltc_usage_attribution.record_range(conn, ...)` in an explicit SQLite transaction. The first successful write adds `usage_attribution_v1` and its index. A registry without the table remains readable. The same receipt ID and metadata are idempotent. A reused receipt ID with different metadata fails. The integration must use the registry that owns the project and member. Use one registry per dashboard.
+
+| Field | Evidence required from the producer |
+| --- | --- |
+| `receipt` | Stable unique ID per immutable range. Retries reuse the same ID and values. |
+| `project_id`, `member_id` | Verified registry project and its member, if applicable. Use null for member only for project-level starts. |
+| `harness`, `session` | `Codex` or `Claude Code` and the verified provider thread or session ID. Match the response record's explicit `thread_id` or `sessionId`. |
+| `generation`, `predecessor` | Stable generation ID and the verified predecessor generation when resuming or forking. Use a new generation for each verified restart or fork, including resumes that retain the provider session ID. The predecessor identifies lineage and transfers no attribution. |
+| `first_response`, `starts_at`, `ends_before` | First new verified Codex `response_id` or Claude `message.id`, its source timestamp, and an exclusive upper bound in the same source clock. Supply timestamps with UTC offsets and prove exclusive project ownership throughout the entire published interval. At the exact lower timestamp, only the named response is eligible. |
+
+Publish a range once both boundaries and exclusive ownership are evidenced. Additional disjoint ranges in the same generation may cover later responses. Preserve all prior receipts and publish overlaps only when recording a genuine contradiction. Any two receipts intersecting the same observation span leave that observation unassigned, including conflicting generations in one project. A receipt is a claim from a trusted writer. Usage checks registry membership, response identity and time bounds. Verification of starts, lineage, exclusive ownership and cutoff remains the producer's responsibility. The dashboard accepts no evidence from launch arguments in transcripts, worktree paths, model IDs, role names or start intent alone.
+
+Copies and streams must reconcile under the existing rules and fit entirely within one range. Copied fork responses retain their explicit original owner. A response without explicit ownership in any coherent copy stays unassigned. Legacy snapshots still contribute observed volume when reconciled, with no project assignment. Shared sessions need individually verified disjoint ranges or stay unassigned. Historical imports use the same contract and require independent evidence of both boundaries. SQLite retains only project/member references, hashed opaque identifiers and timestamps. No transcript data, working directories or role labels enter the receipt table.
+
+#95 supplies verified launch and recovery evidence. A launch receipt alone may precede the harness session ID or first response, so publication also needs a supported source of post-start identity and boundaries. This task provides a synthetic producer and applies no writes to the live registry. Real harness compatibility and coverage remain unmeasured. Deleted history, unreported counters, unsupported IDs and uninstrumented sessions limit coverage.
+
+For production integration, #100 builds on #95 and must link the verified start and effective project/member to the actual provider session after launch. Validate the explicit response fields and source timestamps on live Codex and Claude Code, including a resume on the same ID and a fork with inherited output. Record the first new response and a proven exclusive upper bound, then publish the immutable range in the owning registry with a retry-stable receipt ID. Recovery must reuse the saved receipt, preserve lineage, and leave uncertain or shared intervals unassigned. Verify observed totals and coverage on a dedicated pilot before any historical import. Dispatch intent, a PID, a worktree path and a launch timestamp alone supply insufficient evidence.
+
+`GET /api/usage` preserves the existing `rows`, estimates and source coverage. The additive `attribution` object has `version: 1`, `evidence` (`available`, `no_evidence`, `unavailable`, or `disabled`), an ID-to-name map for observed projects and `rows`. Each row contains day, harness, model, nullable project ID, nullable reason, observation count, latest counter timestamp and the same five token components as the global rows. Grouping by day, harness and model and summing the components across all project rows, including null, reproduces the global observed rows. Reasoning remains a subset of output. The API publishes no session, member, generation or receipt IDs.
+
+### Test integration with #98
+
+The Whatsup preview fallback test retains #98's HTTP fixture and exact link-probe assertions. The workspace board test uses `serve_usage` from `tests/usage_fixture.py` and checks the exact live Usage link in the footer. The helper supplies a dedicated port, synthetic counter roots, the test registry and owned process cleanup. Both scenarios are independent of the default dashboard port 30169.
 
 ## API Standard estimate
 
@@ -47,6 +79,8 @@ From `panels/`, use the pinned Node and npm versions and run `npm ci`, `npm run 
 For repeatable comparisons, run `python3 tests/preview_usage.py --port 30287 --no-open`. It runs the Usage launcher in the foreground with disposable synthetic JSONL, including priced, unpriced and absent-source cases. While the fixture is running, exercise it with the commands below. Ctrl-C stops the preview.
 
 Add `--reconciliation` to reproduce the #91 overlap and conflict from synthetic JSONL. In both renderers, today shows measured Codex tokens and a partial price. Filtering to **Claude Code · wszystkie modele** shows an unknown daily sum. The shared renderer's **Dane wykresu** table shows the same coverage.
+
+Add `--projects` for synthetic project evidence, a copied Codex response and a duplicate Claude response. Combine both flags to exercise assignment conflicts and source gaps together. With **Tydzień** and **Wszystkie**, compare both projects, the unassigned subtotal and the global total. Expand **Przyczyny braku przypisania** and switch to Claude Code or **Dzień** to verify that the same filters apply to the project table.
 
 ```sh
 python3 panels/scripts/check_usage.py http://127.0.0.1:30287 --browser /path/to/assigned/bin/ltc-browser --axe /path/to/panels/node_modules/axe-core/axe.min.js

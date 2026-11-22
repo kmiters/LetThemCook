@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Run one operator-approved unittest profile on a disposable committed snapshot."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from ltc_endpoint import verify_callback
+from ltc_workspace import checked_member_path, members_for
+
+
+MAX_SNAPSHOT = 64 * 1024 * 1024
+MAX_OUTPUT = 64 * 1024
+RETURNED_OUTPUT = 8 * 1024
+GIT = '/usr/bin/git'
+RUNTIME = Path(__file__).resolve().with_name('ltc_chef_test_runtime.py')
+PROFILE_NAME = re.compile(r'[a-zA-Z0-9_-]{1,48}')
+
+
+def clean_path(value):
+    if (not isinstance(value, str) or not value or any(ord(char) < 32 for char in value)
+            or any(part in ('', '.', '..', '.git', '.letthemcook') for part in value.split('/'))):
+        raise ValueError('Profile paths must be ordinary relative checkout paths')
+    return value
+
+
+def resolve_profile(db, project, member, name):
+    if not PROFILE_NAME.fullmatch(name):
+        raise ValueError('Invalid test profile name')
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute('SELECT id,path FROM projects WHERE name=?', (project,)).fetchone()
+        if not row:
+            raise ValueError('Project is unavailable')
+        verify_callback(conn, row['id'], os.environ.get('HC_TERMINAL_ID'))
+        root = Path(row['path']).resolve(strict=True)
+        members = members_for(conn, row['id'])
+        key = str(row['id'])
+        if members or member:
+            selected = next((item for item in members if item['name'] == member), None)
+            if selected is None:
+                raise ValueError('Select a registered workspace member')
+            root = checked_member_path(selected, root)
+            key += '-' + str(selected['id'])
+    folder = db.with_name(db.name + '.chef-tests')
+    manifest = folder / (key + '.json')
+    if not manifest.is_file() or manifest.is_symlink() or folder.is_symlink():
+        raise ValueError('No operator-approved Chef test profiles for this checkout. Dispatch a Cook.')
+    with manifest.open('rb') as handle:
+        content = handle.read(32 * 1024 + 1)
+    if len(content) > 32 * 1024:
+        raise ValueError('Chef test profile manifest exceeds 32 KiB')
+    profiles = json.loads(content)
+    if not isinstance(profiles, dict):
+        raise ValueError('Chef test profile manifest must be an object')
+    profile = profiles.get(name)
+    if not isinstance(profile, dict) or profile.keys() != {'paths', 'test_dir'}:
+        raise ValueError('Test profile is unavailable. Dispatch a Cook.')
+    paths = profile['paths']
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 128:
+        raise ValueError('Profile requires 1 to 128 explicit snapshot paths')
+    return root, [clean_path(value) for value in paths], clean_path(profile['test_dir'])
+
+
+def limits(bytes_limit, cpu_seconds):
+    resource.setrlimit(resource.RLIMIT_FSIZE, (bytes_limit, bytes_limit))
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+
+
+def snapshot(root, dest, paths, env):
+    base = [GIT, '--no-optional-locks', '--literal-pathspecs', '-C', str(root)]
+    head = subprocess.check_output([*base, 'rev-parse', '--verify', 'HEAD^{commit}'],
+                                   env=env, text=True, timeout=5).strip()
+    with tempfile.TemporaryFile(dir=dest.parent) as archive:
+        subprocess.run([*base, 'archive', '--format=tar', head, '--', *paths],
+                       env=env, stdout=archive, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10, check=True, preexec_fn=lambda: limits(MAX_SNAPSHOT, 8))
+        archive.seek(0)
+        with tarfile.open(fileobj=archive, mode='r|') as tar:
+            for entry in tar:
+                target = dest / clean_path(entry.name.rstrip('/'))
+                if entry.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif entry.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with tar.extractfile(entry) as source, target.open('xb') as output:
+                        shutil.copyfileobj(source, output)
+                else:
+                    raise ValueError('Profile snapshot contains a link or special file')
+    return head
+
+
+def sandbox_profile(scratch, python):
+    runtime = Path(sys.base_prefix).resolve()
+    if runtime in (Path('/'), Path('/usr'), Path('/usr/local'), Path('/opt/homebrew')) or not python.is_relative_to(runtime):
+        raise ValueError('Chef tests require a Python interpreter with a dedicated runtime prefix')
+    return '\n'.join([
+        '(version 1)',
+        '(deny default)',
+        '(allow file-read*\n' + '\n'.join(f'  (subpath {json.dumps(str(path))})' for path in (
+            scratch, runtime, '/System/Library', '/usr/lib', '/usr/share/zoneinfo')) + ')',
+        '(allow file-read-metadata (literal "/") (literal "/dev/null"))',
+        '(allow file-read-data (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))',
+        f'(allow file-write* (subpath {json.dumps(str(scratch))}))',
+        '(allow sysctl-read)',
+    ])
+
+
+def verify(root, paths, test_dir):
+    if sys.platform != 'darwin':
+        raise ValueError('No supported Chef test sandbox on this host. Dispatch a Cook.')
+    python = Path(sys.executable).resolve()
+    with tempfile.TemporaryDirectory(prefix='ltc-chef-test-') as folder:
+        scratch = Path(folder).resolve()
+        tree = scratch / 'snapshot'
+        tree.mkdir()
+        environment = {'PATH': '/usr/bin:/bin', 'HOME': str(scratch), 'TMPDIR': str(scratch),
+                       'LANG': 'en_US.UTF-8', 'GIT_CONFIG_NOSYSTEM': '1'}
+        head = snapshot(root, tree, paths, environment)
+        if not (tree / test_dir).is_dir():
+            raise ValueError('Profile test directory is missing from the committed snapshot')
+        profile = sandbox_profile(scratch, python)
+        command = [str(python), '-I', '-S', '-B', str(RUNTIME), profile]
+        # Check sandbox viability before running repo code. A refused sandbox has no fallback.
+        check = subprocess.run([*command, ''], cwd=tree, env=environment,
+                               capture_output=True, timeout=5)
+        if check.returncode:
+            raise ValueError('Chef test sandbox could not start. Dispatch a Cook.')
+        with tempfile.TemporaryFile(dir=scratch) as log:
+            try:
+                result = subprocess.run([*command, test_dir],
+                                        cwd=tree, env=environment, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=log, timeout=30,
+                                        preexec_fn=lambda: limits(MAX_OUTPUT, 20))
+                if result.returncode == 125:
+                    raise ValueError('Chef test sandbox could not start. Dispatch a Cook.')
+                status, code = ('passed' if result.returncode == 0 else 'failed'), result.returncode
+            except subprocess.TimeoutExpired:
+                status, code = 'timeout', None
+            log.seek(0)
+            output = log.read(RETURNED_OUTPUT + 1)
+    return {'status': status, 'commit': head, 'exit_code': code, 'output_truncated': len(output) > RETURNED_OUTPUT,
+            'output': output[:RETURNED_OUTPUT].decode('utf-8', errors='replace')}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--member')
+    parser.add_argument('project')
+    parser.add_argument('profile')
+    args = parser.parse_args()
+    db = Path(os.environ['LTC_DB']).resolve(strict=True)
+    root, paths, test_dir = resolve_profile(db, args.project, args.member, args.profile)
+    print(json.dumps(verify(root, paths, test_dir)))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, tarfile.TarError,
+            subprocess.SubprocessError) as error:
+        sys.exit(f'Chef test blocked: {error}')

@@ -11,7 +11,9 @@ import sys
 import time
 
 from ltc_registry import ensure_reports
+from ltc_launch import task_lock
 from ltc_lavish_inbox import verify_cook_close
+from ltc_services import preview_withdrawn
 from ltc_status import inspect_terminal, launch_evidence, terminal_env
 from ltc_worktree import inspect, removal_evidence, removal_verified, verify_retention
 from ltc_workspace import member_for_run
@@ -62,7 +64,8 @@ def checked_terminal(run, token, *, verify_absent=False, with_terminal=False):
 def hc_action(run, action, *args):
     try:
         subprocess.run(['hc', action, run['terminal'], *args], env=terminal_env(run), check=True,
-                       capture_output=action != 'send', text=True, timeout=10)
+                       capture_output=action != 'send', text=True, timeout=10,
+                       pass_fds=(run['_operation_fd'],) if '_operation_fd' in run else ())
     except subprocess.CalledProcessError as error:
         diagnostic = (error.stderr or '').strip()
         raise ValueError(f"Herdr {action} failed for run {run['id']} (exit {error.returncode})"
@@ -130,7 +133,7 @@ def verify_close(conn, run, checkout, *, recovery=False):
     return status['state'], pending['last_run_id'] if pending else None
 
 
-def finish_close(conn, run, checkout, expected):
+def close_terminal(conn, run, checkout, expected):
     state, legacy_boundary = verify_close(conn, run, checkout, recovery=True)
     if legacy_boundary != expected['legacy_boundary']:
         raise ValueError('Legacy close state changed since preparation')
@@ -142,11 +145,20 @@ def finish_close(conn, run, checkout, expected):
         hc_action(run, 'rm')
         if checked_terminal(run, run['token'], verify_absent=True)['state'] != 'absent':
             raise ValueError('Herdr still lists the terminal after removal')
+    return state == 'absent', legacy_boundary
+
+
+def receipt_close(conn, run, legacy_boundary):
     conn.execute('INSERT INTO closed_runs (run_id,last_run_id,terminal_only) VALUES (?,?,?)',
                  (run['id'], legacy_boundary, int(legacy_boundary is None)))
     if legacy_boundary is not None:
         conn.execute('DELETE FROM pending_closes WHERE run_id=?', (run['id'],))
-    return {'state': 'closed', 'reconciled': state == 'absent'}
+
+
+def finish_close(conn, run, checkout, expected):
+    reconciled, legacy_boundary = close_terminal(conn, run, checkout, expected)
+    receipt_close(conn, run, legacy_boundary)
+    return {'state': 'closed', 'reconciled': reconciled}
 
 
 def verify_cleanup(conn, run, checkout, *, discard):
@@ -154,8 +166,14 @@ def verify_cleanup(conn, run, checkout, *, discard):
     boundary = removal_boundary(conn, worktree)
     if pending_legacy_close(conn, worktree):
         raise ValueError('An earlier cleanup removed the worktree; finish its legacy terminal close')
+    if has_table(conn, 'managed_caches') and conn.execute(
+            '''SELECT 1 FROM managed_caches c JOIN cook_runs r ON r.id=c.run_id
+            WHERE r.worktree=? AND r.id>?''', (worktree, boundary)).fetchone():
+        raise ValueError('Worktree has a managed cache; use the accepted finalization path')
     if run['task_status'] not in (('done', 'cancelled') if discard else ('done',)):
         raise ValueError('Task is not marked done; user acceptance is required before cleanup')
+    db = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+    preview_withdrawn(db, run['project_id'], run['task_id'])
     runs = [dict(row) for row in conn.execute(
         '''SELECT *, (CAST(strftime('%s', created_at) AS INTEGER) + 1) * 1000000000 AS launch_ns
         FROM cook_runs WHERE worktree=? AND id>? ORDER BY id''', (worktree, boundary))]
@@ -192,20 +210,21 @@ def verify_cleanup(conn, run, checkout, *, discard):
     return removal_evidence(report, admin, origin['token'], discarded)
 
 
-def remove_worktree(checkout, worktree, *, discarded):
-    command = ['git', '-C', checkout, 'worktree', 'remove']
+def remove_worktree(checkout, worktree, *, discarded, pass_fds=()):
+    command = ['git', '-c', 'core.fsmonitor=false', '-C', checkout, 'worktree', 'remove']
     if discarded:
         command.append('--force')
-    subprocess.run(command + ['--', worktree], check=True, capture_output=True, text=True, timeout=60)
+    subprocess.run(command + ['--', worktree], check=True, capture_output=True, text=True, timeout=60,
+                   pass_fds=pass_fds)
 
 
-def finish_cleanup(conn, run, checkout, expected, *, discard):
+def finish_cleanup(conn, run, checkout, expected, *, discard, operation_fd):
     absent = removal_verified(checkout, expected)
     if not absent:
         current = verify_cleanup(conn, run, checkout, discard=discard)
         if current != expected:
             raise ValueError('Worktree identity or removal conditions changed since cleanup preparation')
-        remove_worktree(checkout, run['worktree'], discarded=expected['discarded'])
+        remove_worktree(checkout, run['worktree'], discarded=expected['discarded'], pass_fds=(operation_fd,))
         if not removal_verified(checkout, expected):
             raise ValueError('Git still lists the worktree after removal')
     conn.execute('INSERT INTO removed_worktrees (run_id,worktree) VALUES (?,?)', (run['id'], run['worktree']))
@@ -296,7 +315,7 @@ def result_for_run(conn, run, result, batch_id):
     return result
 
 
-def run_operation(conn, run_id, operation, *, discard, plan, batch_id):
+def run_operation(conn, run_id, operation, *, discard, plan, batch_id, operation_fd=None):
     with conn:
         conn.execute('BEGIN IMMEDIATE' if not plan else 'BEGIN')
         run = get_run(conn, run_id)
@@ -304,6 +323,9 @@ def run_operation(conn, run_id, operation, *, discard, plan, batch_id):
         result = completed(conn, run, operation)
         if result:
             return result_for_run(conn, run, result, batch_id)
+        if has_table(conn, 'cook_finalizations') and conn.execute(
+                'SELECT 1 FROM cook_finalizations WHERE run_id=?', (run_id,)).fetchone():
+            raise ValueError('Use finalize with the recorded acceptance and integration commits')
         pending = pending_operation(conn, run, checkout, operation)
         if pending is None:
             result = prepare_operation(conn, run, checkout, operation, discard=discard, plan=plan)
@@ -331,14 +353,21 @@ def run_operation(conn, run_id, operation, *, discard, plan, batch_id):
         if operation == 'close':
             result = finish_close(conn, run, checkout, pending)
         else:
-            result = finish_cleanup(conn, run, checkout, pending, discard=discard)
+            result = finish_cleanup(conn, run, checkout, pending, discard=discard, operation_fd=operation_fd)
         conn.execute('DELETE FROM cleanup_intents WHERE operation=? AND run_id=?', (operation, run_id))
         return result_for_run(conn, run, result, batch_id)
 
 
 def perform(conn, run_id, operation, *, discard=False, plan=False, batch_id=None):
     try:
-        return run_operation(conn, run_id, operation, discard=discard, plan=plan, batch_id=batch_id)
+        if plan:
+            return run_operation(conn, run_id, operation, discard=discard, plan=True, batch_id=batch_id)
+        db = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+        with task_lock(db, get_run(conn, run_id)['task_id']) as fd:
+            if fd is None:
+                raise ValueError('Another operation is active for this task; retry after it finishes')
+            return run_operation(conn, run_id, operation, discard=discard, plan=False,
+                                 batch_id=batch_id, operation_fd=fd)
     except ERRORS as error:
         # Roll back the receipt, batch item and intent deletion together.
         # Record the refusal independently of the failed transaction.
@@ -356,6 +385,8 @@ def perform(conn, run_id, operation, *, discard=False, plan=False, batch_id=None
 
 
 def main():
+    from ltc_finalization import CACHE_COMMANDS, COMMANDS, run_command, target_tip
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
     commands = parser.add_subparsers(dest='command', required=True)
@@ -368,7 +399,40 @@ def main():
         if command == 'cleanup':
             subparser.add_argument('--discard-changes', action='store_true',
                                    help='Discard unlanded work only after the user explicitly approves this worktree')
+        elif command == 'check':
+            subparser.add_argument('--target', help='Exact local branch ref to check')
+    for command in COMMANDS:
+        subparser = commands.add_parser(command)
+        subparser.add_argument('run_id', type=int)
+        if command == 'authorize':
+            subparser.add_argument('--report-id', type=int, required=True)
+            subparser.add_argument('--supersedes', type=int)
+            for option in ('approval', 'source-tree', 'target', 'target-before'):
+                subparser.add_argument('--' + option, required=True)
+        elif command == 'finalize':
+            for option in ('source-commit', 'target-after'):
+                subparser.add_argument('--' + option, required=True)
+        elif command == 'cache-seal':
+            subparser.add_argument('--recipe', required=True)
+        elif command == 'cache-use':
+            subparser.add_argument('--approval', required=True)
+            subparser.add_argument('argv', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.command in COMMANDS:
+        if args.command in CACHE_COMMANDS:
+            if args.command == 'cache-seal' and not 0 < len(args.recipe.strip()) <= 2048:
+                raise ValueError('Provide the reproducibility recipe for the managed cache')
+            if args.command == 'cache-use':
+                args.approval = args.approval.strip()
+                if not 0 < len(args.approval) <= 2048:
+                    raise ValueError('Provide the explicit task-level dependency approval reference')
+                if args.argv[:1] == ['--']:
+                    args.argv = args.argv[1:]
+                if not args.argv:
+                    raise ValueError('Provide the authorized dependency command')
+        result, code = run_command(Path(args.db).expanduser().resolve(), args)
+        print(json.dumps(result, ensure_ascii=False))
+        return code
     with closing(open_registry(args.db, write=args.command in ('close', 'cleanup'))) as conn:
         if args.command in ('close', 'cleanup'):
             result = perform(conn, args.run_id, args.command, discard=getattr(args, 'discard_changes', False))
@@ -385,7 +449,14 @@ def main():
         else:
             if not is_closed(conn, run['id']):
                 checked_terminal(run, run['token'])
-            report = inspect(member['path'] if member else run['project_path'], run['worktree'], run['base'])
+            checkout = member['path'] if member else run['project_path']
+            if args.target is not None:
+                checkout = select_checkout(conn, run)
+                target_tip(checkout, args.target)
+            report = inspect(checkout, run['worktree'], run['base'], target=args.target)
+            if args.target is not None:
+                report.update(run_id=run['id'], task_id=run['task_id'], target=args.target,
+                              target_commit=report['main_commit'])
             if member:
                 report['member'] = member['name']
             print(json.dumps(report, ensure_ascii=False))

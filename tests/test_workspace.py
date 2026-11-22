@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from chef_fixture import bind_chef, CHEF_GET
+from usage_fixture import serve_usage
 from urllib.parse import urlsplit
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
@@ -135,9 +136,10 @@ else:
         self.assertEqual(args[args.index('--folder') + 1], str(self.workspace))
         self.assertEqual(args[args.index('--space') + 1], 'sp')
         prompt = json.loads(args[args.index('--argv') + 1])[-1]
+        self.assertEqual(prompt.count((BIN.parent / 'prompts/user-rules.md').read_text().strip()), 1)
         for name in (*NAMES, '--member', '--harness', 'registry.sqlite'):
             self.assertIn(name, prompt)
-        self.assertEqual(self.cli('ltc-chef', 'group')[0]['status'], 'already_present')
+        self.assertEqual(self.cli('ltc-chef', 'group')[0]['status'], 'migration_required')
         self.assertFalse((self.workspace / '.git').exists())
         self.cli('ltc-db', 'project', 'add', 'duplicate', self.workspace / NAMES[0], ok=False)
         self.cli('ltc-db', 'project', 'update', 'group', '--path', self.workspace / NAMES[0], ok=False)
@@ -209,12 +211,13 @@ assert 'fixture output' in sys.stdin.read()
 result = Path(sys.argv[sys.argv.index('--output-last-message') + 1])
 result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture model.'}]}))
 """)
+            usage = serve_usage(self, self.env, self.root, self.db)
             summary = subprocess.run([BIN / 'ltc-whatsup', '--summarize', 'codex'], cwd=launch['worktree'],
                                      env=self.env, capture_output=True, check=True, text=True, timeout=10)
             self.assertIn('Summary from fixture model.', summary.stdout)
             self.assertIn(NAMES[0], summary.stdout)
             self.assertIn(f'[Project kanban]({url})', summary.stdout.splitlines())
-            self.assertRegex(summary.stdout.splitlines()[-1], r'^(\[Token usage(?: \([^)]*\))?\]\(|Token usage unavailable\.$)')
+            self.assertEqual(f'[Token usage]({usage})', summary.stdout.splitlines()[-1])
             with closing(http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)) as client:
                 client.request('GET', expected)
                 response = client.getresponse()

@@ -59,6 +59,16 @@ function periodSummary(first, days, requestedStart, end) {
     partialHistory:Boolean(first && first > requestedStart && first <= end)};
 }
 
+const assignmentReasons = {
+  legacy_counter: 'Migawki bez identyfikatora odpowiedzi',
+  missing_session_identity: 'Brak jawnego ID wątku lub sesji',
+  evidence_unavailable: 'Rejestr przypisania niedostępny',
+  no_evidence: 'Brak zapisanych dowodów przypisania',
+  no_verified_range: 'Poza potwierdzonym zakresem',
+  unverified_boundary: 'Niepotwierdzona granica odpowiedzi',
+  conflicting_evidence: 'Sprzeczne zakresy przypisania',
+};
+
 if (typeof module !== 'undefined') module.exports = {shift, shiftMonths, periodBounds, periodSummary, periodSum, zero, add, cost, partiallyPriced, missingVolume};
 if (typeof document !== 'undefined') startDashboard();
 
@@ -66,11 +76,19 @@ function startDashboard() {
   const el = id => document.getElementById(id);
   const pilot = document.body.dataset.renderer === 'shared';
   const errorState = el('usage-error');
-  let data, selected, visible, daily, first, undatedGap, chartRows, refreshing = false;
+  let data, selected, visible, daily, first, observedDays, undatedGap, chartRows, refreshing = false;
   const chartReady = pilot ? import('/usage-chart.js').then(() => {
     if (typeof window.renderUsageHistory !== 'function') throw Error('Missing chart adapter');
   }).catch(() => { location.replace('/'); }) : Promise.resolve();
   const filter = el('filter'), period = el('period'), dayInput = el('day');
+  const projects = element('section');
+  projects.className = 'usage-projects';
+  projects.setAttribute('aria-labelledby', 'projects-heading');
+  const projectHeading = element('h2', 'Zużycie według projektu');
+  projectHeading.id = 'projects-heading';
+  const projectContent = element('div');
+  projects.append(projectHeading, projectContent);
+  el('pricing-status').closest('section').after(projects);
 
   function element(tag, text) {
     const node = document.createElement(tag);
@@ -164,18 +182,89 @@ function startDashboard() {
     }
     host.append(table);
   }
+  function projectTable(attribution, rows, hasGap) {
+    projects.hidden = attribution?.version !== 1;
+    if (projects.hidden) return;
+    const detailOpen = projectContent.querySelector('details')?.open;
+    projectContent.replaceChildren();
+    const groups = new Map();
+    const reasons = new Map();
+    let total = 0, observations = 0, latest = '';
+    for (const row of rows) {
+      const group = groups.get(row.project_id) || {...zero(), observations:0};
+      add(group, row);
+      group.observations += row.observations;
+      groups.set(row.project_id, group);
+      total += amount(row);
+      observations += row.observations;
+      if (row.latest_source_at > latest) latest = row.latest_source_at;
+      if (row.reason) reasons.set(row.reason, (reasons.get(row.reason) || 0) + row.observations);
+    }
+    const coverage = element('p');
+    const unknown = groups.get(null);
+    if (observations) {
+      coverage.append(values`Przypisano ${fmt.format(total - (unknown ? amount(unknown) : 0))} z ${fmt.format(total)} zaobserwowanych tokenów · ${fmt.format(observations - (unknown?.observations || 0))} z ${fmt.format(observations)} obserwacji.`);
+    } else {
+      coverage.textContent = 'Brak zaobserwowanych liczników dla tego filtra.';
+    }
+    const provenance = element('p');
+    if (hasGap) provenance.append('W źródłach są luki. Pełna suma jest nieznana. ');
+    if (attribution.evidence === 'unavailable') provenance.append('Odczyt rejestru przypisań jest niedostępny. ');
+    else if (attribution.evidence !== 'available') provenance.append('Brak zapisanych dowodów przypisania. ');
+    if (latest) provenance.append('Ostatni zapis źródłowy ' + latest.replace('T', ' ').replace('+00:00', ' UTC') + '. ');
+    provenance.append('Dni liczone w czasie lokalnym hosta (' + data.zone + '). Odczyt odświeża się co minutę.');
+    projectContent.append(coverage, provenance);
+    if (!observations) return;
+
+    const table = element('table');
+    const head = table.createTHead().insertRow();
+    for (const label of ['Projekt', 'Tokeny', 'Obserwacje']) {
+      const column = element('th', label);
+      column.scope = 'col';
+      head.append(column);
+    }
+    const body = table.createTBody();
+    const entries = [...groups].filter(([id]) => id !== null).sort((a, b) => amount(b[1]) - amount(a[1]));
+    const empty = {...zero(), observations:0};
+    for (const [id, group] of [...entries, [null, unknown || empty]]) {
+      const row = body.insertRow();
+      const cell = element('th', id === null ? 'Nieprzypisane' : attribution.projects[id]);
+      cell.scope = 'row';
+      if (group.observations) {
+        const components = keys.map((key, i) => names[i] + ' ' + fmt.format(group[key]));
+        cell.append(element('small', components.join(' · ')));
+      }
+      row.append(cell, element('td', fmt.format(amount(group))), element('td', fmt.format(group.observations)));
+    }
+    const footer = table.createTFoot().insertRow();
+    const label = element('th', 'Łącznie zaobserwowane');
+    label.scope = 'row';
+    footer.append(label, element('td', fmt.format(total)), element('td', fmt.format(observations)));
+    projectContent.append(table);
+    if (reasons.size) {
+      const details = element('details');
+      details.open = Boolean(detailOpen);
+      details.append(element('summary', 'Przyczyny braku przypisania'));
+      const list = element('ul');
+      for (const [reason, count] of reasons) {
+        list.append(element('li', assignmentReasons[reason] + ' · ' + fmt.format(count)));
+      }
+      details.append(list);
+      projectContent.append(details);
+    }
+  }
   function historyRows() {
     return visible.map(day => {
       const usage = usageForDay(day);
-      const known = first && day >= first;
+      const known = observedDays.has(day);
       const today = day === data.today;
       const tokens = known && !missingVolume(usage) ? amount(usage) : null;
       const usd = known ? cost(usage) : null;
       return {day, today, tokens, usd, tokenLabel:'Tokeny łącznie', dateLabel:day,
         tickLabel:today ? 'Dziś*' : label(day),
         tokenText:missingVolume(usage) ? 'Niepełne dane' : known ?
-          fmt.format(tokens) + (usage.coverage_gap ? ' · dane częściowe' : '') : 'Brak historii',
-        costText:known ? money(usd) + (usd !== null && partiallyPriced(usage) ? ' · częściowa wycena' : '') : 'Brak historii'};
+          fmt.format(tokens) + (usage.coverage_gap ? ' · dane częściowe' : '') : 'Brak obserwacji',
+        costText:known ? money(usd) + (usd !== null && partiallyPriced(usage) ? ' · częściowa wycena' : '') : 'Brak obserwacji'};
     });
   }
   function updateHistoryTable() {
@@ -201,14 +290,14 @@ function startDashboard() {
     detail.replaceChildren();
     const dayTotal = el('day-total');
     dayTotal.replaceChildren(missingVolume(row) ? 'Niepełne dane · brak ustalonej sumy' :
-      !first || d < first ? 'Brak historii' :
+      !observedDays.has(d) ? 'Brak zaobserwowanych liczników' :
       values`${fmt.format(amount(row))} tokenów · ${money(cost(row))}`);
     if (row.coverage_gap && !missingVolume(row)) dayTotal.append(' · dane częściowe');
-    if (first && d >= first && cost(row) !== null && partiallyPriced(row)) dayTotal.append(' · częściowa wycena');
+    if (observedDays.has(d) && cost(row) !== null && partiallyPriced(row)) dayTotal.append(' · częściowa wycena');
     if (missingVolume(row)) {
       detail.textContent = 'Brak ustalonej sumy tokenów lub wyceny dla tego dnia.';
-    } else if (!first || d < first) {
-      detail.textContent = 'Przed początkiem dostępnej historii.';
+    } else if (!observedDays.has(d)) {
+      detail.textContent = 'Brak liczników dla tego dnia i filtra.';
     } else {
       const total = element('div');
       total.append(element('small','Koszt API Standard'), element('span',value(money(cost(row)))));
@@ -234,6 +323,7 @@ function startDashboard() {
     undatedGap = sources.some(status => !status.available || status.errors || status.undated_gaps?.length);
     first = [...sourceRows.map(r => r.day), ...gapDays].reduce((min, day) => !min || day < min ? day : min, null);
     const rows = sourceRows.filter(r => !model || r.model === model);
+    observedDays = new Set(rows.map(r => r.day));
     daily = new Map();
     for (const r of rows) daily.set(r.day, add(daily.get(r.day) || zero(), r));
     for (const day of gapDays) daily.set(day, add(daily.get(day) || zero(), {coverage_gap:true}));
@@ -244,15 +334,19 @@ function startDashboard() {
     const inRange = rows.filter(r => r.day >= requestedStart && r.day <= end);
     const {total, historyAvailable, partialHistory} = summary;
     total.coverage_gap ||= undatedGap;
-    el('average').replaceChildren(cost(total) === null ? 'Brak wyceny' : !historyAvailable ? 'Brak historii' : value(money(cost(total))));
+    el('average').replaceChildren(cost(total) === null || !inRange.length ? 'Brak wyceny' : value(money(cost(total))));
     el('current-period').replaceChildren(values`${requestedStart} — ${end}${end === data.today ? ' · dziś trwa' : ''}${partialHistory ? ' · historia od ' + first : ''}`);
     const pricingStatus = total.coverage_gap ? (cost(total) === null ?
       'Niepełne dane źródłowe. Widok obejmuje ustalone obserwacje.' :
       'Niepełne dane źródłowe. Wycena obejmuje ustalone obserwacje z dostępną ceną.') :
       !historyAvailable ? 'Brak historii dla wybranego źródła.' :
       cost(total) !== null && partiallyPriced(total) ? 'Częściowa wycena.' :
-      cost(total) !== null && !amount(total) ? 'Brak użycia w tym okresie.' : '';
+      !inRange.length ? 'Brak obserwacji dla tego filtra.' : '';
     el('pricing-status').textContent = pricingStatus;
+    const attribution = data.attribution;
+    const projectRows = attribution?.version === 1 ? attribution.rows.filter(r =>
+      r.day >= requestedStart && r.day <= end && (!source || r.harness === source) && (!model || r.model === model)) : [];
+    projectTable(attribution, projectRows, total.coverage_gap || partialHistory || !historyAvailable);
     visible = [];
     for (let d = start; d <= end; d = shift(d,1)) visible.push(d);
     chartRows = historyRows();
@@ -294,6 +388,7 @@ function startDashboard() {
           if (gaps.some(reason => reason.endsWith('_conflict'))) sources.append(' · sprzeczne zapisy');
           if (gaps.includes('mixed_codex')) sources.append(' · nieustalone nakładanie migawek');
           if (gaps.includes('missing_identity')) sources.append(' · brak identyfikatora');
+          if (gaps.includes('missing_counters')) sources.append(' · brak liczników odpowiedzi');
         }
         sources.append('.');
         el('dashboard').hidden = false;

@@ -1,4 +1,4 @@
-"""Load the selected role and the opt-in short-v1 instruction pack."""
+"""Load role instructions and the shared user rules for agent launches."""
 from hashlib import sha256
 from pathlib import Path
 
@@ -7,6 +7,18 @@ from ltc_registry import BRIEF_FIELDS, cleanup_report_condition, format_task, ha
 ROLES = ('generic', 'designer', 'developer')
 PROMPTS = Path(__file__).resolve().parent.parent / 'prompts'
 SHORT = PROMPTS / 'short-v1'
+
+
+def with_user_rules(instructions):
+    rules = (PROMPTS / 'user-rules.md').read_text(encoding='utf-8').strip()
+    if not rules:
+        raise ValueError('The installation user rules are empty')
+    return instructions.rstrip() + '\n\n' + rules
+
+
+def chef_instructions(*, short=False):
+    base = short_instructions('chef') if short else (PROMPTS / 'chef.md').read_text(encoding='utf-8')
+    return with_user_rules(base)
 
 
 def short_instructions(role):
@@ -24,16 +36,17 @@ def cook_instructions(config, config_dir, role, *, short=False):
     base_path = config_dir / prompts['cook']
     if short and base_path.resolve(strict=True) != PROMPTS / 'cook.md':
         raise ValueError('short-v1 requires the shipped Cook base path')
-    base = short_instructions('cook') if short else base_path.read_text()
+    base = short_instructions('cook') if short else base_path.read_text(encoding='utf-8')
     if role == 'generic':
-        return base
+        return with_user_rules(base)
     roles = prompts.get('roles', {})
     if not isinstance(roles, dict):
         raise ValueError('prompts.roles must be an object')
     path = roles.get(role, str(PROMPTS / f'cook-{role}.md'))
     if not isinstance(path, str) or not path.strip():
         raise ValueError(f'prompts.roles.{role} must be a file path')
-    return base.rstrip() + '\n\n' + (config_dir / path).read_text()
+    specialist = (config_dir / path).read_text(encoding='utf-8')
+    return with_user_rules(base.rstrip() + '\n\n' + specialist)
 
 
 def short_brief(task):
