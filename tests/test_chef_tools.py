@@ -145,10 +145,10 @@ Path('app.py').write_text('Cook change')
         self.server[3] = str(installation / 'ltc_chef_tools.py')
         return installation
 
-    def test_whatsup_returns_one_complete_report_and_token_link(self):
+    def test_whatsup_returns_one_complete_report_and_dashboard_link(self):
         installation = self.copy_installation()
         report = ''.join(f'- #{i} [task](http://example.invalid/{i}) (unverified)\n' for i in range(1600))
-        report += '[Project kanban](http://127.0.0.1:30001/projects/1)\n[Token usage](http://127.0.0.1:30169/)\n'
+        report += '[Project kanban](http://127.0.0.1:30001/projects/1)\n[Dashboard](http://127.0.0.1:30169/)\n'
         fixture = self.root / 'report.md'
         fixture.write_text(report)
         calls = self.root / 'calls'

@@ -217,7 +217,7 @@ result.write_text(json.dumps({'runs':[{'id':1,'summary':'Summary from fixture mo
             self.assertIn('Summary from fixture model.', summary.stdout)
             self.assertIn(NAMES[0], summary.stdout)
             self.assertIn(f'[Project kanban]({url})', summary.stdout.splitlines())
-            self.assertEqual(f'[Token usage]({usage})', summary.stdout.splitlines()[-1])
+            self.assertEqual(f'[Dashboard]({usage})', summary.stdout.splitlines()[-1])
             with closing(http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)) as client:
                 client.request('GET', expected)
                 response = client.getresponse()

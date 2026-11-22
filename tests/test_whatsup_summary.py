@@ -88,12 +88,36 @@ class WhatsupSummaryTest(unittest.TestCase):
             with patch.object(summary.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, url + '\n', 'PID 20')) as run:
                 markdown = summary.render_summary(REPORT, 'codex', 'English', REGISTRY, BOARD)
         self.assertEqual(run.call_args.args[0], [str(BOARD), '--db', str(REGISTRY), '--no-open', '--', PROJECT['name']])
-        self.assertIn('Requested summarizer: codex / gpt-6-luna / low', markdown)
+        self.assertNotIn('Requested summarizer', markdown)
         self.assertIn('Ship \\[report\\]', markdown)
         self.assertIn('The Cook reported that three tests passed.', markdown)
         self.assertIn(f'[Task card]({url}/tasks/3)', markdown)
         self.assertIn(f'[Project kanban]({url})', markdown)
-        self.assertEqual(markdown.splitlines()[-1], '[Token usage](http://127.0.0.1:30169/)')
+        self.assertEqual(markdown.splitlines()[-1], '[Dashboard](http://127.0.0.1:30169/)')
+
+    def test_protected_kanban_and_card_share_one_verified_origin(self):
+        origin = 'https://host.example.ts.net:443/'
+        board = origin + 'projects/7'
+        for status, gate, verified in [(200, '1', True), (403, '1', True), (200, None, False),
+                                       (403, None, False), (302, '1', False), (502, '1', False)]:
+            with self.subTest(status=status, gate=gate), \
+                 patch.object(summary, 'managed_board_origin', return_value=origin), \
+                 patch.object(summary, 'HTTPSConnection') as connect, \
+                 patch.object(summary, 'board_url', return_value=None) as local, \
+                 patch.object(summary, 'usage_url', return_value=None):
+                response = connect.return_value.getresponse.return_value.__enter__.return_value
+                response.status = status
+                response.getheader.return_value = gate
+                markdown = summary.render_summary(REPORT, None, 'English', REGISTRY, BOARD)
+                connect.return_value.request.assert_called_once_with(
+                    'HEAD', '/projects/7', headers={'Host': 'host.example.ts.net:443'})
+                if verified:
+                    local.assert_not_called()
+                    self.assertIn(f'[Task card]({board}/tasks/3)', markdown)
+                    self.assertIn(f'[Project kanban]({board})', markdown)
+                else:
+                    local.assert_called_once_with(BOARD, REGISTRY, PROJECT)
+                    self.assertNotIn(board, markdown)
 
     def test_model_links_are_removed_and_external_previews_are_never_probed(self):
         response = {'runs': [{'id': 9, 'summary': 'Ready. [click](https://fake.invalid/?a=secret) '
@@ -117,7 +141,7 @@ class WhatsupSummaryTest(unittest.TestCase):
                     with patch.object(summary.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, url, '')):
                         markdown = summary.render_summary(REPORT, 'codex', 'English', REGISTRY, BOARD)
                 model.assert_called_once()
-                self.assertIn('Showing verified status without model synthesis', markdown)
+                self.assertNotIn('CLI rejected or failed', markdown)
                 self.assertIn('Cook: idle', markdown)
                 self.assertIn('Project kanban unavailable.', markdown)
                 self.assertNotIn(url, markdown)
@@ -127,7 +151,7 @@ class WhatsupSummaryTest(unittest.TestCase):
         with patch.object(summary, 'request_summary', return_value=bad_response):
             with patch.object(summary.subprocess, 'run', side_effect=FileNotFoundError):
                 markdown = summary.render_summary(REPORT, 'claude', 'English', REGISTRY, BOARD)
-        self.assertIn('Invalid or unavailable response', markdown)
+        self.assertNotIn('Invalid or unavailable response', markdown)
         self.assertIn('run #9**', markdown)
         self.assertNotIn('Accepted', markdown)
         self.assertNotIn('42', markdown)
@@ -155,9 +179,9 @@ class WhatsupSummaryTest(unittest.TestCase):
         self.assertIn('registry: todo', markdown)
         self.assertNotIn('[Task card]', markdown)
         self.assertIn(f'[Lavish (access denied)](<{review}>)', markdown)
-        self.assertEqual(markdown.splitlines()[-2:], [
-            f'[Project kanban (access denied)]({board})',
-            f'[Token usage (unavailable)]({dashboard})'])
+        self.assertEqual(markdown.splitlines()[-1], f'[Project kanban (access denied)]({board})')
+        self.assertNotIn('Dashboard', markdown)
+        self.assertNotIn('Token usage', markdown)
 
     def test_token_usage_in_model_response_is_not_rendered(self):
         response = {'runs': [{'id': 9, 'summary': 'Użyto 1000 tokenów.'}]}
@@ -166,6 +190,7 @@ class WhatsupSummaryTest(unittest.TestCase):
              patch.object(summary, 'usage_url', return_value=None):
             markdown = summary.render_summary(REPORT, 'codex', 'Polish', REGISTRY, BOARD)
         self.assertNotIn('1000', markdown)
+        self.assertNotIn('Token usage', markdown)
         self.assertIn('Cook: idle', markdown)
 
     def test_empty_project_links_kanban_without_calling_a_model(self):

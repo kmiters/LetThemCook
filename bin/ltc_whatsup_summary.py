@@ -1,5 +1,7 @@
 """Render a Cook snapshot using one explicitly selected, isolated model call."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,8 @@ import tempfile
 from urllib.parse import quote, urlsplit
 
 from ltc_registry import review_url
+from ltc_service_http import GATE_HEADER
+from ltc_services import managed_board_origin
 
 
 SUMMARY_MODELS = {'codex': 'gpt-6-luna', 'claude': 'haiku'}
@@ -128,6 +132,25 @@ def board_url(launcher, db, project):
     return None
 
 
+def tailnet_board_url(db, project):
+    origin = managed_board_origin(db)
+    if not origin:
+        return None
+    target = urlsplit(origin)
+    path = f"/projects/{project['id']}"
+    connect = HTTPSConnection if target.scheme == 'https' else HTTPConnection
+    try:
+        with closing(connect(target.hostname, target.port, timeout=2)) as client:
+            # Preserve the explicit port in Host, including ports 80 and 443.
+            client.request('HEAD', path, headers={'Host': target.netloc})
+            with client.getresponse() as response:
+                if response.status in (200, 403) and response.getheader(GATE_HEADER) == '1':
+                    return origin.rstrip('/') + path
+    except (OSError, HTTPException):
+        pass
+    return None
+
+
 def plain_markdown(value):
     return re.sub(r'([\\`*_{}\[\]<>])', r'\\\1', ' '.join(value.split()))
 
@@ -181,7 +204,7 @@ def preview_link(url, label):
 
 def usage_url(launcher):
     try:
-        result = subprocess.run([str(launcher)], stdin=subprocess.DEVNULL, capture_output=True,
+        result = subprocess.run([str(launcher), '--link'], stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, check=True, timeout=10)
         url = result.stdout.strip()
         parsed = urlsplit(url)
@@ -220,22 +243,23 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
             link = (review_urls or {}).get(run['id'])
             if link:
                 task_urls[task['id']].setdefault('Preview', link)
-    summaries, issue = summarize(runs, harness, language) if harness else ({}, None)
-    url = board_url(launcher, db, project)
+    summaries, _ = summarize(runs, harness, language) if harness else ({}, None)
+    tailnet = tailnet_board_url(db, project)
+    url = tailnet or board_url(launcher, db, project)
     usage = usage_url(Path(launcher).with_name('ltc-usage'))
     candidates = {link for links in task_urls.values() for link in links.values() if review_url(link)}
-    candidates.update(link for link in (url, usage) if link)
+    if url and not tailnet:
+        candidates.add(url)
+    if usage:
+        candidates.add(usage)
     with ThreadPoolExecutor(max_workers=8) as pool:
         urls = sorted(candidates)
         states = dict(zip(urls, pool.map(preview_state, urls)))
+    if tailnet:
+        states[tailnet] = 'verified'
     services = report.get('services', [])
     previews = {service['task']: service for service in services if service['kind'] == 'preview'}
     lines = [f"**{plain_markdown(project['name'])} — tasks**"]
-    if harness and runs:
-        model = SUMMARY_MODELS[harness] + (' / low' if harness == 'codex' else '')
-        lines.append(f'Requested summarizer: {harness} / {model}')
-    if issue:
-        lines.append(f'{issue}. Showing verified status without model synthesis.')
     if not tasks:
         lines.append('No open tasks.')
     lines.append('')
@@ -283,6 +307,7 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
             phase += ' · requested ' + plain_markdown(target[:12])
         label = preview_link(service['url'], label) if service.get('url') else label
         lines.append(f'- **Branch service** · {label} · {phase}')
-    lines.extend(('', service_link(url, 'Project kanban', states.get(url)),
-                  service_link(usage, 'Token usage', states.get(usage))))
+    lines.extend(('', service_link(url, 'Project kanban', states.get(url))))
+    if states.get(usage) == 'verified':
+        lines.append(service_link(usage, 'Dashboard', 'verified'))
     return '\n'.join(lines)

@@ -310,14 +310,17 @@ def queue(conn, key, spec, *, retry=False):
         raise
 
 
+def fresh_observation(row, observation):
+    # Safe for consumers reading after the manager exits or a request supersedes the record.
+    return (row['observed_at'] is not None and 0 <= time.time() - row['observed_at'] <= 30
+            and observation.get('generation') == row['generation'])
+
+
 def status_rows(conn):
     for row in conn.execute('SELECT * FROM services ORDER BY key'):
         spec = json.loads(row['spec'])
         observation = json.loads(row['observation']) if row['observation'] else {}
-        # Safe for consumers reading after the manager exits or a request supersedes the record.
-        fresh = (row['observed_at'] is not None and 0 <= time.time() - row['observed_at'] <= 30
-                 and observation.get('generation') == row['generation'])
-        if fresh:
+        if fresh_observation(row, observation):
             result = dict(observation)
         else:
             state = 'pending' if row['enabled'] else 'stopping'
@@ -331,6 +334,37 @@ def status_rows(conn):
                 result[name] = spec[name]
         result['target_revision'] = spec.get('revision')
         yield result
+
+
+def managed_board_origin(db):
+    """Read the latest verified private board route for this registry."""
+    try:
+        path = service_db(db)
+        if not path.is_file():
+            return None
+        with closing(registry(path, readonly=True)) as store:
+            row = store.execute("SELECT * FROM services WHERE key='board' AND enabled=1").fetchone()
+        if not row or not row['observation']:
+            return None
+        observation = json.loads(row['observation'])
+        if not fresh_observation(row, observation) or observation.get('state') != 'ready':
+            return None
+        spec = json.loads(row['spec'])
+        if spec['kind'] != 'board' or spec['project'] is not None or spec['path'] != str(db):
+            return None
+        url = observation.get('url')
+        if not review_url(url or ''):
+            return None
+        parsed = urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+        if (re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net', host)
+                and port and url == f'{parsed.scheme}://{host}:{port}/'
+                and spec['profile'].get(f'{parsed.scheme}_port') == port
+                and spec['identity'] == registry_identity(db)):
+            return url
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError, IndexError):
+        pass
+    return None
 
 
 def project_observations(db, project, valid_runs):

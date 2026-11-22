@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -16,7 +17,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bin'))
 from ltc_board import BoardServer
-from ltc_services import initialize, service_db
+from ltc_service_board import registry_identity
+from ltc_services import initialize, managed_board_origin, service_db
 import ltc_status
 import ltc_whatsup
 from ltc_whatsup_summary import preview_state
@@ -159,7 +161,7 @@ class WhatsupTest(unittest.TestCase):
                         BOARD_LAUNCHER=str(ROOT / 'bin/ltc-tasks'), DASHBOARD=origin + '/')
         for script, command in {
             'ltc-tasks': 'exec "$BOARD_LAUNCHER" --port "$BOARD_PORT" "$@"',
-            'ltc-usage': 'printf "%s\\n" "$DASHBOARD"',
+            'ltc-usage': '[ "$1" = --link ] && printf "%s\\n" "$DASHBOARD"',
         }.items():
             shim = bin_dir / script
             shim.write_text(f'#!/bin/sh\n{command}\n')
@@ -219,7 +221,7 @@ class WhatsupTest(unittest.TestCase):
 
         markdown = subprocess.run([str(bin_dir / 'ltc-whatsup'), '--summarize', 'codex'], cwd=self.app,
                                   env=self.env, capture_output=True, text=True, check=True).stdout
-        self.assertIn('Showing verified status without model synthesis', markdown)
+        self.assertNotIn('CLI rejected or failed', markdown)
         self.assertIn(f'[Preview](<{working.replace("&", "&amp;")}>)', markdown)
         self.assertIn(f'[Live preview](<{live}>)', markdown)
         self.assertIn('**Branch service** · main · pending', markdown)
@@ -228,7 +230,8 @@ class WhatsupTest(unittest.TestCase):
         self.assertIn(f'[Lavish (unavailable)](<{dead}>)', markdown)
         self.assertIn(f'[Task card]({board}/tasks/1)', markdown)
         self.assertIn(f'[Project kanban]({board})', markdown)
-        self.assertIn(f'[Token usage]({origin}/)', markdown)
+        self.assertIn(f'[Dashboard]({origin}/)', markdown)
+        self.assertNotIn('Token usage', markdown)
         self.assertCountEqual(requests, ['/preview?token=private&mode=review', '/failed', '/'])
         self.assertEqual([int(i) for i in re.findall(r'^- \*\*#(\d+) ', markdown, re.M)], [1, *range(5, 140)])
         for card, status in [(5, 'in progress'), (6, 'todo'), (7, 'blocked')]:
@@ -251,6 +254,72 @@ class WhatsupTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(preview_state(f'{origin}/{path}'), state)
         self.assertNotIn('/must-not-follow', requests)
+
+    def test_managed_board_only_accepts_the_current_registry_and_ready_generation(self):
+        sidecar = service_db(self.db)
+        self.assertIsNone(managed_board_origin(self.db))
+        with closing(sqlite3.connect(sidecar)) as conn, conn:
+            conn.execute('CREATE TABLE legacy (value TEXT)')
+        self.assertIsNone(managed_board_origin(self.db))
+
+        url = 'http://host.test.ts.net:23106/'
+        spec = {'kind': 'board', 'project': None, 'path': str(self.db),
+                'identity': registry_identity(self.db), 'profile': {'http_port': 23106}}
+        ready = {'state': 'ready', 'generation': 2, 'url': url}
+        with closing(sqlite3.connect(sidecar)) as conn:
+            initialize(conn)
+            for name, changes, observed, enabled, age, expected in [
+                ('ready', {}, ready, 1, 0, url),
+                ('disabled', {}, ready, 0, 0, None),
+                ('stale', {}, ready, 1, 31, None),
+                ('superseded', {}, dict(ready, generation=1), 1, 0, None),
+                ('local only', {}, dict(ready, state='local_only'), 1, 0, None),
+                ('missing URL', {}, dict(ready, url=None), 1, 0, None),
+                ('wrong scope', {'project': 2}, ready, 1, 0, None),
+                ('other registry', {'path': str(self.root / 'other.sqlite')}, ready, 1, 0, None),
+                ('replaced registry', {'identity': 'old'}, ready, 1, 0, None),
+                ('wrong port', {}, dict(ready, url=url.replace('23106', '23107')), 1, 0, None),
+                ('wrong origin', {}, dict(ready, url='http://host.example.com:23106/'), 1, 0, None),
+                ('unexpected path', {}, dict(ready, url=url + 'projects/2'), 1, 0, None),
+            ]:
+                with self.subTest(case=name):
+                    conn.execute("INSERT OR REPLACE INTO services (key,spec,generation,enabled,observation,observed_at)"
+                                 " VALUES ('board',?,2,?,?,?)",
+                                 (json.dumps(dict(spec, **changes)), enabled,
+                                  json.dumps(observed), time.time() - age))
+                    conn.commit()
+                    self.assertEqual(managed_board_origin(self.db), expected)
+
+    def test_usage_link_reuses_host_dashboard_without_taking_over_its_port(self):
+        class UsageHealth(BaseHTTPRequestHandler):
+            identity = 'a' * 64
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('X-LTC-Usage', self.identity)
+                self.end_headers()
+                self.wfile.write(b'42')
+
+            def log_message(self, *_):
+                pass
+
+        dashboard = ThreadingHTTPServer(('127.0.0.1', 0), UsageHealth)
+        self.serve(dashboard)
+        env = dict(self.env, LTC_USAGE_PORT=str(dashboard.server_port))
+        env.pop('LTC_USAGE_DB', None)
+        launcher = ROOT / 'bin/ltc-usage'
+
+        def invoke(*args):
+            return subprocess.run([launcher, *args], env=env, capture_output=True, text=True, timeout=5)
+
+        result = invoke('--link')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f'http://127.0.0.1:{dashboard.server_port}/')
+        self.assertEqual(invoke().returncode, 1)
+        self.assertEqual(invoke('--link', '--attribution-db', str(self.db)).returncode, 1)
+        UsageHealth.identity = 'unrelated listener'
+        result = invoke('--link')
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
 
     def test_latest_task_links_keep_nonempty_reports_and_lavish_for_valid_run(self):
         with sqlite3.connect(self.db) as conn:

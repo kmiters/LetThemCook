@@ -107,7 +107,7 @@ def definition(name):
     if name == 'resume':
         properties['escalation_reason']['enum'] = list(ESCALATION_REASONS)
     if name == 'whatsup':
-        description = ('Full Whatsup Markdown with task, kanban and token links. Set language on the first call. '
+        description = ('Full Whatsup Markdown with open tasks, status and service links. Set language on the first call. '
                        'Read remaining pages with the returned cursor.')
         properties['cursor'] = {'type': 'string', 'description': 'Continuation from this Chef session'}
     if name == 'cleanup_status':

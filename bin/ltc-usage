@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -89,8 +90,12 @@ def listener(port, identity):
     try:
         client.request('GET', '/health')
         response = client.getresponse()
-        if response.status == 200 and response.getheader('X-LTC-Usage') == identity:
-            return int(response.read(32))
+        advertised = response.getheader('X-LTC-Usage', '')
+        if response.status == 200 and (advertised == identity or (
+                identity is None and re.fullmatch(r'[0-9a-f]{64}', advertised))):
+            pid = int(response.read(32))
+            if pid > 0:
+                return pid
     except ConnectionRefusedError:
         return None
     except (TimeoutError, HTTPException, ConnectionResetError, ValueError):
@@ -104,18 +109,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=os.environ.get('LTC_USAGE_PORT', '30169'),
                         help='Stable loopback port (default 30169)')
-    parser.add_argument('--serve', action='store_true', help='Keep the listener in the foreground')
-    parser.add_argument('--attribution-db', type=Path, default=os.environ.get('LTC_USAGE_DB') or
-                        ASSETS.parent / '.letthemcook/registry.sqlite3',
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--serve', action='store_true', help='Keep the listener in the foreground')
+    modes.add_argument('--link', action='store_true', help='Print the URL of an existing Usage listener')
+    parser.add_argument('--attribution-db', type=Path, default=os.environ.get('LTC_USAGE_DB') or None,
                         help='Read verified project attribution from this registry')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('port must be between 1 and 65535')
     roots = source_roots()
     paths = [Path(__file__).resolve(), *(p.resolve() for group in roots.values() for p in group)]
-    registry = args.attribution_db.expanduser().resolve()
+    registry = (args.attribution_db or ASSETS.parent / '.letthemcook/registry.sqlite3').expanduser().resolve()
     identity = sha256(os.fsencode(os.pathsep.join(map(str, [*paths, registry])))).hexdigest()
     url = f'http://127.0.0.1:{args.port}/'
+    if args.link:
+        # With default settings the dashboard is host-wide. Its serving checkout
+        # and counter roots can differ from those of this Whatsup invocation.
+        if not listener(args.port, identity if args.attribution_db else None):
+            raise ValueError('Dashboard is unavailable')
+        print(url)
+        return
     if args.serve:
         with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
             try:
