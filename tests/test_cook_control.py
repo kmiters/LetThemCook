@@ -17,7 +17,8 @@ sys.path.insert(0, str(ROOT / "bin"))
 from ltc_launch import reserve, setup, task_lock, update
 from ltc_registry import ensure_reports
 from ltc_services import service_db
-from ltc_worktree import ORIGIN_MARKER, WEEK, directory_identity, git_dir, project_identity, record_creation
+from ltc_worktree import (ORIGIN_MARKER, RETAINED_AMENDMENTS, WEEK, directory_identity, git_dir,
+                          project_identity, record_creation)
 
 WEEK_NS = WEEK * 10**9
 
@@ -740,7 +741,7 @@ runpy.run_path(path, run_name='__main__')
         # happen to match. Rewrite the message without changing the tree.
         self.git('commit', '--amend', '-qm', 'different revision')
         after = self.git('rev-parse', target)
-        self.assertIn('no longer names', self.finalize(source, ok=False)['reason'])
+        self.assertIn('no longer descends', self.finalize(source, ok=False)['reason'])
         result = self.finalize(source, after, ok=False)
         self.assertIn('exact Cook commit', result['reason'])
         self.assertIsNone(result['integrated_at'])
@@ -771,20 +772,69 @@ runpy.run_path(path, run_name='__main__')
             prior = conn.execute('SELECT evidence FROM finalization_acceptance_history WHERE report_id=1').fetchone()
             self.assertEqual(json.loads(prior[0])['source_tree'], tree)
 
-    def test_retry_rechecks_content_at_an_advanced_target(self):
+    def test_retry_uses_recorded_integration_after_a_later_edit(self):
         source, target = self.prepare_integration()
         self.env['FAIL_RM'] = '1'
         self.assertIn('Herdr rm failed', self.finalize(source, ok=False)['reason'])
         del self.env['FAIL_RM']
-        self.git('revert', '--no-edit', source)
-        self.assertIn('approved content', self.finalize(source, ok=False)['reason'])
-        self.assertTrue(self.worktree.exists())
-        self.assertTrue(self.state.exists())
-        self.git('revert', '--no-edit', 'HEAD')
+        (self.project / 'file').write_text('later work')
+        self.git('commit', '-qam', 'edit the same path later')
         tip = self.git('rev-parse', target)
         done = self.finalize(source)
         self.assertEqual(done['removal_target_tip'], tip)
         self.assertEqual(done['target_after'], source)
+        self.assertEqual((self.project / 'file').read_text(), 'later work')
+
+    def test_integration_must_contain_reviewed_content_even_when_source_is_an_ancestor(self):
+        source, _ = self.prepare_integration(target='refs/heads/main', land=False)
+        self.git('merge', '--no-ff', '-s', 'ours', '-m', 'merge omitting approved content', source)
+        after = self.git('rev-parse', 'HEAD')
+        self.assertIn('first-parent history', self.finalize(source, ok=False)['reason'])
+        result = self.finalize(source, after, ok=False)
+        self.assertIn('approved content', result['reason'])
+        self.assertIsNone(result['integrated_at'])
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_amended_merge_requires_exact_retention_before_cleanup(self):
+        self.managed()
+        base = self.git('rev-parse', 'main')
+        self.git('branch', 'topic')
+        self.git('switch', 'topic')
+        (self.project / 'file').write_text('initial result')
+        self.git('commit', '-qam', 'topic change')
+        self.git('switch', 'main')
+        self.git('merge', '--no-ff', '-m', 'initial merge', 'topic', checkout=self.worktree)
+        old = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        (self.worktree / 'file').write_text('corrected result')
+        self.git('commit', '--amend', '-qam', 'corrected merge', checkout=self.worktree)
+        source = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        self.assertNotEqual(self.git('rev-parse', old + '^{tree}'), self.git('rev-parse', source + '^{tree}'))
+        self.authorize(self.git('rev-parse', source + '^{tree}'))
+        self.git('merge', '--ff-only', source)
+        (self.project / 'file').write_text('later integration')
+        self.git('commit', '-qam', 'edit the same path after integration')
+        tip = self.git('rev-parse', 'main')
+        self.done()
+
+        archive = RETAINED_AMENDMENTS + old
+        blocked = self.finalize(source, ok=False)
+        self.assertIn(archive, blocked['reason'])
+        self.assertEqual(blocked['target_after'], source)
+        self.assertIsNone(blocked['terminal_intent_at'])
+        self.git('update-ref', archive, base)
+        self.assertIn('exact retained ref', self.finalize(source, ok=False)['reason'])
+        self.git('update-ref', archive, old, base)
+
+        crashed = self.call('finalize', *self.finalize_args(source), '--', '1',
+                            interrupt_after='worktree remove')
+        self.assertEqual(crashed.returncode, 87, crashed)
+        self.assertFalse(self.worktree.exists())
+        self.assertEqual(self.finalize(source)['removal_target_tip'], tip)
+        self.assertEqual(self.git('rev-parse', archive), old)
+        self.assertEqual(self.git('show', archive + ':file'), 'initial result')
+        self.assertEqual(self.git('show', source + ':file'), 'corrected result')
+        self.assertEqual((self.project / 'file').read_text(), 'later integration')
 
     def test_unowned_entries_and_unlanded_reflog_block_managed_cleanup(self):
         source, _ = self.prepare_integration()
@@ -801,9 +851,43 @@ runpy.run_path(path, run_name='__main__')
         self.assertIn('unexpected entry', self.finalize(source, ok=False)['reason'])
         empty.rmdir()
         self.git('commit', '--allow-empty', '-qm', 'local only', checkout=self.worktree)
+        local = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        self.git('update-ref', RETAINED_AMENDMENTS + local, local)
         self.git('switch', '--detach', source, checkout=self.worktree)
         (git_dir(self.worktree) / 'COMMIT_EDITMSG').write_text('accepted\n')
         self.assertIn('outside the approved target', self.finalize(source, ok=False)['reason'])
+        self.assertTrue(self.state.exists())
+
+    def test_ignored_database_requires_separate_preservation_from_sealed_cache(self):
+        source, _ = self.prepare_integration()
+        (self.project / '.git' / 'info' / 'exclude').write_text('local.sqlite3\n')
+        database = self.worktree / 'local.sqlite3'
+        conn = sqlite3.connect(database)
+        with conn:
+            conn.execute("CREATE TABLE records AS SELECT 'valuable data' AS contents")
+        conn.close()
+        cache = Path(self.managed_command('cache-create')['cache'])
+        (cache / 'generated').write_text('reproducible')
+        self.managed_command('cache-seal', '--recipe=rebuild from pinned inputs')
+
+        result = self.finalize(source, ok=False)
+        self.assertIn('ignored changes', result['reason'])
+        self.assertIsNone(result['terminal_intent_at'])
+        self.assertTrue(database.exists())
+        self.assertTrue(cache.exists())
+        preserved = database.rename(self.root / database.name)
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+        self.assertFalse(cache.exists())
+        conn = sqlite3.connect(preserved)
+        self.assertEqual(conn.execute('SELECT contents FROM records').fetchall(), [('valuable data',)])
+        conn.close()
+
+    def test_incomplete_reflog_blocks_managed_cleanup(self):
+        source, _ = self.prepare_integration()
+        with (git_dir(self.worktree) / 'logs' / 'HEAD').open('ab') as log:
+            log.write(b'partial entry')
+        self.assertIn('Incomplete Cook HEAD reflog', self.finalize(source, ok=False)['reason'])
+        self.assertTrue(self.worktree.exists())
         self.assertTrue(self.state.exists())
 
     def test_cache_links_and_foreign_files_are_preserved(self):
