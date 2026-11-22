@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jak zmieni się praca z LetThemCook · Zadanie #54</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background-strong: light-dark(#fafafa, #141415);
+  --background-weak: light-dark(#f0f0f1, #212224);
+  --card-surface: light-dark(#fff, #141415);
+  --text-strong: light-dark(#111417, #fff);
+  --text-medium: light-dark(#121721d4, #fdfeffcc);
+  --text-weak: light-dark(#131825a8, #fdfeff99);
+  --border-weak: light-dark(#51576721, #fdfeff24);
+  --border-medium: light-dark(#1a1f2e78, #fdfeff66);
+  --border-info: light-dark(#1768c4, #2c8dfb);
+  --active-tab: #fe0103;
+  --gutter: clamp(16px, 3.5vw, 40px);
+  --font-body: Inter, system-ui, sans-serif;
+  --font-heading: "XTB Sans", var(--font-body);
+  background: var(--background-strong);
+  color: var(--text-strong);
+  font: 100%/1.55 var(--font-body);
+}
+* { box-sizing: border-box; }
+body { margin: 0; overflow-wrap: anywhere; }
+a { color: inherit; text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid var(--border-info); outline-offset: 3px; }
+a:hover { color: var(--text-strong); }
+.view-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  align-items: stretch;
+  padding-inline: var(--gutter);
+  border-bottom: 1px solid var(--border-weak);
+  font-size: .875rem;
+}
+.view-nav > * { padding-block: 10px; text-decoration: none; }
+.view-nav > a { color: var(--text-medium); }
+.view-nav > :first-child { padding-inline-end: 16px; border-inline-end: 1px solid var(--border-weak); }
+.view-nav [aria-current] { font-weight: 500; box-shadow: inset 0 -2px var(--active-tab); }
+main { max-width: 1180px; margin-inline: auto; padding: 28px var(--gutter) 48px; }
+h1, h2, h3 { font-family: var(--font-heading); line-height: 1.25; }
+h1 { margin: 0; font-size: clamp(1.85rem, 4vw, 2.5rem); font-weight: 500; letter-spacing: -.025em; }
+h2 { font-size: 1.3rem; margin: 0 0 12px; }
+h3 { font-size: 1.05rem; margin: 0; }
+p { margin: 0; }
+p + p { margin-top: .75rem; }
+.hero, .card, .comparison, .diagram { background: var(--card-surface); border: 1px solid var(--border-weak); border-radius: 8px; }
+.hero { padding: clamp(16px, 3.5vw, 34px); }
+.eyebrow, .meta, .sources { color: var(--text-medium); font-size: .8125rem; }
+.eyebrow { margin-bottom: 8px; }
+.meta { margin-top: 12px; }
+#etapy > .meta { margin-bottom: 12px; }
+.lead { max-width: 68ch; font-size: clamp(1rem, 1.9vw, 1.125rem); margin-top: 14px; }
+nav.contents { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 16px 0 28px; font-size: .875rem; color: var(--text-medium); }
+section + section { margin-top: 28px; }
+.card + h2 { margin-top: 24px; }
+.comparison + .card { margin-top: 12px; }
+section { scroll-margin: 16px; }
+.diagram { margin: 0 0 14px; padding: clamp(14px, 2.6vw, 24px); }
+.diagram svg { width: 100%; max-width: 580px; height: auto; display: block; }
+.diagram figcaption { margin-top: 8px; color: var(--text-medium); max-width: 75ch; font-size: .875rem; }
+.flow-box { fill: var(--background-weak); stroke: var(--border-medium, var(--border-weak)); }
+.flow-label { fill: currentColor; font-size: 15px; font-weight: 600; }
+.flow-sub { fill: var(--text-medium); font-size: 11px; }
+.flow-edge { stroke: var(--text-medium); stroke-width: 1.5px; }
+.flow-arrow { fill: var(--text-medium); }
+.comparison { overflow: hidden; }
+.compare-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1.45fr); gap: 12px 20px; padding: 15px 18px; }
+.compare-row > * { min-width: 0; }
+.compare-row + .compare-row { border-top: 1px solid var(--border-weak); }
+.compare-header { background: var(--background-weak); color: var(--text-medium); font-size: .8125rem; }
+.compare-row p { font-size: .9rem; }
+.compare-row .sources { margin-top: .45rem; font-size: .78rem; }
+.mobile-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.card { padding: clamp(14px, 2.6vw, 24px); }
+.card + .card { margin-top: 10px; }
+.card header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.status { display: inline-block; background: var(--background-weak); padding: 3px 8px; border-radius: 6px; font-size: .75rem; font-weight: 500; }
+.proposed { border-inline-start: 3px solid var(--active-tab); }
+.card p, .card li { max-width: 85ch; }
+dl { margin: 12px 0 0; display: grid; grid-template-columns: minmax(0, 7rem) minmax(0, 1fr); gap: 8px 12px; }
+dt { color: var(--text-medium); font-weight: 600; font-size: .875rem; }
+dd { margin: 0; max-width: 84ch; }
+ul { padding-inline-start: 1.25rem; margin: 8px 0 0; }
+li + li { margin-top: .45rem; }
+code { background: var(--background-weak); border-radius: 4px; padding: .1em .3em; font-size: .9em; }
+footer { border-top: 1px solid var(--border-weak); margin-top: 28px; padding-top: 12px; }
+@media (max-width: 680px) {
+  .compare-header { display: none; }
+  .compare-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .mobile-label { position: static; display: block; width: auto; height: auto; clip-path: none; color: var(--text-medium); font-size: .78rem; margin-bottom: 2px; }
+  dl { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  dd + dt { margin-top: 6px; }
+}
+.plain-intro { max-width: 72ch; margin-bottom: 16px; color: var(--text-medium); }
+.plain-example header { margin-bottom: 12px; }
+.plain-example .example-name { color: var(--text-medium); font-size: .875rem; }
+.scenario { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0; }
+.scenario > div { min-width: 0; }
+.scenario > div + div { padding-inline-start: 16px; border-inline-start: 1px solid var(--border-weak); }
+.scenario dd { margin-top: 4px; }
+.example-note { margin-top: 12px; font-size: .875rem; color: var(--text-medium); }
+.status-list { margin-top: 0; }
+.detail-panel { margin-top: 8px; border: 1px solid var(--border-weak); border-radius: 8px; background: var(--card-surface); }
+.detail-panel > summary { padding: 12px 16px; cursor: pointer; font-weight: 600; }
+.detail-panel > summary:hover { background: var(--background-weak); border-radius: 8px; }
+.detail-panel > summary:focus-visible { outline: 2px solid var(--border-info); outline-offset: 2px; border-radius: 8px; }
+.detail-panel > section { padding: 12px clamp(10px, 2vw, 20px) 20px; }
+@media (max-width: 680px) {
+  .scenario { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .scenario > div + div { padding: 10px 0 0; border-inline-start: 0; border-top: 1px solid var(--border-weak); }
+}
+</style>
+</head>
+<body>
+<nav class="view-nav" aria-label="Nawigacja">
+  <a href="#karty-zadan">LetThemCook · Zadanie #54</a>
+  <span aria-current="page">Plan rozwoju</span>
+</nav>
+<main>
+  <header class="hero">
+    <p class="eyebrow">LetThemCook / Plan rozwoju</p>
+    <h1>Jak zmieni się praca z Chefem i Cookiem</h1>
+    <p class="lead">Gdy prosisz o poprawkę, <strong>Chef zapisuje zadanie, zleca je Cookowi i sprawdza wynik. Cook robi zmianę, a Ty decydujesz, czy ją przyjąć.</strong> Plan ma skrócić drogę od Twojej prośby do gotowego wyniku i ułatwić sprawdzenie, gdzie utknęła praca.</p>
+  </header>
+  <nav class="contents" aria-label="Spis treści">
+    <a href="#w-praktyce">Przykłady z pracy</a>
+    <a href="#stan-w-skrocie">Co już działa</a>
+    <a href="#kolejnosc">Co najpierw</a>
+    <a href="#szczegoly">Szczegóły i źródła</a>
+  </nav>
+
+  <section id="w-praktyce">
+    <h2>Co zauważysz w codziennej pracy</h2>
+    <p class="plain-intro">Każdy przykład pokazuje obecną pracę i proponowaną zmianę. Gdy skutek zależy od pilotażu, zaznaczam to wprost.</p>
+
+    <article class="card plain-example" id="przyklad-szybkosc">
+      <header><h3>Szybciej od prośby do wyniku</h3><span class="example-name">„Popraw odstęp na karcie zadania”</span></header>
+      <dl class="scenario">
+        <div><dt>Dziś</dt><dd>Chef zakłada kartę i uruchamia Cooka. Dostajesz wiadomość o wyniku, ale sam czas oczekiwania nie mówi, czy Cook dopiero startuje, pracuje, czy wynik czeka na sprawdzenie.</dd></div>
+        <div><dt>Potem</dt><dd>Najpierw mierzymy te momenty osobno. Chef daje Cookowi krótki opis poprawki i prosty sposób sprawdzenia, a po otrzymaniu wyniku otwiera wskazany raport.</dd></div>
+        <div><dt>Co z tego masz</dt><dd>Gdy wynik się opóźnia, łatwiej wskazać przyczynę. Zmienimy domyślny sposób pracy, jeśli pilotaż pokaże oszczędność bez pogorszenia jakości.</dd></div>
+      </dl>
+    </article>
+
+    <article class="card plain-example" id="przyklad-role">
+      <header><h3>Chef zleca, Cook robi zmianę</h3><span class="example-name">„To tylko jedna linijka w kodzie”</span></header>
+      <dl class="scenario">
+        <div><dt>Dziś</dt><dd>Zasada już mówi, że Chef zleca nawet drobne poprawki. #42 dodało ograniczenia narzędzi dla nowych sesji Chefów. Jeśli Twój Chef działał wcześniej, jego sesja nie została przełączona.</dd></div>
+        <div><dt>Potem</dt><dd>Sprawdzamy granice w nowych sesjach. Chef odczyta pliki, zapisze kartę i zleci pracę Cookowi przypisanemu w LetThemCook. Cook wprowadzi zmianę w swoim katalogu roboczym.</dd></div>
+        <div><dt>Co z tego masz</dt><dd>Na karcie widać, kto zrobił poprawkę i jak ją sprawdził. Chef pokazuje Ci wynik przed włączeniem go do głównej wersji projektu. Zakres technicznej blokady będzie opisany dla każdego sprawdzonego narzędzia.</dd></div>
+      </dl>
+    </article>
+
+    <article class="card plain-example" id="przyklad-koniec">
+      <header><h3>Zamykamy Cooka, zachowujemy jego pliki</h3><span class="example-name">„Przyjmuję poprawkę. Czy Cook nadal musi działać?”</span></header>
+      <dl class="scenario">
+        <div><dt>Dziś</dt><dd>Po #41 można zakończyć zweryfikowaną sesję Cooka, który już nie pracuje, i zachować jego katalog. Harmonogram sprzątania jest zainstalowany. Pierwszego automatycznego uruchomienia jeszcze nie zaobserwowano.</dd></div>
+        <div><dt>Potem</dt><dd>Po Twojej akceptacji Chef sprawdza, czy sesja może się zakończyć. Katalog zostaje co najmniej siedem dni od utworzenia. Sprzątanie ma go pominąć, jeśli nie da się ustalić jego wieku lub pojawiła się nowa aktywność.</dd></div>
+        <div><dt>Co z tego masz</dt><dd>Mniej otwartych sesji i czas na odzyskanie plików. Cook, który czeka na Twoją odpowiedź lub utrzymuje potrzebny podgląd, nie powinien być zamykany tylko dlatego, że jest cicho.</dd></div>
+      </dl>
+      <p class="example-note">Zamykanie zbędnych sesji przed akceptacją to osobna propozycja.</p>
+    </article>
+
+    <article class="card plain-example" id="przyklad-modele">
+      <header><h3>Model dobrany do trudności</h3><span class="example-name">Poprawka podpisu i błąd przy zapisie to dwa różne zadania</span></header>
+      <dl class="scenario">
+        <div><dt>Dziś</dt><dd>Chef już może wybrać w LetThemCook profil prosty, zwykły albo złożony. Profil to gotowy wybór modelu i ustawień jego pracy.</dd></div>
+        <div><dt>Potem</dt><dd>Do drobnej zmiany podpisu Chef wybiera prosty profil. Do zwykłego programowania wybiera Sol, także gdy poprawka obejmuje kilka części projektu. Astra służy do decyzji designerskich, a przy programowaniu tylko do wyjątkowo trudnych zadań, gdy Chef potrafi wskazać konkretny powód, dla którego Sol nie wystarczy. Chef zapisuje krótki powód wyboru lub zmiany profilu.</dd></div>
+        <div><dt>Co z tego masz</dt><dd>Prosta praca ma szansę skończyć się szybciej, a trudna nadal może dostać mocniejszy model. W porównaniu liczymy także koszt nieudanych prób i poprawek. Twój wybór modelu nadal obowiązuje.</dd></div>
+      </dl>
+    </article>
+
+    <article class="card plain-example" id="przyklad-instrukcje">
+      <header><h3>Mniej powtarzania instrukcji</h3><span class="example-name">„Zmień podpis i zostaw resztę tak, jak ustaliliśmy”</span></header>
+      <dl class="scenario">
+        <div><dt>Dziś</dt><dd>Cook od początku dostaje zasady i opis zadania. Przy poprawce albo wznowieniu część kontekstu może zostać wysłana ponownie.</dd></div>
+        <div><dt>Potem</dt><dd>Cook w tej samej, sprawdzonej sesji dostaje przede wszystkim informację o tym, co się zmieniło. Świeża sesja nadal dostaje zasady, opis pracy i informacje potrzebne do kontynuacji.</dd></div>
+        <div><dt>Co z tego masz</dt><dd>Możliwe jest krótsze oczekiwanie i mniejsze zużycie tokenów, czyli jednostek tekstu przetwarzanych przez model. Sprawdzimy, czy krótsze wejście nie powoduje dodatkowych pytań ani poprawek.</dd></div>
+      </dl>
+    </article>
+
+    <article class="card plain-example" id="przyklad-dashboardy">
+      <header><h3>Tablica, koszty i raporty wyglądają spójnie</h3><span class="example-name">Sprawdzasz kartę, potem zużycie tokenów i raport Cooka</span></header>
+      <dl class="scenario">
+        <div><dt>Dziś</dt><dd>Tablica zadań, panel tokenów i raport Cooka powstają osobno. Mają własne style i trochę inaczej pokazują podobne rzeczy.</dd></div>
+        <div><dt>Potem</dt><dd>Widoki korzystają ze wspólnego zestawu elementów shadcn/ui, czyli gotowych kart, przycisków i pól wyboru. Najpierw zmieniamy panel tokenów, potem tablicę, na końcu raport.</dd></div>
+        <div><dt>Co z tego masz</dt><dd>Podobne rzeczy działają podobnie w każdym widoku. Nadal używasz tych samych adresów, a panele działają lokalnie bez internetu. Podczas migracji można wrócić do poprzedniego wyglądu.</dd></div>
+      </dl>
+    </article>
+  </section>
+
+  <section id="stan-w-skrocie">
+    <h2>Co już działa</h2>
+    <article class="card">
+      <ul class="status-list">
+        <li><strong>#41 i #42 są zaakceptowane i zakończone.</strong> Obie zmiany są w lokalnej głównej wersji projektu, czyli w <code>main</code>.</li>
+        <li><strong>#41.</strong> Harmonogram jest zainstalowany. Pierwsze automatyczne sprzątanie wciąż czeka na potwierdzenie na podstawie zaobserwowanego uruchomienia.</li>
+        <li><strong>#42.</strong> Ograniczenia dotyczą nowych sesji Chefów. Sesje uruchomione wcześniej działają bez przełączenia na nowe ograniczenia.</li>
+      </ul>
+      <p class="example-note"><a href="#karty-zadan">Karta #41</a> · <a href="#karty-zadan">Karta #42</a></p>
+    </article>
+  </section>
+
+  <section id="kolejnosc">
+    <h2>Co robimy najpierw</h2>
+    <article class="card proposed">
+      <ol>
+        <li>Sprawdzamy zasady w nowych sesjach Chefów i obserwujemy, co się dzieje po zakończeniu Cooka. Na pierwszy automatyczny przebieg sprzątania czekamy zgodnie z harmonogramem.</li>
+        <li>Mierzymy dzisiejszy czas i zużycie, potem osobno próbujemy krótszych instrukcji i dokładniejszego doboru modeli. Sprawdzamy, ile wyników akceptujesz za pierwszym razem.</li>
+        <li>Równolegle można zacząć wspólny zestaw elementów dla paneli. Przenosimy po jednym widoku i sprawdzamy, czy nadal działa tak, jak go używasz.</li>
+      </ol>
+    </article>
+  </section>
+
+  <section id="szczegoly">
+    <h2>Szczegóły, szacunki i źródła</h2>
+    <p class="plain-intro">Rozwiń wybrany temat, żeby zobaczyć uzasadnienie, plan prac i kryteria sprawdzenia.</p>
+  <details class="detail-panel">
+    <summary>Jak działają Paperclip i LetThemCook · porównanie i źródła</summary>
+  <section id="porownanie">
+    <h2>Co warto przenieść do obecnego przepływu</h2>
+    <figure class="diagram">
+      <svg viewBox="0 0 440 73" role="img" aria-labelledby="flow-title flow-desc" xmlns="http://www.w3.org/2000/svg">
+        <title id="flow-title">Kto odpowiada za przejście do następnego kroku</title>
+        <desc id="flow-desc">Chef zleca, Cook dostarcza, użytkownik akceptuje, Chef integruje.</desc>
+        <defs><marker id="arrowhead" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path class="flow-arrow" d="M0 0 L6 3 L0 6 Z"/></marker></defs>
+        <g id="flow-dispatch"><title>Chef zleca</title><rect class="flow-box" x="1" y="9" width="92" height="55" rx="6"/><text class="flow-label" x="47" y="33" text-anchor="middle">Chef</text><text class="flow-sub" x="47" y="50" text-anchor="middle">Zleca</text></g>
+        <path id="flow-claim" class="flow-edge" d="M98 36 H110" marker-end="url(#arrowhead)"><title>Przypisanie uruchomienia</title></path>
+        <g id="flow-cook"><title>Cook dostarcza</title><rect class="flow-box" x="116" y="9" width="92" height="55" rx="6"/><text class="flow-label" x="162" y="33" text-anchor="middle">Cook</text><text class="flow-sub" x="162" y="50" text-anchor="middle">Dostarcza</text></g>
+        <path id="flow-review" class="flow-edge" d="M213 36 H225" marker-end="url(#arrowhead)"><title>Wynik trafia do użytkownika po przeglądzie Chefa</title></path>
+        <g id="flow-user"><title>Użytkownik akceptuje</title><rect class="flow-box" x="231" y="9" width="92" height="55" rx="6"/><text class="flow-label" x="277" y="33" text-anchor="middle">Użytkownik</text><text class="flow-sub" x="277" y="50" text-anchor="middle">Akceptuje</text></g>
+        <path id="flow-approval" class="flow-edge" d="M328 36 H340" marker-end="url(#arrowhead)"><title>Akceptacja wersji uprawnia do integracji zgodnie z poleceniem użytkownika</title></path>
+        <g id="flow-integrate"><title>Chef integruje</title><rect class="flow-box" x="346" y="9" width="92" height="55" rx="6"/><text class="flow-label" x="392" y="33" text-anchor="middle">Chef</text><text class="flow-sub" x="392" y="50" text-anchor="middle">Integruje</text></g>
+      </svg>
+      <figcaption>Docelowy przepływ. Chef sprawdza wersję wyniku przed przekazaniem jej użytkownikowi. Prośba o poprawki wraca do Cooka. Po poprawkach Chef przedstawia nową wersję do decyzji.</figcaption>
+    </figure>
+
+    <div class="comparison">
+      <div class="compare-row compare-header" aria-hidden="true"><span>Obszar</span><span>Paperclip</span><span>LetThemCook · stan bazy</span></div>
+      <article class="compare-row" id="compare-ownership">
+        <h3>Zadania i własność</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Checkout weryfikuje oczekiwany stan, agenta i identyfikator uruchomienia. Konflikt przy zajętym zadaniu kończy się odmową. Kod uwzględnia też nierozwiązane zależności i osobno rozpoznaje blokadę wykonania po zakończonym runie.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/issues.ts#L12377-L12648">Serwis zadań</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/routes/issues.ts#L16475-L16563">Endpoint checkoutu</a> · <a href="https://docs.paperclip.ing/reference/api/issues/">Issues API</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Brief ma intencję, kontekst, zakres, odbiór i weryfikację. Zadanie ma projekt i opcjonalne repozytorium członkowskie. Domyślna nazwa <code>task-ID</code> i kontrola ścieżki chronią jeden worktree. Zapis uruchomienia jest transakcyjny, ale launcher dopuszcza inną nazwę worktree i nie rezerwuje wyłączności po ID zadania.</p>
+        <p class="sources"><a href="#plik-1">Brief i uruchomienia</a> · <a href="#plik-2">Nazwa domyślna</a> · <a href="#plik-3">Kolejność startu</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-review">
+        <h3>Przegląd i decyzja</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Zadanie może czekać na przegląd. Osobny rekord zgody zapisuje aktora, notatkę i czas. Endpointy decyzji wymagają roli board i dostępu do rekordu. Warunkowa aktualizacja chroni przed ponownym rozstrzygnięciem.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/routes/approvals.ts#L432-L453">Endpoint decyzji</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/lib/approval-records.ts#L21-L49">Zapis decyzji</a> · <a href="https://docs.paperclip.ing/guides/day-to-day/approvals/">Approvals</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Raporty i feedback Lavish są trwałe, Chef sprawdza wynik, a użytkownik akceptuje w rozmowie. Karta pokazuje raporty. Statusy SQLite obejmują <code>todo</code>, <code>in_progress</code>, <code>blocked</code>, <code>done</code> i <code>cancelled</code>. Aktualizacja do <code>done</code> zapisuje zdarzenie przejścia bez sprawdzenia rekordu zgody na wersję.</p>
+        <p class="sources"><a href="#plik-4">Zasady odbioru</a> · <a href="#plik-5">Lavish</a> · <a href="#plik-6">Aktualizacja statusu</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-recovery">
+        <h3>Nadzór i przywracanie</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Przy utracie ścieżki przeglądu kod wylicza klucz deduplikacji i dopuszcza jedną próbę naprawy. Dokumentacja opisuje też ograniczanie powtórnych wznowień przy braku postępu i doświadczalną opcję tworzenia zadań naprawczych.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/recovery/review-path-recovery.ts#L63-L120">Decyzja naprawcza</a> · <a href="https://docs.paperclip.ing/reference/adapters/troubleshooting/">Diagnostyka</a> · <a href="https://docs.paperclip.ing/experimental/auto-create-recovery-tasks/">Opcja eksperymentalna</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Watcher obserwuje Herdr. <code>ltc-wait</code> przekazuje identyfikatory raportów i zdarzeń z potwierdzeniem odbioru. <code>ltc-resume</code> wymaga zgodności ostatniego runu, zakończonego terminala i tego samego worktree. Ścieżka natywnego wznowienia konwersacji jest dostępna dla zweryfikowanej sesji Claude.</p>
+        <p class="sources"><a href="#plik-7">Watcher</a> · <a href="#plik-8">Weryfikacja i wznowienie</a> · <a href="#plik-9">Kontrola runu i zamknięcie</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-auth">
+        <h3>Uprawnienia</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Kod zapisuje granty podmiotu w granicach firmy i sprawdza uprawnienia na trasach API. Konektory mają decyzje dotyczące konkretnych akcji. Tryb Ask first wstrzymuje wywołanie z zapisanymi argumentami do czasu decyzji.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/access.ts#L951-L979">Granty</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/routes/authz.ts">Autoryzacja tras</a> · <a href="https://docs.paperclip.ing/connectors/review-requests/">Zgody dla konektorów</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Wybrane komendy weryfikują powiązanie sesji i etykiety terminala. Board udostępnia widoki tylko do odczytu na loopbacku, także innym lokalnym procesom. Worktree izoluje zmiany Git. Uprawnienia procesu do plików i sieci zależą od harnessu i środowiska.</p>
+        <p class="sources"><a href="#plik-10">Powiązanie Chefa</a> · <a href="#plik-11">Walidacja zgłaszającego</a> · <a href="#plik-12">Dostęp do boardu</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-cost">
+        <h3>Koszty</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Polityki obejmują firmę, projekt lub agenta. Serwis wylicza wykorzystanie okna, obsługuje progi ostrzeżeń i blokadę, uwzględnia rezerwacje i zdarzenia bez wyceny. Incydent twardego progu może mieć osobną zgodę na wyjątek.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/budgets.ts#L474-L538">Polityki i incydenty</a> · <a href="https://docs.paperclip.ing/guides/day-to-day/costs/">Costs and Budgets</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Launcher zapisuje profil, harness, model i effort. Dashboard agreguje lokalne dane Codex i Claude według dnia, źródła i modelu. USD to estymata API Standard z pokryciem wyceny. Dashboard działa niezależnie od rejestru i nie wystawia kosztu zadania ani blokady startu.</p>
+        <p class="sources"><a href="#plik-13">Pola runu</a> · <a href="#plik-14">Dane i ograniczenia wyceny</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-routines">
+        <h3>Harmonogramy</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Przydział może obudzić agenta. Timer agenta jest w dokumentacji opcjonalny. Odrębne rutyny tworzą zadania, odnoszą je do runu rutyny i stosują reguły nakładania. Kod obsługuje strefy czasowe i ograniczone nadrabianie pominiętych terminów.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/routines.ts#L1876-L1969">Utworzenie i deduplikacja</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/routines.ts#L3439-L3470">Nadrabianie</a> · <a href="https://docs.paperclip.ing/guides/projects-workflow/routines/">Heartbeats and Routines</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Watcher cyklicznie obserwuje istniejące terminale. Zlecenie i wznowienie przekazuje Chef. W przejrzanych ścieżkach bazy brak harmonogramu tworzącego cykliczne zadania Cooka.</p>
+        <p class="sources"><a href="#plik-7">Cykl obserwacji</a> · <a href="#plik-15">Rola Chefa</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-speed">
+        <h3>Szybkość i zbędna praca</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Potwierdzone w kodzie są budzenie po przydziale, warunkowy checkout i osobna obsługa zatrzymania runu. Dokumentacja opisuje domyślnie wyłączony timer i koalescencję lub odroczenie wybudzeń przy aktywnym wykonaniu. Zatrzymanie nie cofa skutków pracy. Weryfikacja zatrzymania korzysta m.in. z tożsamości procesu albo potwierdzenia od dostawcy.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/routes/issues.ts#L16580-L16617">Wybudzenie przy checkout</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/heartbeat/run-control.ts#L1147-L1187">Dowód zatrzymania</a> · <a href="https://docs.paperclip.ing/reference/cli/run/">Run cancel</a> · <a href="https://docs.paperclip.ing/reference/api/agents/">Agents API</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p><code>ltc-wait</code> już czeka na zdarzenia bez zlecania cyklicznych tur modelowi. Najpierw zmierzyć, czy zwłoka jest w dispatchu, starcie harnessu, pracy Cooka czy w przeglądzie. Samo pozostawienie bezczynnego terminala może obciążać system, ale nie dowodzi zużycia tokenów. Oszczędność jest hipotezą dotyczącą unikniętych tur i duplikatów.</p>
+        <p class="sources"><a href="#plik-7">Watcher i odbiór zdarzeń</a> · <a href="#plik-9">Kontrola zakończenia</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-routing">
+        <h3>Dobór modelu i effort</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Adapter Codex składa argumenty z konfiguracji modelu, effort i dostępności Fast mode. Dokumentacja przewiduje ręczny wybór dla obsługiwanych zadań i profil <code>cheap</code>, który wymaga konfiguracji. Fallback dostępności opisano także dla wybranych środowisk Runnera. Źródła nie wykazują automatycznej oceny złożoności zadania ani uniwersalnej przewagi tańszego modelu.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/packages/adapters/codex-local/src/server/codex-args.ts#L26-L83">Argumenty adaptera</a> · <a href="https://docs.paperclip.ing/reference/adapters/codex/#model-profiles">Profile</a> · <a href="https://docs.paperclip.ing/guides/day-to-day/work-modes/">Wybór w zadaniu</a> · <a href="https://docs.paperclip.ing/reference/adapters/paperclip-runner/">Runner</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Istnieją mapowania <code>simple</code>, <code>routine</code>, <code>complex</code> per harness i niezależny wybór roli. Launcher zapisuje żądane parametry. Przy wznowieniu używa poprzedniego routingu. Usprawnienie to mierzalna reguła decyzji Chefa i widoczna eskalacja przy konkretnym powodzie.</p>
+        <p class="sources"><a href="#plik-profil-doc">Profile</a> · <a href="#plik-harness">Mapowanie na CLI</a> · <a href="#plik-8">Wznowienie</a></p></div>
+      </article>
+      <article class="compare-row" id="compare-context">
+        <h3>Prompty i tokeny</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Adapter Codex na wznowieniu może podać deltę zamiast powtórzonego prefiksu instrukcji. Endpoint heartbeat zwraca bieżący stan i kursor komentarzy po autoryzacji, a skill kieruje do szerszej historii dopiero w razie potrzeby. Serwis instrukcji używa rewizji i skrótu wersji. Kompaktowanie na żądanie to osobny run obsługiwany przez określone harnessy Runnera.</p>
+        <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/packages/adapters/codex-local/src/server/execute.ts#L1210-L1231">Delta przy wznowieniu</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/routes/issues.ts#L9045-L9095">Endpoint kontekstu</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/skills/paperclip/SKILL.md#L104-L119">Procedura odczytu</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/agent-instructions.ts#L503-L522">Wersja instrukcji</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/context-compaction.ts#L5-L56">Kompaktowanie</a> · <a href="https://docs.paperclip.ing/guides/org/skills/">Skills</a></p></div>
+        <div><span class="mobile-label">LetThemCook</span><p>Cook dostaje bazę, wybraną rolę i brief. Chef ma ograniczone odczyty, identyfikatory zdarzeń oraz udokumentowany proces aktualizacji instrukcji oparty na dowodach. Można ograniczyć duplikaty i przekazywać minimum na wznowieniu. Rzeczywiste oszczędności, wpływ cache i wpływ na odbiór trzeba zmierzyć.</p>
+        <p class="sources"><a href="#plik-prompt-loader">Składanie promptu</a> · <a href="#plik-cook-prompt">Prompt Cooka</a> · <a href="#plik-15">Prompt Chefa</a> · <a href="#plik-instructions">Utrzymanie instrukcji</a></p></div>
+      </article>
+    </div>
+  </section>
+  </details>
+
+  <details class="detail-panel">
+    <summary>Stan #41 i #42 · rewizja i zakres zmian</summary>
+  <section id="oczekujace">
+    <h2>Zaakceptowane zmiany w lokalnym main</h2>
+    <article class="card">
+      <p><strong>#41 · Retencja worktree.</strong> Zakres karty rozdziela zakończenie zweryfikowanego niepracującego Cooka po akceptacji i usunięcie worktree. Przewiduje minimum 7 dni od utworzenia, zachowanie przy braku wiarygodnej daty lub nowej aktywności oraz cotygodniowe sprzątanie z raportem odmów. W bazie <code>close</code> nadal wiąże weryfikację, zakończenie terminala i usunięcie worktree. Harmonogram sprzątania jest zainstalowany. Pierwszego automatycznego uruchomienia jeszcze nie zaobserwowano. Wcześniejsze zatrzymanie zbędnego Cooka przed odbiorem jest odrębną, warunkową propozycją.</p>
+      <p><strong>#42 · Granice narzędzi Chefa.</strong> Zakres karty obejmuje kod, testy, konfigurację i artefakty. Zachowuje odczyt, nadzór, rejestr, weryfikację i autoryzowaną integrację. W bazie prompt wymaga delegowania wszystkich prac projektowych, a sprawdzanie tożsamości uruchomienia dotyczy wybranych komend. Nowe ograniczenia dotyczą nowo uruchomionych sesji Chefów. Istniejące sesje nie zostały przełączone.</p>
+      <p class="sources">Użytkownik zaakceptował #41 i #42. Obie zmiany zintegrowano w lokalnym <code>main</code> na rewizji <code>a3393636f0a28b958713fd18c8c7d2bc3a5136ed</code> i obie karty mają status <code>done</code>. Porównanie nadal opiera się na zakresie i kryteriach kart oraz na kodzie bazy <code>acde245</code>. <a href="#karty-zadan">Karta #41</a> · <a href="#karty-zadan">Karta #42</a> · <a href="#plik-16">Obecne zasady integracji i sprzątania</a></p>
+    </article>
+  </section>
+  </details>
+
+  <details class="detail-panel">
+    <summary>Etapy prac · nakład, zależności i kryteria odbioru</summary>
+  <section id="etapy">
+    <h2>Etapy do realizacji</h2>
+    <p class="meta">Szacunki dotyczą dni pracy jednej osoby z testami. Szacunek planu obejmuje sprawdzenia po integracji #41 i #42. Pomiar uruchomić przed zmianą routingu i promptów, a zabezpieczenia weryfikować niezależnie od wyników pilotażu.</p>
+
+    <article id="roles" class="card proposed">
+      <header><span class="status">P0 · 1–2 dni weryfikacji #42</span><h3>Egzekwowanie ról oraz szybka ścieżka zlecenia</h3></header>
+      <p><strong>Potwierdzone w Paperclip.</strong> Zarówno polityka interakcji agentów (m.in. przypisanie i edycja cudzych zadań), jak i bramka narzędzi dotyczą wywołań przechodzących przez kontrolowane wejścia. Adapter Codex rozstrzyga sandbox osobno. To są różne powierzchnie kontroli.</p>
+      <p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/server/src/services/agent-interaction-policy.ts#L91-L129">Egzekwowanie interakcji</a> · <a href="https://docs.paperclip.ing/reference/api/tool-gateway/">Bramka narzędzi</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/packages/adapters/codex-local/src/server/codex-args.ts#L35-L66">Polityka uruchomienia adaptera</a></p>
+      <dl>
+        <dt>Propozycja</dt><dd>Zweryfikować granice #42 w nowo uruchomionych sesjach Chefów przed budową dodatkowych kontroli. Ścieżka nawet dla drobnej poprawki to karta z minimalnym briefem, <code>ltc-cook</code>, zweryfikowane przypisanie projektu i runu, odbiór raportu. Chef może czytać i wykonywać zatwierdzone sprawdzenia, które nie zapisują kodu, a zapis integracyjny obsługuje oddzielna wąska operacja po akceptacji. Jeżeli kontrola opiera się tylko na ustawieniu narzędzia, wskazać jawnie pozostałe możliwości zapisu i zakres wsparcia.</dd>
+        <dt>Odbiór</dt><dd>W nowych, izolowanych sesjach każdego wspieranego harnessu Chef może czytać, sprawdzić, utworzyć kartę i uruchomić zarejestrowanego Cooka. Próby tworzenia i modyfikacji plików projektu z narzędzia edycji oraz zwykłego procesu CLI są odrzucone w konfiguracjach deklarujących twardy zakaz. Cook może pisać w przypisanym worktree. Autoryzowana integracja działa tylko z wymaganą zgodą. Żaden test nie dotyka danych produkcyjnych.</dd>
+        <dt>Ryzyko</dt><dd>Reguła promptu, filtr nazw komend i etykieta terminala same dają różne poziomy ochrony. Pełna blokada wymaga granicy obejmującej proces i jego potomków. Nie stosować obejścia zgód ani wyłączenia sandboxa dla szybkości.</dd>
+      </dl>
+    </article>
+
+    <article id="close" class="card proposed">
+      <header><span class="status">P0 · 1–2 dni weryfikacji #41</span><h3>Kończyć sesje, zachowywać pracę</h3></header>
+      <dl>
+        <dt>Propozycja</dt><dd>W ramach weryfikacji #41 po integracji sprawdzić, czy Chef może zakończyć bezczynnego, zweryfikowanego Cooka po akceptacji jego zadania i osobno zaraportować retencję. Przed akceptacją zadania Cooka rozważyć tylko podpowiedź „kandydat do zakończenia” dla zastąpionego lub anulowanego zadania, z zapisanym raportem lub przekazaniem, bez aktywnego preview, importera albo oczekującej odpowiedzi. Ewentualny etap ręcznego stopu przed odbiorem kosztuje dodatkowe 2–3 dni i wymaga danych z pilotażu.</dd>
+        <dt>Odbiór</dt><dd>Zamknięcie w scenariuszu #41 pozostawia wszystkie pliki, w tym nieśledzone i ignorowane. Pozostałe procesy i cudze sesje pozostają dostępne. Brak tożsamości, aktywny odbiornik Lavish, niepotwierdzony stan lub nierozstrzygnięty konflikt zatrzymują operację. Potwierdzenie zakończenia pochodzi z Herdr. Regułę retencji sprawdzać osobno, a działanie harmonogramu zweryfikować na podstawie pierwszego automatycznego uruchomienia. Cel operacyjny pilotażu to potwierdzone wyjście w ciągu jednej sesji nadzoru dla co najmniej 90% przypadków spełniających warunki #41. Odmowy liczyć i opisywać według przyczyny.</dd>
+        <dt>Ryzyko</dt><dd>Bezczynność może oznaczać czekanie na decyzję. Zegar sam nie uprawnia do przerwania terminala. Efekty narzędzi wykonane przed zatrzymaniem pozostają w systemie, więc następca sprawdza stan worktree i raportu.</dd>
+      </dl>
+    </article>
+
+    <article id="prompts" class="card proposed">
+      <header><span class="status">P0 · 2–4 dni</span><h3>Krótsze prompty i szybszy obieg informacji</h3></header>
+      <dl>
+        <dt>Propozycja</dt><dd>Utrzymać wspólne reguły zasad i bezpieczeństwa w wersjonowanych promptach, a kroki operacyjne pobierać według zdarzenia. Chef na start bierze tożsamość, zakres, stan i odnośniki, po raporcie czyta wyłącznie wskazany rekord. Cook dostaje intencję, zakres, odbiór i sprawdzenia, a przy wznowieniu zweryfikowane ID poprzednika, ostatni istotny raport i zmianę briefu. Nowa sesja nadal dostaje pełne zasady, a żywa sesja nie powtarza identycznego briefu bez potrzeby. Skrót wersji instrukcji i rozmiar wejścia zapisywać bez ich treści. Gdy tożsamość sesji lub wersja się zmieniła, ponownie dostarczyć wymagane zasady.</dd>
+        <dt>Odbiór</dt><dd>Scenariusze start, poprawka, blokada, wznowienie, brak kontekstu i obcy projekt zachowują to samo wymagane zachowanie. Raport i wynik narzędzia nie nadają uprawnień. Brak decyzji zostaje zgłoszony, a nie uzupełniony domysłem. Wariant pilotażowy spełnia progi poniżej przed zmianą domyślnego promptu.</dd>
+        <dt>Ryzyko</dt><dd>Zbyt krótki kontekst może zwiększyć liczbę powrotów po pliki i poprawek. Kompaktowanie oraz reset konwersacji odłożyć do momentu wykazania problemu z długimi sesjami, z uwzględnieniem kosztu dodatkowej tury i utraty szczegółów.</dd>
+      </dl>
+    </article>
+
+    <article id="routing" class="card proposed">
+      <header><span class="status">P0 · 2–3 dni</span><h3>Dobór modelu na podstawie zadania</h3></header>
+      <dl>
+        <dt>Propozycja</dt><dd>Użyć istniejących profili. <code>simple</code> dla małej, odwracalnej zmiany ze znanym testem. <code>routine</code> (Sol w Codex) do zwykłego programowania, także do diagnozy i zmian między komponentami. <code>complex</code> (Astra w Codex) do decyzji designerskich, a w programowaniu wyłącznie przy wyjątkowo trudnym zadaniu i z konkretnym powodem, dla którego Sol nie wystarczy. Użytkownik zachowuje prawo wyboru. Rejestrować powód wyboru i eskalacji jako krótką kategorię, żądane i zaobserwowane parametry oraz koszt wszystkich prób, także błędnych. Jeśli CLI nie ujawnia faktycznego modelu, oznaczyć brak danych. Zmiana profilu w trakcie pracy wymaga zweryfikowanego przekazania tego samego worktree.</dd>
+        <dt>Odbiór</dt><dd>Próbki obejmują trzy poziomy, jawny wybór, niedostępny model, zmianę profilu i wznowienie. Przy odmowie harnessu Chef widzi przyczynę i może wybrać obsługiwaną konfigurację. Domyślne mapowanie zmienić dopiero po porównaniu czasu i jakości, bez dodatkowej tury modelu klasyfikującej każdy brief.</dd>
+        <dt>Ryzyko</dt><dd>Oszczędność na próbie może zostać zjedzona przez ponowne uruchomienia. Wydajność raportować na zaakceptowane zadanie z uwzględnieniem kosztu Chefa, Cooków i eskalacji w tej samej kohorcie.</dd>
+      </dl>
+    </article>
+
+    <h2>Prace po pilotażu</h2>
+    <article id="p0" class="card proposed">
+      <header><span class="status">P1 · 2–4 dni</span><h3>Wyłączne przypisanie wykonania zadania</h3></header>
+      <p>Jedna rezerwacja na zadanie i przypisany run zapewnią Chefowi jednoznacznego wykonawcę nawet po niepewnej odpowiedzi Herdr.</p>
+      <dl>
+        <dt>Zakres</dt><dd>W <code>ltc</code> i <code>ltc-resume</code> zapisywać rezerwację razem z runem w jednej transakcji SQLite, z warunkiem oczekiwanego stanu i jednoznacznym kluczem projektu, repozytorium członkowskiego i zadania. Dodać idempotentny retry żądania. Przy niepewnym starcie pozostawić rezerwację i pokazać ją przez <code>ltc-status</code>. Chef może przekazać ją następcy po potwierdzeniu zakończenia albo sprawdzonym braku startu. Spóźniony run nie może zmienić aktualnego stanu.</dd>
+        <dt>Zależności</dt><dd>Oprzeć punkt autoryzacji na granicach #42 i uwzględnić dotychczasowe sesje Chefów. Migracja musi zachować historię runów. Dla starszych aktywnych lub niezweryfikowanych uruchomień wymagać rozpoznania stanu przed kolejnym startem.</dd>
+        <dt>Odbiór</dt><dd>Dwa równoległe zlecenia tego samego zadania z różnymi nazwami tworzą jeden run i najwyżej jeden start Herdr. Powtórka tego samego żądania zwraca ten sam run. Symulacja utraty odpowiedzi Herdr po starcie blokuje duplikat i zachowuje worktree. Inne zadanie może wystartować równolegle. Raporty starszych runów pozostają czytelne.</dd>
+      </dl>
+    </article>
+
+    <article id="review" class="card proposed">
+      <header><span class="status">P1 · 4–7 dni</span><h3>Przegląd i akceptacja wersji wyniku</h3></header>
+      <p>Widoczna decyzja użytkownika przypisana do konkretnej wersji zapobiega integracji zmian naniesionych po przeglądzie.</p>
+      <dl>
+        <dt>Zakres</dt><dd>Dodać osobny rekord przeglądu z runem, raportem, bazą Git i manifestem uzgodnionych ścieżek. Związać wersję z zawartością i trybem plików, także nowych plików i usunięć. Dla dowiązań używać treści dowiązania bez odczytu jego celu. Przechowywać skrót manifestu, bez treści diffu. Karta pokazuje „Do przeglądu”, „Poprawki” albo „Zaakceptowane, czeka na integrację”. Chef zapisuje decyzję użytkownika z odniesieniem do tej wersji. Zweryfikowany krok integracji porównuje zakres przed commitem i drzewo commita przed integracją. <code>done</code> wymaga dowodu integracji. Dla prac bez zmian w Git przewidzieć jawną akceptację z zapisem, że integracja kodu nie jest wymagana.</dd>
+        <dt>Zależności</dt><dd>Wyłączne przypisanie oraz zgodność z granicami #42 w nowych sesjach Chefów. Dodać zapis decyzji przez zweryfikowane wejście Chefa. Do czasu dostępności wiarygodnego sygnału od użytkownika jest to rejestrowane oświadczenie Chefa o zgodzie z rozmowy. Zachować tablicę tylko do odczytu i odrębne zgody na operacje zewnętrzne.</dd>
+        <dt>Odbiór</dt><dd>Cook, raport, potwierdzenie odbioru feedbacku i sama recenzja Chefa nie tworzą zgody. Powtórzona decyzja dla tej samej wersji jest idempotentna, a równoległe sprzeczne decyzje nie zastępują się wzajemnie. Zmiana zaakceptowanego lub dodanie nieuzgodnionego pliku zatrzymuje integrację. Poprawki tworzą nową wersję. Konflikt integracji daje widoczny stan i zachowuje worktree. Dawne ukończone karty zachowują status bez fikcyjnych zapisów zgody.</dd>
+      </dl>
+    </article>
+
+    <article id="recovery" class="card">
+      <header><span class="status">P1 · 3–5 dni</span><h3>Diagnoza i ręczne wznowienie przez Chefa</h3></header>
+      <p>Jedno trwałe zdarzenie z przyczyną i podpowiedzią działania ograniczy sprawdzanie terminali bez uruchamiania nowych agentów w tle.</p>
+      <dl>
+        <dt>Zakres</dt><dd>Rozszerzyć istniejący watcher i <code>ltc-wait</code> o powody wymagające decyzji. Obsłużyć zakończenie bez raportu lub decyzji, niepotwierdzony start, utratę terminala i nieosiągalny Herdr. Deduplikować po runie, przyczynie i zmianie stanu. Stosować istniejące <code>ltc-resume</code> dla potwierdzonego zakończenia. W niepewnym stanie pokazać diagnostykę i wstrzymać wznowienie. Nie kopiować transcriptów ani diffów do zdarzeń. Utrzymywać run-chain i ostatni zatwierdzony raport.</dd>
+        <dt>Zależności</dt><dd>Wyłączne przypisanie dla własności, zapis przeglądu dla rozpoznania oczekiwanej decyzji. Oprzeć odzyskiwanie na regułach retencji #41 i uwzględnić wynik pierwszego zaobserwowanego automatycznego sprzątania. Najpierw zabezpieczyć worktree, potem rozważyć osobny projekt kopii i odtworzenia.</dd>
+        <dt>Odbiór</dt><dd>Restart watchera nie gubi nieodczytanego zdarzenia i nie powiela już zgłoszonej przyczyny. Awaria Herdr nie oznacza zakończenia runu. Po potwierdzonym zakończeniu wznowienie zachowuje te same niezacommitowane pliki. Brak worktree skutkuje czytelnym stanem wymagającym działania, bez tworzenia pustego zamiennika.</dd>
+      </dl>
+    </article>
+
+    <article id="cost" class="card">
+      <header><span class="status">P1 · 3–6 dni</span><h3>Przypisanie zużycia i miękkie progi</h3></header>
+      <p>Chef może lepiej dobrać profil i odróżnić rosnące zużycie projektu od pracy prowadzonej poza LetThemCook.</p>
+      <dl>
+        <dt>Zakres</dt><dd>Najpierw sprawdzić stabilne powiązanie runu z sesją i zakresem jego własnych odpowiedzi dla każdego harnessu. Wznowione sesje rozdzielać po potwierdzonych granicach, a nie wyłącznie po identyfikatorze sesji. Reużyć deduplikację i wycenę dashboardu. W rejestrze trzymać przypisanie i agregaty potrzebne do ostrzeżeń. Dla projektu dodać opcjonalny miesięczny próg i pokazywać pokrycie, stawkę oraz udział nieprzypisany. Ostrzeżenie widoczne dla Chefa przy następnym zleceniu.</dd>
+        <dt>Zależności</dt><dd>Wyłączne przypisanie dostarcza stabilną tożsamość uruchomienia. Watcher może dostarczyć kanał ostrzeżeń. Podsystem rozliczeń wymaga osobnych, wiarygodnych danych o faktycznych kosztach i zasad rezerwacji wydatku.</dd>
+        <dt>Odbiór</dt><dd>Próbki Codex i Claude z ponownym odczytem, dublami i wznowieniem liczą każdą odpowiedź najwyżej raz. Niepewne dopasowanie ma etykietę „nieprzypisane”. Brak ceny nie staje się zerem. Jedno ostrzeżenie na próg i okno, bez zatrzymywania runu. Dane karty nie zawierają treści rozmowy ani ścieżki do logu.</dd>
+      </dl>
+    </article>
+
+    <article id="schedule" class="card">
+      <header><span class="status">P2 · 2–4 dni · warunkowo</span><h3>Rutyny tworzące zadania dla Chefa</h3></header>
+      <p>Wdrożyć, gdy jest konkretny powtarzalny obowiązek, np. cotygodniowy przegląd długu technicznego. Taki wpis od razu trafia na board z gotowym briefem, a Chef decyduje o dispatchu.</p>
+      <dl>
+        <dt>Zakres</dt><dd>Wyłączony domyślnie lokalny mechanizm uruchamiany przez istniejącego operatora, początkowo dla jednego projektu i jednego szablonu. Jawna strefa, podgląd następnego terminu i tryb próbny. Klucz rutyna + termin UTC chroni przed powtórką. Jeżeli poprzednia karta jest otwarta, rejestrować pominięcie. Po przerwie utworzyć najwyżej jedną kartę dla ostatniego terminu.</dd>
+        <dt>Zależności</dt><dd>Wystarczają brief i bezpieczny zapis zadań. Nadzór, przypisanie i przegląd powinny przejść odbiór przed zwiększeniem liczby zgłoszeń. Włączyć dopiero dla zatwierdzonego przypadku użycia z właścicielem rutyny.</dd>
+        <dt>Odbiór</dt><dd>Dwa identyczne wywołania, restart i zmiana czasu nie powielają terminu. Program uruchomiony po tygodniu przerwy nie tworzy zaległej kolejki. Wyłączenie zatrzymuje przyszłe wpisy. Próba nie zapisuje karty. Rutyna nigdy nie tworzy uruchomienia Cooka.</dd>
+      </dl>
+    </article>
+  </section>
+  </details>
+
+  <details class="detail-panel">
+    <summary>Pilotaż · jak mierzymy czas, tokeny i jakość</summary>
+  <section id="pomiar">
+    <h2>Pomiar skuteczności i warunki wdrożenia</h2>
+    <article class="card proposed">
+      <header><span class="status">P0 · 2–3 dni + pilotaż</span><h3>Najpierw porównywalna baza</h3></header>
+      <dl>
+        <dt>Czas i nadzór</dt><dd>Mierzyć od rejestracji do startu, od dispatchu do potwierdzonego startu, od startu do pierwszego raportu i od raportu do odbioru. Podawać medianę, p90 i osobno czas oczekiwania na człowieka. Liczyć duplikaty, eskalacje, próby bez raportu, zbędne sesje i czas od akceptacji do potwierdzonego wyjścia Cooka. Niepewny start liczyć osobno.</dd>
+        <dt>Tokeny i jakość</dt><dd>Na zadanie sumować wszystkie przypisane próby Cooka i pracę Chefa, osobno świeże wejście, cache i wyjście. Podawać udział nieprzypisany, liczbę tur, odczyty dodatkowego kontekstu, poprawki i odbiór za pierwszym razem. Przy sesji Chefa obsługującej kilka zadań przypisywać tylko jednoznaczne tury albo porównywać kohorty łącznie. Szacowane USD pokazywać z pokryciem i wersją stawek, osobno od rozliczeń subskrypcji.</dd>
+        <dt>Porównanie</dt><dd>W jednym zatwierdzonym projekcie zebrać bazę, a potem zmieniać po jednej rzeczy. Porównywać podobne zadania w tym samym harnessie. Dla promptów zamrozić mapowania profili, dla routingu wersje promptów. Cel pilotażu to co najmniej 20 porównywalnych zadań na wariant. Podać liczebność i porzucone próby. Przy małej próbie p90 jest sygnałem do dłuższej obserwacji. Zapisywać lokalnie czasy, identyfikatory, wersje i liczniki bez promptów, rozmów, sekretów i ścieżek logów.</dd>
+        <dt>Progi pilotażu</dt><dd>Proponowany cel względem bazy to co najmniej 15% mniej czasu aktywnej pracy do pierwszego raportu (mediana) lub świeżych tokenów wejścia na zaakceptowane zadanie. Drugi wskaźnik może pogorszyć się najwyżej o 5%, a odbiór za pierwszym razem spaść najwyżej o 5 punktów procentowych. W testach bezpieczeństwa wymagana jest zerowa utrata pracy, zero zatrzymań aktywnego lub obcego runu i zero zapisów Chefa poza przyznanym zakresem. Poniżej 90% pokrycia przypisania wynik tokenowy nie uzasadnia zmiany domyślnego ustawienia.</dd>
+        <dt>Decyzja</dt><dd>Przy wzroście kosztu wszystkich powtórek lub utracie jakości wrócić do bazowego wariantu. Wpływ mechanizmów Paperclip na szybkość i koszt w LTC pozostaje hipotezą do czasu pomiaru. Szacowane 2–3 tygodnie pilotażu zależą od liczby zgłoszeń.</dd>
+      </dl>
+    </article>
+  </section>
+  </details>
+
+  <details class="detail-panel">
+    <summary>Wspólne panele · projekt, migracja i sprawdzenia</summary>
+  <section id="dashboardy">
+    <h2>Jeden silnik dla dashboardów LetThemCook</h2>
+    <div class="comparison">
+      <div class="compare-row compare-header" aria-hidden="true"><span>Widok</span><span>Stan w kodzie</span><span>Proponowana migracja</span></div>
+      <article class="compare-row">
+        <h3>Tablica i karta</h3>
+        <div><span class="mobile-label">Baza LTC</span><p>Python renderuje listę projektów, board i szczegóły zadania z SQLite w trybie tylko do odczytu. <code>board.css</code> i <code>board.js</code> są serwowane lokalnie.</p><p class="sources"><a href="#plik-board">Kod tablicy</a> · <a href="#plik-17">Tokeny tablicy</a></p></div>
+        <div><span class="mobile-label">Propozycja</span><p>Wspólny layout, nawigacja, status, karta, lista i szczegóły. Zachować adresy. Python wystawia projekcję odczytową z istniejących zapytań.</p></div>
+      </article>
+      <article class="compare-row">
+        <h3>Zużycie tokenów</h3>
+        <div><span class="mobile-label">Baza LTC</span><p>Osobne HTML, CSS i JS. React i Recharts z adapterem EvilComposedChart montują sam wykres. <code>/api/usage</code> zwraca lokalne agregaty. Font Inter i znaki są lokalne.</p><p class="sources"><a href="#plik-usage">Serwer</a> · <a href="#plik-usage-build">Build wykresu</a> · <a href="#plik-usage-doc">Dokumentacja</a></p></div>
+        <div><span class="mobile-label">Propozycja</span><p>Przenieść obudowę, filtry i stany danych. Wykres ładować tylko na tej stronie i zachować jego adapter, API oraz obliczenia.</p></div>
+      </article>
+      <article class="compare-row">
+        <h3>Raport Cooka i snapshot Lavish</h3>
+        <div><span class="mobile-label">Baza LTC</span><p>Raport to statyczny HTML z osadzonym CSS portów Card, Badge i Button shadcn/ui. Snapshot to obraz z nakładkami identyfikatorów, podawany przez prywatną sesję recenzji.</p><p class="sources"><a href="#plik-report">Raport</a> · <a href="#plik-snapshot">Snapshot</a> · <a href="#plik-5">Środowisko obsługi</a></p></div>
+        <div><span class="mobile-label">Propozycja</span><p>Raport dostaje komponenty i tokeny poprzez generowany statyczny szablon. Snapshot zachowuje nakładki, współrzędne i dostarczanie. Ewentualnie współdzielić styl obudowy po sprawdzeniu geometrii.</p></div>
+      </article>
+      <article class="compare-row">
+        <h3>Rozwiązanie Paperclip</h3>
+        <div><span class="mobile-label">Paperclip</span><p>Jeden pakiet UI z React, Vite i Tailwind, konfiguracja shadcn <code>new-york</code> z CSS variables oraz lokalny Button z Radix Slot i CVA. Wspólne tokeny motywów są w CSS. Dashboard, koszty i szczegóły zadań mają osobne trasy i importy ładowane na żądanie.</p><p class="sources"><a href="https://github.com/paperclipai/paperclip/blob/master/ui/package.json">Pakiet UI</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/ui/components.json">shadcn</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/ui/vite.config.ts">Build</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/ui/src/components/ui/button.tsx">Button</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/ui/src/index.css">Motywy</a> · <a href="https://github.com/paperclipai/paperclip/blob/master/ui/src/App.tsx#L49-L101">Trasy</a></p></div>
+        <div><span class="mobile-label">Dopasowanie do LTC</span><p>Wspólny zestaw komponentów i osobne wejścia do widoków można przenieść bez łączenia serwerów i ich danych. LTC zachowuje lokalne procesy Pythona, ograniczone modele odczytu oraz obecne porty.</p></div>
+      </article>
+    </div>
+    <article class="card proposed">
+      <header><span class="status">P1 · fundament 3–5 dni</span><h3>Architektura i dystrybucja</h3></header>
+      <dl>
+        <dt>Silnik</dt><dd>Jeden prywatny katalog frontendowy, jeden lockfile, źródła shadcn/ui w repo, entrypointy <code>board</code> i <code>usage</code>. TypeScript, React, Vite i Tailwind CSS w buildzie. Prymitywy Radix według potrzeb. Zacząć od Shell, Nav, Card, Badge, Button, Tabs, Select, Table, EmptyState i ErrorState. Obliczenia i mapowanie danych poza komponentami, wykres w osobnym imporcie bez dublowania Reacta.</dd>
+        <dt>Wersjonowanie</dt><dd>Zapisać w Git preset, rewizję źródła komponentu, licencję i lokalne różnice. Pinować Node, menedżer pakietów, CLI shadcn i zależności. Ustalić właściciela i odnotowywać zmiany API komponentów oraz tokenów. Build tworzy manifest z haszami oraz statyczny szablon i CSS z tego samego źródła dla raportu. CI sprawdza zgodność pakietu z manifestem i lockfile. Aktualizacje upstream przechodzą osobny przegląd.</dd>
+        <dt>Offline</dt><dd>Dystrybuować gotowy <code>dist</code> z launcherami, jak obecny wykres. Python serwuje dopuszczone pliki JS, CSS, ikony i WOFF2 z poprawnymi typami MIME. Produkcja działa bez Node, CDN, telemetrii i dostępu do sieci zewnętrznej. Node jest zależnością budowania i testów. Bez CORS, proxy i service workera. Ustalić politykę cache dla haszowanych plików i aktualizować manifest, szablon i zasoby razem.</dd>
+        <dt>Dane</dt><dd>Board dostaje wąski JSON po tym samym originie z zachowaniem doboru rejestru, projektu i repozytorium członkowskiego. Usage zachowuje <code>/api/usage</code>. UI pozostaje tylko do odczytu na loopbacku. Dane są tekstem lub bezpiecznie przetwarzanym Markdown, z walidacją URL. Bez zdalnych osadzeń w raportach, surowych logów i prywatnych ścieżek w modelu odczytu.</dd>
+        <dt>Motywy i a11y</dt><dd>Mapować aktualne kolory LTC do semantycznych zmiennych shadcn dla tła, tekstu, kart, obramowań, fokusu, statusów i wykresów. Domyślnie używać motywu systemowego. Statusy mają etykiety także bez koloru. Weryfikować klawiaturę, fokus, czytnik ekranu, kontrast AA, powiększenie 200%, zmniejszony ruch i dostępne zestawienie danych wykresu.</dd>
+      </dl>
+      <p class="sources"><a href="https://ui.shadcn.com/docs/theming">Tokeny shadcn</a> · <a href="https://ui.shadcn.com/docs/components-json">Konfiguracja</a> · <a href="https://ui.shadcn.com/docs/monorepo">Wspólne komponenty</a></p>
+    </article>
+    <article class="card">
+      <header><span class="status">P1 · 12–20 dni łącznie z fundamentem</span><h3>Migracja z możliwością powrotu</h3></header>
+      <ol>
+        <li><strong>Fundament (3–5 dni).</strong> Zinwentaryzować trasy i stany, dodać próbki syntetyczne, testy komponentów, manifest i pomiar zimnego otwarcia. Zacząć od New York dla zgodności z dzisiejszym raportem.</li>
+        <li><strong>Usage (3–5 dni).</strong> Pilot przez jawny wybór renderera, z zachowaniem tego samego API i drogi powrotu. Odbiór obejmuje okres, model, podsumowanie, brak danych, częściową wycenę i sterowanie wykresem.</li>
+        <li><strong>Board i karta (4–7 dni).</strong> Dodać kontrakt odczytu. Porównać <code>/</code>, <code>/projects/ID</code> i <code>/projects/ID/tasks/ID</code>, raporty i workspace przed przełączeniem. Przy braku lub niezgodności assetów raportować problem i wrócić do poprzedniego renderera.</li>
+        <li><strong>Raport Lavish (2–3 dni).</strong> Build wytwarza szablon bez skryptów. Python wypełnia jawne pola z escapowaniem. Zachować stałe ID pól. Odbiór obejmuje plik offline i przyszłą recenzję na środowisku testowym. Aktywne sesje, snapshoty i protokół dostarczania pozostają przy istniejącym rendererze.</li>
+      </ol>
+      <dl>
+        <dt>Testy</dt><dd>Python unittest dla projekcji, zgodności tras i granic danych. Testy komponentów, headless oraz porównania renderu na syntetycznych danych. Sprawdzić klawiaturę i czytnik, oba motywy, mały ekran, blokadę ruchu zewnętrznego, HTTP 200 i użycie lokalnych fontów, HEAD i GET oraz powrót do starego renderera bez migracji SQLite.</dd>
+        <dt>Odbiór</dt><dd>Dotychczasowe launchery, porty, zakładki, linki i wartości liczników działają. Wspólne komponenty i słownik UI statusów mają jedno źródło. Brak ruchu poza localhost i nowych operacji zapisu. Na tej samej syntetycznej bazie i tym samym sprzęcie p90 zimnego otwarcia nie rośnie o więcej niż większa z wartości 10% i 100 ms.</dd>
+        <dt>Ryzyka</dt><dd>React może spowolnić prostą tablicę. Wydzielić ciężkie chunki i wstrzymać przełączenie przy regresji. Dwa renderery przejściowo podwajają liczbę sprawdzeń. Po jednym wydaniu obserwacji i udanym teście wycofania usunąć stary renderer. Pełny router aplikacji, backend i system pluginów Paperclip nie są częścią migracji.</dd>
+      </dl>
+    </article>
+  </section>
+  </details>
+
+  <details class="detail-panel">
+    <summary>Granice projektu · czego nie przenosimy</summary>
+  <section id="granice">
+    <h2>Granice zakresu i koszty utrzymania</h2>
+    <article class="card">
+      <ul>
+        <li><strong>Hierarchia firm, role CEO, zatrudnianie agentów i pełny graf celów.</strong> Chef jest wystarczającym punktem odpowiedzialności. Zależności między zadaniami warto dodać później jako link „blokowane przez”, jeżeli koordynacja ręczna stanie się kosztem. Automatyczne sterowanie grafem wymaga osobnego uzasadnienia.</li>
+        <li><strong>Pełny gateway MCP, magazyn sekretów i uprawnienia wielodostępowe.</strong> Zakres projektu i rola przy komendach LTC dają mniejszy koszt. Pełna izolacja przed lokalnym procesem z takim samym dostępem OS wymaga osobnej granicy systemowej. Jeśli terminal może pisać do SQLite bezpośrednio, sam rekord decyzji jest śladem audytowym.</li>
+        <li><strong>Automatyczne odzyskiwanie i liczne wybudzenia.</strong> W LetThemCook błędna decyzja może powielić zmiany lub utracić kontekst. Przez pilotaż zbierać liczbę prawidłowych i mylących alertów. Po potwierdzonej potrzebie ocenić pojedyncze automatyczne zgłoszenie z limitem i pamięcią próby.</li>
+        <li><strong>Twarde limity według hipotetycznych USD, publiczne webhooki i migracja platformy.</strong> Estymaty mają niepełne pokrycie. Publiczny endpoint zwiększa powierzchnię dostępu, a zastąpienie SQLite i Herdr dodaje migrację oraz utrzymanie usługi. Te możliwości nie są potrzebne, żeby usprawnić obecny przepływ.</li>
+      </ul>
+      <p class="sources"><a href="https://github.com/paperclipai/paperclip#whats-under-the-hood">Model platformy Paperclip</a> · <a href="https://docs.paperclip.ing/how-to/require-board-approval-before-spend/">Limity i zgody wydatkowe</a></p>
+    </article>
+  </section>
+  </details>
+
+  <details class="detail-panel">
+    <summary>Kolejność prac i łączny szacunek</summary>
+  <section id="decyzja">
+    <h2>Decyzja po przeglądzie</h2>
+    <article class="card proposed">
+      <p><strong>Po integracji #41 i #42 sprawdzić kończenie Cooków, odnotować pierwszy automatyczny tick sprzątania i zweryfikować ograniczenia w nowych sesjach Chefów. Pomiar można rozpocząć równolegle, a prompty i routing testować osobno.</strong> Wstępny nakład P0 to 8–14 dni pracy i 2–3 tygodnie obserwacji pilotażu. Szacunek obejmuje sprawdzenie obu zmian po integracji, instrumentację, prompt i routing. Ewentualny stop przed akceptacją zadania Cooka jest poza tym szacunkiem.</p>
+      <p><strong>Równolegle można uruchomić fundament wspólnego UI.</strong> W dalszym backlogu priorytet wyłącznego przypisania rośnie przy zaobserwowanych duplikatach lub ryzyku równoległego dispatchu. Rutyny i twarde budżety poczekają na konkretny przypadek użycia i wiarygodne dane.</p>
+    </article>
+  </section>
+  </details>
+  <details class="detail-panel">
+    <summary>Pliki źródłowe LetThemCook</summary>
+  <section id="pliki">
+    <h2>Pliki LetThemCook</h2>
+    <article class="card">
+      <p>Odnośniki otwierają pliki w tym repozytorium. Analiza i podane numery linii odnoszą się do rewizji <code>acde245</code>. Historyczną wersję pliku można odczytać poleceniem <code>git show acde245:ŚCIEŻKA</code>, podstawiając ścieżkę z wykazu.</p>
+      <ul>
+        <li id="plik-1">Brief i uruchomienia · <a href="../bin/ltc_registry.py"><code>bin/ltc_registry.py</code></a> · L56</li>
+        <li id="plik-2">Nazwa domyślna · <a href="../bin/ltc-cook"><code>bin/ltc-cook</code></a> · L55</li>
+        <li id="plik-3">Kolejność startu · <a href="../bin/ltc"><code>bin/ltc</code></a> · L57</li>
+        <li id="plik-4">Zasady odbioru · <a href="../docs/workflow.md#review-and-accept-the-dish"><code>docs/workflow.md</code></a> · review-and-accept-the-dish</li>
+        <li id="plik-5">Lavish · <a href="../docs/operations.md#lavish-review-runtime"><code>docs/operations.md</code></a> · lavish-review-runtime</li>
+        <li id="plik-6">Aktualizacja statusu · <a href="../bin/ltc-db"><code>bin/ltc-db</code></a> · L199</li>
+        <li id="plik-7">Watcher / Cykl obserwacji · <a href="../docs/operations.md#cook-watcher"><code>docs/operations.md</code></a> · cook-watcher</li>
+        <li id="plik-8">Weryfikacja i wznowienie · <a href="../bin/ltc_resume.py"><code>bin/ltc_resume.py</code></a> · L68</li>
+        <li id="plik-9">Kontrola runu i zamknięcie · <a href="../bin/ltc_cook_control.py"><code>bin/ltc_cook_control.py</code></a></li>
+        <li id="plik-10">Powiązanie Chefa · <a href="../bin/ltc_endpoint.py"><code>bin/ltc_endpoint.py</code></a></li>
+        <li id="plik-11">Walidacja zgłaszającego · <a href="../bin/ltc-report"><code>bin/ltc-report</code></a> · L31</li>
+        <li id="plik-12">Dostęp do boardu · <a href="../docs/operations.md#board-service"><code>docs/operations.md</code></a> · board-service</li>
+        <li id="plik-13">Pola runu · <a href="../bin/ltc_registry.py"><code>bin/ltc_registry.py</code></a> · L16</li>
+        <li id="plik-14">Dane i ograniczenia wyceny · <a href="../docs/token-usage.md#api-standard-estimate"><code>docs/token-usage.md</code></a> · api-standard-estimate</li>
+        <li id="plik-15">Rola Chefa · <a href="../prompts/chef.md"><code>prompts/chef.md</code></a></li>
+        <li id="plik-16">Obecne zasady integracji i sprzątania · <a href="../docs/operations.md#integration-and-worktree-cleanup"><code>docs/operations.md</code></a> · integration-and-worktree-cleanup</li>
+        <li id="plik-17">Styl tablicy LetThemCook · <a href="../board/board.css"><code>board/board.css</code></a></li>
+        <li id="plik-profil-doc">Profile i modele · <a href="../docs/configuration.md#cook-profiles-and-agent-clis"><code>docs/configuration.md</code></a> · cook-profiles-and-agent-clis</li>
+        <li id="plik-harness">Mapowanie na CLI · <a href="../bin/ltc_harness.py"><code>bin/ltc_harness.py</code></a></li>
+        <li id="plik-prompt-loader">Składanie promptu · <a href="../bin/ltc_prompt.py"><code>bin/ltc_prompt.py</code></a></li>
+        <li id="plik-cook-prompt">Prompt Cooka · <a href="../prompts/cook.md"><code>prompts/cook.md</code></a></li>
+        <li id="plik-instructions">Utrzymanie instrukcji · <a href="../docs/operations.md#proactive-agent-instruction-maintenance"><code>docs/operations.md</code></a> · proactive-agent-instruction-maintenance</li>
+        <li id="plik-board">Kod tablicy · <a href="../bin/ltc_board.py"><code>bin/ltc_board.py</code></a></li>
+        <li id="plik-usage">Serwer Usage · <a href="../bin/ltc-usage"><code>bin/ltc-usage</code></a></li>
+        <li id="plik-usage-build">Build wykresu · <a href="../usage/chart/build.mjs"><code>usage/chart/build.mjs</code></a></li>
+        <li id="plik-usage-doc">Dokumentacja Usage · <a href="../docs/token-usage.md"><code>docs/token-usage.md</code></a></li>
+        <li id="plik-report">Renderer raportu · <a href="../bin/ltc_lavish_report.py"><code>bin/ltc_lavish_report.py</code></a></li>
+        <li id="plik-snapshot">Renderer snapshotu · <a href="../bin/ltc_lavish_tools.py"><code>bin/ltc_lavish_tools.py</code></a></li>
+      </ul>
+    </article>
+  </section>
+  </details>
+  </section>
+  <footer>
+    <p class="sources" id="karty-zadan">Karty #41, #42 i #54 są w lokalnym rejestrze projektu LetThemCook. Otwórz tablicę tego rejestru poleceniem <code>bin/ltc-tasks LetThemCook</code> i wybierz zadanie po numerze. Instrukcja wyboru rejestru jest w sekcji „Board service”. <a href="./operations.md#board-service">Obsługa tablicy</a></p>
+    <p class="sources">Analiza statyczna publicznego kodu z gałęzi <code>master</code> i dokumentacji Paperclip oraz plików z lokalnej bazy <code>acde245</code>. Odnośniki Paperclip śledzą gałąź, więc numery linii mogą się przesunąć. Nie uruchamiano Paperclip ani nie użyto danych żadnego projektu jako przykładów. <a href="https://github.com/paperclipai/paperclip">Repozytorium Paperclip</a> · <a href="https://docs.paperclip.ing/">Dokumentacja</a> · <a href="#plik-17">Styl tablicy LetThemCook</a></p>
+  </footer>
+</main>
+</body>
+</html>
