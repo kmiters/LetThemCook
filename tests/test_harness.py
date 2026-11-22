@@ -62,6 +62,8 @@ if sys.argv[1:] == ['get', 'chef']:
 root = Path(os.environ['TEST_ROOT'])
 if sys.argv[1] == 'get':
     print((root / 'terminal').read_text())
+elif sys.argv[1] == 'ls':
+    print(json.dumps({'terminals': [json.loads((root / 'terminal').read_text())]}))
 elif sys.argv[1] == 'send':
     (root / 'sent').write_text(json.dumps(sys.argv[2:]))
 else:
@@ -102,9 +104,9 @@ else:
         self.assertNotEqual(result.returncode, 0)
         return result.stderr
 
-    def launch(self, *args, ok=True):
+    def launch(self, *args, ok=True, task_id=1):
         Path(self.config_path).write_text(json.dumps(self.config))
-        return self.call('ltc-cook', 'p', '1', *args, '--config', self.config_path, ok=ok)
+        return self.call('ltc-cook', 'p', str(task_id), *args, '--config', self.config_path, ok=ok)
 
     def assert_command(self, expected):
         argv = json.loads((self.root / 'argv').read_text())
@@ -408,7 +410,7 @@ else:
         self.assertNotIn('Private diagnosis', argv[-1])
         self.assertNotIn(note, argv[-1])
         self.assertEqual(len(self.call('ltc-db', 'run', 'list')), 2)
-        self.assertIn('newer run exists', self.call(*resume, '--fresh', ok=False))
+        self.assertEqual(json.loads(self.call(*resume, '--fresh', ok=False))['run_id'], recovered['run_id'])
         self.assertIn('requires a short-v1 predecessor', self.call(
             'ltc-resume', str(recovered['run_id']), '--config', self.config_path, *options,
             '--profile', 'complex', '--fresh', ok=False))
@@ -491,9 +493,9 @@ else:
     def test_pilot_distinguishes_missing_ack_from_unknown_delivery_and_native_resume(self):
         self.enroll_pilot_task('claude')
         launched = self.launch('--harness', 'claude', '--profile', 'routine')
-        self.call('ltc-resume', str(launched['run_id']), '--config', self.config_path)
+        second = self.call('ltc-resume', str(launched['run_id']), '--config', self.config_path)
         self.env['TEST_INVALID_RECEIPT'] = '1'
-        self.launch('malformed-response', '--harness', 'claude', '--profile', 'routine', ok=False)
+        self.call('ltc-resume', str(second['run_id']), '--config', self.config_path, ok=False)
         arm = self.pilot_arm()
         first, native, unknown = arm['tasks'][0]['runs']
         self.assertIsNotNone(first['launch_receipt']['terminal_acknowledged_at'])
@@ -530,7 +532,8 @@ else:
             with self.subTest(profile=profile):
                 # The old positional form still accepts an explicit worktree and profile.
                 args = [] if model is None else [profile, profile]
-                launch = self.launch(*args)
+                task = self.call('ltc-db', 'task', 'add', 'p', 'Profile fixture', '--intent', self.brief)
+                launch = self.launch(*args, task_id=task['id'])
                 argv = ['codex', '--no-daemon', '--approve-for-me']
                 if model:
                     argv += ['-m', model, '-c', 'model_reasoning_effort=' + json.dumps(effort)]
@@ -545,9 +548,11 @@ else:
         self.config.update(default_harness='claude', default_profile='routine')
         self.launch()
         self.assert_command(['claude', '--model', 'sonnet', '--effort', 'medium'])
-        self.launch('polish', '--harness', 'claude', '--profile', 'simple')
+        second = self.call('ltc-db', 'task', 'add', 'p', 'Claude fixture', '--intent', self.brief)
+        self.launch('polish', '--harness', 'claude', '--profile', 'simple', task_id=second['id'])
         self.assert_command(['claude', '--model', 'haiku', '--effort', 'low'])
-        self.launch('other', '--harness', 'pi', '--profile', 'simple')
+        third = self.call('ltc-db', 'task', 'add', 'p', 'Pi fixture', '--intent', self.brief)
+        self.launch('other', '--harness', 'pi', '--profile', 'simple', task_id=third['id'])
         self.assert_command(['pi', '--model', 'openai-codex/gpt-6-luna', '--thinking', 'high'])
 
     def test_resume_uses_launch_snapshot_after_profile_removal(self):
@@ -562,7 +567,9 @@ else:
         for harness, flags in cases.items():
             for role in ('generic', 'designer', 'developer'):
                 with self.subTest(harness=harness, role=role):
-                    launch = self.launch(f'{harness}-{role}', '--harness', harness, '--profile', 'complex', '--role', role)
+                    task = self.call('ltc-db', 'task', 'add', 'p', 'Resume fixture', '--intent', self.brief)
+                    launch = self.launch(f'{harness}-{role}', '--harness', harness, '--profile', 'complex',
+                                         '--role', role, task_id=task['id'])
                     self.assert_command([harness, *flags])
                     launched_prompt = json.loads((self.root / 'argv').read_text())[-1]
                     config_for_resume = dict(self.config, default_harness='codex', profiles={})
@@ -588,11 +595,13 @@ else:
         (self.root / 'design.txt').write_text('Custom design instructions.')
         self.launch()
         self.assertNotIn('Custom design instructions.', json.loads((self.root / 'argv').read_text())[-1])
-        launch = self.launch('custom', '--role', 'designer')
+        task = self.call('ltc-db', 'task', 'add', 'p', 'Designer fixture', '--intent', self.brief)
+        launch = self.launch('custom', '--role', 'designer', task_id=task['id'])
         self.assertIn('Custom design instructions.', json.loads((self.root / 'argv').read_text())[-1])
         self.call('ltc-resume', str(launch['run_id']), '--config', self.config_path)
         self.assertIn('Custom design instructions.', json.loads((self.root / 'argv').read_text())[-1])
-        self.assertIn('missing.txt', self.launch('failed', '--role', 'developer', ok=False))
+        task = self.call('ltc-db', 'task', 'add', 'p', 'Developer fixture', '--intent', self.brief)
+        self.assertIn('missing.txt', self.launch('failed', '--role', 'developer', task_id=task['id'], ok=False))
         self.assertFalse((self.project / '.letthemcook/worktrees/failed').exists())
 
     def test_default_settings_remain_unpinned_on_resume(self):
@@ -659,7 +668,8 @@ else:
     def test_missing_executable_at_launch_and_resume(self):
         launch = self.launch('--harness', 'pi')
         (self.commands / 'pi').unlink()
-        self.assertIn("'pi' was not found on PATH", self.launch('again', '--harness', 'pi', ok=False))
+        task = self.call('ltc-db', 'task', 'add', 'p', 'Missing harness fixture')
+        self.assertIn("'pi' was not found on PATH", self.launch('again', '--harness', 'pi', task_id=task['id'], ok=False))
         self.assertIn("'pi' was not found on PATH",
                       self.call('ltc-resume', str(launch['run_id']), '--config', self.config_path, ok=False))
         self.assertEqual(len(self.call('ltc-db', 'run', 'list')), 1)

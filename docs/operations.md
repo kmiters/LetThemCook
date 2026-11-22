@@ -57,7 +57,15 @@ Replace `12` with the ID returned by task creation. Select `--harness claude` or
 
 The default worktree is `.letthemcook/worktrees/task-TASK_ID` under the project checkout or workspace member. Custom names use 1–32 lowercase letters, digits, hyphens or underscores. The new worktree starts detached from committed `HEAD`. The lower-level `ltc` accepts `--base` for another committed revision and records a launch only with `--task-id`. Uncommitted edits and local files such as an untracked `.env` stay in the original checkout. Set up required inputs and dependencies in the worktree. LTC adds `/.letthemcook/` to the local Git `info/exclude`.
 
-A registered launch records the attempt before creating the worktree. Check its route, worktree, terminal, and first-message status when present. If delivery fails, inspect the terminal and the run before retrying. An unknown response can conceal a created terminal. Failed startup may leave the worktree in place. Inspect and preserve it before choosing a distinct worktree for a new launch.
+A registered dispatch reserves one run and worktree per task before calling Git. Retry the same dispatch for an interrupted start. The original run ID, worktree and committed base stay pinned across retries, even if you pass a different worktree name. Distinct tasks can dispatch concurrently. Use the same canonical local registry path for all launchers and keep its `DATABASE.launch-locks` directory in place. Start all registered dispatches and resumes with the updated launcher during rollout.
+
+Use `ltc-db run show RUN_ID` or `ltc-status PROJECT` to read the `launch` evidence. It records dated milestones for Git, terminal creation, harness readiness, brief delivery and the Cook's acknowledgment. The Cook runs the delivery-specific `ltc-launch-ack` command from the brief in the assigned terminal and worktree. A successful dispatch can return while acknowledgment is pending. The legacy `launch_state` remains available for existing callers.
+
+On an interrupted launch, retry the same command from the verified Chef. LTC can adopt Git's tagged worktree and a uniquely matched Herdr terminal. A request whose terminal is absent from a Herdr listing can still be in flight. LTC preserves that request and the worktree and reports the uncertainty. A missing delivery or acknowledgment stays unresolved until a verified Cook acknowledges the delivery. Startup recovery never resubmits an ambiguous Herdr request or repeats its brief.
+
+Each re-invocation can attempt one automatic reconciliation. The registry preserves a maximum of three attempts with exponential backoff and a 15-minute deadline. A scope or identity conflict blocks immediately. A verified Chef can add `--recovery-note 'Reason for checking again'` to record a decision for one additional check. This preserves the original operation and automatic attempt count. If a Git action still needs execution, use the original dispatch arguments and brief so their fingerprint matches the reservation. Keep partial worktrees for inspection.
+
+To override configured settings explicitly, use `--model MODEL`, `--reasoning-effort EFFORT` or both, with `--route-note 'Reason for choosing these settings'`. Model and effort must be valid for the selected harness. The registry records the selected settings and note. The same options are available on a verified resume.
 
 Use `hc get ADDRESS`, `hc read ADDRESS --lines 80` or `hc wait ADDRESS --timeout 60` in the recorded Herdr session to inspect progress. If a Cook is missing from the visible layout, inspect its address and Space first. Check the app's command list for `terminal.keep` if you need to attach that terminal as a tab. Send follow-ups to a live Cook by run ID using the assigned registry.
 
@@ -65,7 +73,7 @@ Use `hc get ADDRESS`, `hc read ADDRESS --lines 80` or `hc wait ADDRESS --timeout
 bin/ltc-cook-control send 7 'Please verify the value survives a reload.'
 ```
 
-Control commands verify terminal identity in the recorded session against the registry, project, task, run and Space, including the member for workspace runs. Older launches without matching labels require manual inspection. Identity checks and Herdr actions are separate calls.
+Control commands verify terminal identity in the recorded session against the registry, project, task, run and Space, including the member for workspace runs and the delivery and generation for new launches. Older launches without matching labels require manual inspection. Identity checks and Herdr actions are separate calls.
 
 ## Durable Cook reports
 
@@ -131,7 +139,7 @@ The snapshot uses the same run scoping as `ltc-status`. It verifies each termina
 
 For opt-in P0 routing, recorded decisions and verified profile changes, see the [routing pilot protocol](routing-pilot.md).
 
-If the Cook has stopped and the task still needs work, update the brief with what the next session needs. From the verified Chef terminal, in the same registry and recorded Herdr session, run `bin/ltc-resume RUN_ID` using the latest run for that worktree. Keep the previous terminal record available. Resume verifies labels, worktree ownership and a `finished` state before recording a new run in the same worktree. It refuses an unknown or missing terminal, a newer run, or an `HC_SOCKET` override. Check any intentionally detached processes separately.
+If the Cook has stopped and the task still needs work, update the brief with what the next session needs. From the verified Chef terminal, in the same registry and recorded Herdr session, run `bin/ltc-resume RUN_ID` using the latest run for that worktree. Keep the previous terminal record available. Resume verifies labels, worktree ownership and a `finished` state before recording a new run in the same worktree. It refuses an unknown or missing predecessor terminal and an `HC_SOCKET` override. Repeating a resume from the same predecessor reconciles its already-reserved successor. Use the newest run as the predecessor for a new generation. Check any intentionally detached processes separately.
 
 Newer runs reuse the recorded role, harness, profile, model and effort even if the profile changes. Runs predating roles resume as generic. Null settings use the CLI defaults. Historical Codex-only runs resolve their saved profile against the selected config. Supply the original `--config PATH` if the mapping changed. Every resumed Cook gets the current task brief.
 

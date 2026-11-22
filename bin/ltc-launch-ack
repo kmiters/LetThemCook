@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Acknowledge a delivery from the verified Cook that received it."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+from ltc_launch import lookup, matches, measured_run, terminal_receipt
+from ltc_status import terminal_env
+from ltc_workspace import member_for_run
+from ltc_worktree import directory_identity, git_dir
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', type=Path, required=True)
+    parser.add_argument('delivery')
+    args = parser.parse_args()
+    address = os.environ.get('HC_TERMINAL_ID')
+    if not address or os.environ.get('HC_SOCKET'):
+        raise ValueError('Acknowledgment requires the Cook Herdr terminal')
+    with closing(sqlite3.connect(args.db.resolve().as_uri() + '?mode=rw', uri=True, timeout=10)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys=ON')
+        row = conn.execute("""SELECT r.*, p.path AS project_path, p.space AS current_space, i.token
+            FROM cook_runs r JOIN cook_launches l ON r.id=l.run_id
+            JOIN projects p ON p.id=r.project_id JOIN tasks t ON t.project_id=p.id AND t.id=r.task_id
+            JOIN registry_identity i ON i.id=1 WHERE l.delivery=?""", (args.delivery,)).fetchone()
+        if not row:
+            raise ValueError('Unknown delivery')
+        run = dict(row)
+        saved = lookup(conn, run['id'])
+        member_for_run(conn, run)
+        if (run['hc_session'] != (os.environ.get('HC_SESSION') or 'default')
+                or run['space'] != run['current_space'] or run['terminal'] not in (None, address)
+                or not saved['terminal_intent_at'] or Path.cwd().resolve() != Path(run['worktree'])):
+            raise ValueError('Delivery does not match the current Cook worktree, session or Space')
+        if (directory_identity(Path.cwd().resolve()) != json.loads(saved['git_tree'])
+                or directory_identity(git_dir(run['worktree'])) != json.loads(saved['git_admin'])):
+            raise ValueError('Delivery worktree Git identity changed')
+        terminal = json.loads(subprocess.run(['hc', 'get', address], env=terminal_env(run), text=True,
+                                              capture_output=True, check=True, timeout=10).stdout)
+        if (not matches(terminal, run, saved, run['token']) or terminal.get('address') != address
+                or terminal.get('state') != 'live'):
+            raise ValueError('Delivery does not match the live Cook')
+        terminal_receipt(conn, run, saved, terminal, run['token'], measured_run(conn, run['id']), ack=True)
+        print(json.dumps({'run_id': run['id'], 'delivery': args.delivery, 'acknowledged': True}))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        sys.exit(f'ltc-launch-ack: {error}')

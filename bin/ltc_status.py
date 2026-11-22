@@ -41,6 +41,16 @@ def stale_start(run):
     return datetime.now(timezone.utc) - started >= timedelta(minutes=5)
 
 
+def launch_evidence(conn, run_id):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='cook_launches'").fetchone():
+        return None
+    with_fields = conn.execute("""SELECT generation,delivery,stage,problem,blocked,recoveries,deadline,next_attempt,owner,
+        git_intent_at,git_ready_at,terminal_intent_at,terminal_at,harness_at,delivery_at,ack_at
+        FROM cook_launches WHERE run_id=?""", (run_id,))
+    row = with_fields.fetchone()
+    return dict(zip((column[0] for column in with_fields.description), row)) if row else None
+
+
 def inspect_terminal(run, token, *, verify_absent=False):
     """Return status and terminal metadata only when the terminal identity matches."""
     if run.get('_member_mismatch'):
@@ -60,6 +70,8 @@ def inspect_terminal(run, token, *, verify_absent=False):
         expected = {'ltc.registry': token, 'ltc.run': str(run['id']),
                     'ltc.task': str(run['task_id']), 'ltc.project': str(run['project_id']),
                     'herdr.space': run['space']}
+        if launch := run.get('launch'):
+            expected.update({'ltc.generation': str(launch['generation']), 'ltc.delivery': launch['delivery']})
         if (terminal.get('address') != run['terminal']
                 or any(labels.get(k) != v for k, v in expected.items())
                 or not member_label_matches(run, labels)):
@@ -126,6 +138,10 @@ def read_project_status(conn, project_id, *, include_launch_settings=False):
         for run in runs:
             run['_member_mismatch'] = (run.get('member_id') not in member_names
                                        or assigned[run['task_id']] != run.get('member_id'))
+    if 'cook_launches' in tables:
+        for row in runs:
+            if launch := launch_evidence(conn, row['id']):
+                row['launch'] = launch
     identity = conn.execute('SELECT token FROM registry_identity WHERE id = 1').fetchone() if 'registry_identity' in tables else None
     return tasks, runs, identity[0] if identity else None, members
 

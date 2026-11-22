@@ -1,4 +1,5 @@
 """Conservative evidence that a Cook worktree is safe to remove."""
+import fcntl
 import os
 from pathlib import Path
 import stat
@@ -70,10 +71,26 @@ def removal_verified(project, evidence):
     raise ValueError('Worktree removal is partial or the path was reused; inspect the recorded checkout')
 
 
-def record_creation(conn, run_id, worktree):
-    token = uuid4().hex
-    with (git_dir(worktree) / ORIGIN_MARKER).open('x') as marker:
-        marker.write(token)
+def exclude_runtime(project, git_path):
+    path = Path(project) / git_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+') as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        file.seek(0)
+        existing = file.read()
+        if '/.letthemcook/' not in existing.splitlines():
+            file.write(('\n' if existing and not existing.endswith('\n') else '') + '/.letthemcook/\n')
+
+
+def record_creation(conn, run_id, worktree, *, operation=None, admin=None):
+    token = operation or uuid4().hex
+    path = (admin or git_dir(worktree)) / ORIGIN_MARKER
+    try:
+        with path.open('x') as marker:
+            marker.write(token)
+    except FileExistsError:
+        if operation is None or path.is_symlink() or path.read_text() != operation:
+            raise ValueError('Worktree origin marker has a different identity')
     conn.execute('''CREATE TABLE IF NOT EXISTS worktree_origins (
         run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), created_at INTEGER NOT NULL,
         token TEXT NOT NULL)''')

@@ -1,30 +1,34 @@
 #!/usr/bin/env python3
 """Resume a recorded Cook in the same worktree after its terminal has finished."""
 import argparse
+from contextlib import closing
 from uuid import uuid4
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 
 from ltc_claude_session import confirm_transcript
 from ltc_endpoint import verify_callback
+from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run,
+                        matches, reject, reserve, routed, setup, task_lock, update)
 from ltc_harness import CookRoute, resolve_route
-from ltc_pilot_evidence import (record_acknowledgment, record_dispatch, record_inputs,
+from ltc_pilot_evidence import (record_inputs,
                                 verify_profile_rollback, verify_short_assignment)
 from ltc_prompt import cook_instructions, previous_short_brief, record_short_brief, short_brief, short_recovery_context
 from ltc_routing import ESCALATION_REASONS, RoutingDecision
-from ltc_worktree import verify_resume_origin
+from ltc_worktree import directory_identity, git_dir, project_identity, verify_resume_origin
 from ltc_workspace import member_for_run, member_label_matches, member_prompt
 from ltc_registry import cook_reporting_context, ensure_runs, format_task, get_brief, start_run, terminal_name
 import sqlite3
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def verify_handoff(conn, run, member):
+def verify_handoff(conn, run, member, launch, successor_id=None):
     if run['task_status'] in ('done', 'cancelled'):
         raise ValueError('A finished or cancelled task cannot be resumed')
     if run['space'] != run['current_space']:
@@ -32,8 +36,11 @@ def verify_handoff(conn, run, member):
     if (os.environ.get('HC_SESSION') or 'default') != run['hc_session']:
         raise ValueError('Chef is not in the recorded Herdr session')
     latest = conn.execute('SELECT MAX(id) FROM cook_runs WHERE worktree = ?', (run['worktree'],)).fetchone()[0]
-    if latest != run['id']:
+    if latest != (successor_id or run['id']):
         raise ValueError('A newer run exists for this worktree; inspect it instead')
+    if conn.execute('SELECT 1 FROM cook_runs WHERE worktree=? AND (task_id!=? OR project_id!=?)',
+                    (run['worktree'], run['task_id'], run['project_id'])).fetchone():
+        raise ValueError('Recorded worktree is shared by different tasks or projects')
     if not run['terminal']:
         raise ValueError('No recorded terminal; cannot prove the previous Cook stopped')
     env = dict(os.environ, HC_SESSION=run['hc_session'])
@@ -48,6 +55,8 @@ def verify_handoff(conn, run, member):
     old_session = run.get('claude_session_id')
     if labels.get('ltc.claude.session') != old_session:
         raise ValueError('Previous terminal conversation identity does not match the run')
+    if launch and not matches(previous, run, launch, run['token']):
+        raise ValueError('Previous terminal launch generation does not match the run')
     if previous.get('state') != 'finished':
         raise ValueError('Previous terminal is not confirmed finished')
     project = Path(member['path'] if member else run['project_path']).resolve(strict=True)
@@ -62,13 +71,18 @@ def verify_handoff(conn, run, member):
     current_root = subprocess.run(['git', '-C', str(worktree), 'rev-parse', '--show-toplevel'], capture_output=True, text=True, check=True).stdout.strip()
     if Path(current_root).resolve() != worktree:
         raise ValueError('Recorded worktree is not its own Git root')
-    return worktree, env, old_session
+    if launch and (not launch['git_admin'] or directory_identity(git_dir(worktree)) != json.loads(launch['git_admin'])
+                   or directory_identity(worktree) != json.loads(launch['git_tree'])
+                   or project_identity(project) != json.loads(launch['repository'])):
+        raise ValueError('Previous launch Git identity changed')
+    return worktree, old_session
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
     parser.add_argument('--config', default=str(ROOT / 'config.json'))
+    add_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--native', action='store_true', help='Require the exact recorded Claude conversation')
     mode.add_argument('--fresh', action='store_true', help='Intentionally start a fresh conversation')
@@ -95,23 +109,57 @@ def main():
     db = Path(args.db).expanduser().resolve()
     if not db.is_file():
         raise ValueError('Registry not found')
-    config_path = Path(args.config).resolve()
-    config = json.loads(config_path.read_text())
-    conn = sqlite3.connect(db, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.execute('BEGIN IMMEDIATE')
-    row = conn.execute('''SELECT cook_runs.*, tasks.title, tasks.description, tasks.status AS task_status,
-        projects.path AS project_path, projects.space AS current_space, projects.name AS project_name, registry_identity.token
-        FROM cook_runs JOIN tasks ON tasks.id = cook_runs.task_id
-        JOIN projects ON projects.id = cook_runs.project_id AND tasks.project_id = projects.id
-        CROSS JOIN registry_identity WHERE cook_runs.id = ? AND registry_identity.id = 1''', (args.run_id,)).fetchone()
-    if row is None:
-        raise ValueError('Run or registry identity not found')
-    run = dict(row)
+    with closing(sqlite3.connect(db, timeout=10)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA foreign_keys = ON')
+        row = conn.execute('''SELECT cook_runs.*, tasks.title, tasks.description, tasks.status AS task_status,
+            projects.path AS project_path, projects.space AS current_space, projects.name AS project_name, registry_identity.token
+            FROM cook_runs JOIN tasks ON tasks.id = cook_runs.task_id
+            JOIN projects ON projects.id = cook_runs.project_id AND tasks.project_id = projects.id
+            CROSS JOIN registry_identity WHERE cook_runs.id = ? AND registry_identity.id = 1''', (args.run_id,)).fetchone()
+        if row is None:
+            raise ValueError('Run or registry identity not found')
+        run = dict(row)
+        with task_lock(db, run['task_id']) as fd:
+            if fd is None:
+                return busy(conn, run['task_id'])
+            return resume(conn, fd, args, db, chef, run, profile_rollback)
+
+
+def resume(conn, fd, args, db, chef, run, profile_rollback):
     role = run.get('role', 'generic')
     member = member_for_run(conn, run)
-    verify_callback(conn, run['project_id'], chef)
+    project = Path(member['path'] if member else run['project_path']).resolve(strict=True)
+    if run['task_status'] in ('done', 'cancelled') or run['space'] != run['current_space']:
+        raise ValueError('Task is finished or its Space changed')
+    if run['hc_session'] != (os.environ.get('HC_SESSION') or 'default'):
+        raise ValueError('Chef is not in the recorded Herdr session')
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        ensure_runs(conn)
+        setup(conn)
+    try:
+        verify_callback(conn, run['project_id'], chef)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        reject(conn, run['task_id'], 'chef_binding_unverified')
+        raise
+    latest = current(conn, run['task_id'])
+    predecessor = lookup(conn, run['id'])
+    successor = lookup(conn, latest['id']) if latest.get('resumed_from') == run['id'] else None
+    if latest['id'] != run['id'] and not successor:
+        raise ValueError('A newer run exists for this task; inspect it instead')
+    if args.recovery_note and not successor:
+        raise ValueError('--recovery-note requires an existing successor')
+    if successor:
+        member_for_run(conn, dict(latest, project_path=run['project_path']))
+        if any(latest[key] != run[key] for key in ('worktree', 'project_id', 'space', 'hc_session')):
+            raise ValueError('Successor scope does not match its predecessor')
+        if successor['terminal_intent_at'] or successor['ack_at']:
+            return execute_resume(conn, fd, args, run, latest, successor, project, chef, member)
+    else:
+        verify_legacy_siblings(conn, run)
+    config_path = Path(args.config).resolve()
+    config = json.loads(config_path.read_text())
     name = terminal_name(run['title'])
     harness = run.get('harness') or 'codex'
     decision = RoutingDecision(args.profile or run['profile'], harness, 'escalation' if args.profile else 'resume',
@@ -124,8 +172,9 @@ def main():
             route = resolve_route(config, decision.profile, harness)
         else:
             route = CookRoute(run['profile'], harness, run['model'], run['reasoning_effort'])
+        route, decision = routed(args, route, decision)
         failure = 'handoff_unverified'
-        worktree, env, old_session = verify_handoff(conn, run, member)
+        worktree, old_session = verify_handoff(conn, run, member, predecessor, latest['id'] if successor else None)
         if args.profile == run['profile']:
             raise ValueError('The profile is unchanged; omit the escalation options to resume')
         origin_verified = verify_resume_origin(conn, run, worktree, required=bool(args.profile))
@@ -148,6 +197,9 @@ def main():
             session_id = old_session
         elif harness == 'claude':
             session_id = str(uuid4())
+        if successor:
+            session_id = latest['claude_session_id']
+        delivery = successor['delivery'] if successor else uuid4().hex
         failure = 'prompt_preparation'
         prompt_base = cook_instructions(config, config_path.parent, role, short=short)
         task = {'id': run['task_id'], 'title': run['title'], 'description': run['description'],
@@ -169,68 +221,66 @@ def main():
         if member:
             prompt += member_prompt(member, run['project_path'])
         failure = 'harness_preparation'
-        harness_cmd = route.command(prompt, claude_session_id=session_id, resume=native)
+        harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id, resume=native)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         decision.record(conn, run['task_id'], route, failure=failure)
-        conn.commit()
+        reject(conn, run['task_id'], failure)
         raise
-    ensure_runs(conn)
-    new_id = start_run(conn, run['task_id'], run['project_id'], run['space'], worktree,
-                       run['base'], run['hc_session'], name, route, session_id, role=role)
-    decision.record(conn, run['task_id'], route, run_id=new_id)
-    if short:
-        record_short_brief(conn, new_id, task_brief)
-    measured = record_inputs(conn, new_id, run['task_id'], config, route, role,
-                             prompt_base, harness_cmd[-1], 'native' if native else 'fresh')
-    conn.execute('UPDATE cook_runs SET resumed_from=? WHERE id=?', (run['id'], new_id))
-    if member:
-        conn.execute('UPDATE cook_runs SET member_id = ? WHERE id = ?', (member['id'], new_id))
-    conn.commit()
+    if not successor:
+        repository = project_identity(project)
+        admin = json.dumps(directory_identity(git_dir(worktree)))
+        tree = json.dumps(directory_identity(worktree))
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if current(conn, run['task_id'])['id'] != run['id']:
+                raise ValueError('A newer run was reserved concurrently; retry the same command')
+            new_id = start_run(conn, run['task_id'], run['project_id'], run['space'], worktree,
+                               run['base'], run['hc_session'], name, route, session_id, role=role)
+            decision.record(conn, run['task_id'], route, run_id=new_id)
+            if short:
+                record_short_brief(conn, new_id, task_brief)
+            record_inputs(conn, new_id, run['task_id'], config, route, role,
+                          prompt_base, harness_cmd[-1], 'native' if native else 'fresh')
+            conn.execute('UPDATE cook_runs SET resumed_from=? WHERE id=?', (run['id'], new_id))
+            if member:
+                conn.execute('UPDATE cook_runs SET member_id=? WHERE id=?', (member['id'], new_id))
+            reserve(conn, new_id, delivery, name, repository, harness_cmd,
+                    predecessor['generation'] + 1 if predecessor else len(ancestor_ids(conn, run)) + 1, args.route_note, chef)
+            update(conn, new_id, stage='git_ready', git_ready_at=time.time(), git_admin=admin, git_tree=tree)
+        latest = current(conn, run['task_id'])
+    return execute_resume(conn, fd, args, run, latest, lookup(conn, latest['id']), project, chef, member,
+                          harness_cmd, retry=successor is not None, native=native)
 
-    def record(state, terminal=None, detail=None, first_message=None):
-        conn.execute('UPDATE cook_runs SET launch_state = ?, terminal = ?, detail = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', (state, terminal, detail, new_id))
-        if measured and terminal:
-            record_acknowledgment(conn, new_id, first_message)
-        conn.commit()
 
-    cmd = ['hc', 'run', '--bg', '--no-notify', '--name', name, '--cwd', str(worktree), '--parent', chef,
-           '--label', 'herdr.space=' + run['space'], '--label', 'ltc.registry=' + run['token'],
-           '--label', 'ltc.run=' + str(new_id), '--label', 'ltc.task=' + str(run['task_id']),
-           '--label', 'ltc.project=' + str(run['project_id'])]
-    if session_id:
-        cmd += ['--label', 'ltc.claude.session=' + session_id]
-    if member:
-        cmd += ['--label', 'ltc.member=' + str(member['id'])]
-    cmd += ['--', *harness_cmd]
-    if measured:
-        record_dispatch(conn, new_id)
-    try:
-        launch = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
-    except (OSError, subprocess.CalledProcessError) as error:
-        state = 'failed' if isinstance(error, FileNotFoundError) else 'unknown'
-        record(state, detail=str(error))
-        print(json.dumps({'error': 'launch_failed', 'run_id': new_id, 'worktree': str(worktree), 'detail': str(error), 'stderr': getattr(error, 'stderr', None)}), file=sys.stderr)
-        return 1
-    try:
-        herdr = json.loads(launch.stdout)
-        if not isinstance(herdr, dict) or not isinstance(herdr.get('address'), str) or not herdr['address']:
-            raise ValueError('Launch response has no terminal address')
-    except (ValueError, TypeError) as error:
-        record('unknown', detail=str(error))
-        print(json.dumps({'error': 'launch_response_unknown', 'run_id': new_id, 'worktree': str(worktree), 'response': launch.stdout}), file=sys.stderr)
-        return 1
-    first = herdr.get('first_message')
-    state = 'delivery_failed' if isinstance(first, dict) and first.get('sent') is False else 'started'
-    try:
-        record(state, herdr['address'], json.dumps(first) if first is not None else None, first)
-    except sqlite3.Error as error:
-        print(json.dumps({'error': 'registry_update_failed', 'run_id': new_id, 'worktree': str(worktree), 'herdr': herdr, 'detail': str(error)}), file=sys.stderr)
-        return 1
-    recovery = {'conversation': 'native_requested' if native else 'fresh', 'claude_session_id': session_id}
+def ancestor_ids(conn, run):
+    # UNION deduplicates even a malformed historical cycle.
+    return {row[0] for row in conn.execute('''WITH RECURSIVE lineage(id) AS (
+        SELECT ? UNION SELECT r.resumed_from FROM cook_runs r JOIN lineage ON r.id=lineage.id
+        WHERE r.resumed_from IS NOT NULL AND r.task_id=?
+    ) SELECT id FROM lineage''', (run['id'], run['task_id']))}
+
+
+def verify_legacy_siblings(conn, run):
+    lineage = ancestor_ids(conn, run)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='closed_runs'").fetchone():
+        lineage.update(row[0] for row in conn.execute('''SELECT c.run_id FROM closed_runs c
+            JOIN cook_runs r ON r.id=c.run_id WHERE r.task_id=?''', (run['task_id'],)))
+    if any(row[0] not in lineage for row in conn.execute('SELECT id FROM cook_runs WHERE task_id=?', (run['task_id'],))):
+        raise ValueError('Conflicting historical runs for this task; inspect their identities and retain the worktrees')
+
+
+def execute_resume(conn, fd, args, previous, run, launch, project, chef, member,
+                   command=None, *, retry=True, native=None):
+    result, code = Launch(conn, fd, run, launch, project, previous['token'], chef,
+                          measured_run(conn, run['id'])).execute(command, retry=retry, note=args.recovery_note)
+    if native is None:
+        native = bool(run['claude_session_id'] and run['claude_session_id'] == previous.get('claude_session_id'))
+    result.update(previous_run_id=previous['id'], member=member['name'] if member else None,
+                  conversation='native_requested' if native else 'fresh')
     if native:
-        recovery['readiness'] = 'Exact UUID requested. Inspect the Claude terminal to confirm recovery. Use --fresh only intentionally.'
-    print(json.dumps({**recovery, 'run_id': new_id, 'previous_run_id': run['id'], 'member': member['name'] if member else None, 'role': role, **asdict(route), 'worktree': str(worktree), 'herdr': herdr}))
-    return 0
+        result['readiness'] = 'Exact UUID requested. Inspect the Claude terminal to confirm recovery.'
+    print(json.dumps(result), file=sys.stderr if code else sys.stdout)
+    return code
 
 
 if __name__ == '__main__':
