@@ -15,7 +15,7 @@ import time
 from ltc_launch import task_lock
 from ltc_login import service_job
 from ltc_services import (
-    ERRORS, Manager, branch_spec, configure_branch, initialize, locked, preview_spec,
+    ERRORS, Manager, board_spec, branch_spec, configure_branch, initialize, locked, preview_spec,
     private_runtime, profile, queue, reap_snapshots, registry, selected_member, service_db, status_rows,
 )
 
@@ -35,6 +35,9 @@ def parser():
         registration.add_argument('--retry', action='store_true', help='Reset the retry budget for this request')
     preview.add_argument('task', type=int)
     preview.add_argument('run', type=int)
+    board = sub.add_parser('board', help='Queue a read-only Tailnet board for this registry')
+    board.add_argument('--profile', type=Path, required=True)
+    board.add_argument('--retry', action='store_true', help='Reset the retry budget for this request')
     deploy.add_argument('branch')
     deploy.add_argument('revision')
     deploy.add_argument('--member')
@@ -96,6 +99,7 @@ def main():
         launch_agent(db, args.tailscale or shutil.which('tailscale'))
         return
 
+    board = board_spec(db, args.profile) if command == 'board' else None
     os.umask(0o077)
     if command == 'configure-branch':
         with closing(registry(db, readonly=True)) as source:
@@ -114,6 +118,9 @@ def main():
                 if not updated.rowcount and not store.execute('SELECT 1 FROM services WHERE key=?', (args.key,)).fetchone():
                     raise ValueError('Unknown service key')
             print(json.dumps({'key': args.key, 'requested': 'stop'}))
+        elif command == 'board':
+            queue(store, 'board', board, retry=args.retry)
+            print(json.dumps({'key': 'board', 'requested': 'queue'}))
         else:
             if command == 'preview':
                 with task_lock(db, args.task) as fd:
