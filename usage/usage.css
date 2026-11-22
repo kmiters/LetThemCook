@@ -70,6 +70,14 @@ td summary { color:var(--ink); font-size:inherit; overflow-wrap:anywhere }
 .notes { margin-top:32px }
 .notes p { max-width:84ch; margin-top:8px }
 .notes a { color:inherit; text-underline-offset:.15em }
+.usage-projects { margin-block:28px 0; border-top:1px solid var(--rule); padding-top:14px }
+.usage-projects p,.usage-projects ul { color:var(--muted); font-size:.8rem }
+.usage-projects p + p { margin-top:4px }
+.usage-projects table { margin-top:12px }
+.usage-projects tbody th { background:transparent; color:var(--ink); overflow-wrap:anywhere }
+.usage-projects th small { display:block; margin-top:3px }
+.usage-projects td { white-space:normal; overflow-wrap:anywhere }
+.usage-projects details { margin-top:8px }
 @media(max-width:620px) {
   main { padding-top:18px }
   .page-head { display:block }

@@ -69,6 +69,7 @@ check(await page.eval(() => {
     const [volume, coverage] = row.cells[1].textContent.split(' · ')
     const [price, partial, duplicate] = row.cells[2].textContent.split(' · ')
     const matchesVolume = volume === 'Niepełne dane' ? total.includes('brak ustalonej sumy') :
+      volume === 'Brak obserwacji' ? total.includes('Brak zaobserwowanych liczników') :
       total.startsWith(volume + ' tokenów · ' + price)
     return row.cells[0].scope === 'row' && row.cells[0].textContent === day.value && matchesVolume &&
       (!coverage || total.includes(coverage)) && (!partial || total.includes(partial)) && !duplicate

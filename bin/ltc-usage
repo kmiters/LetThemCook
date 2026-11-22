@@ -102,14 +102,19 @@ def listener(port, identity):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=30169, help='Stable loopback port (default 30169)')
+    parser.add_argument('--port', type=int, default=os.environ.get('LTC_USAGE_PORT', '30169'),
+                        help='Stable loopback port (default 30169)')
     parser.add_argument('--serve', action='store_true', help='Keep the listener in the foreground')
+    parser.add_argument('--attribution-db', type=Path, default=os.environ.get('LTC_USAGE_DB') or
+                        ASSETS.parent / '.letthemcook/registry.sqlite3',
+                        help='Read verified project attribution from this registry')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('port must be between 1 and 65535')
     roots = source_roots()
     paths = [Path(__file__).resolve(), *(p.resolve() for group in roots.values() for p in group)]
-    identity = sha256(os.fsencode(os.pathsep.join(map(str, paths)))).hexdigest()
+    registry = args.attribution_db.expanduser().resolve()
+    identity = sha256(os.fsencode(os.pathsep.join(map(str, [*paths, registry])))).hexdigest()
     url = f'http://127.0.0.1:{args.port}/'
     if args.serve:
         with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
@@ -118,14 +123,15 @@ def main():
             except (OSError, ValueError) as error:
                 print(f'Usage pilot unavailable, using classic: {error}', file=sys.stderr)
                 server.panel = None
-            server.index = UsageIndex(roots)
+            server.index = UsageIndex(roots, attribution_db=registry)
             server.identity = identity
             print(url, flush=True)
             server.serve_forever()
         return
     pid = listener(args.port, identity)
     if not pid:
-        child = subprocess.Popen([sys.executable, str(paths[0]), '--serve', '--port', str(args.port)],
+        child = subprocess.Popen([sys.executable, str(paths[0]), '--serve', '--port', str(args.port),
+                                  '--attribution-db', str(registry)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
         for _ in range(80):

@@ -11,6 +11,8 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
+from usage_fixture import serve_usage
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bin'))
 from ltc_board import BoardServer, database_key
@@ -178,13 +180,14 @@ class WhatsupTest(unittest.TestCase):
         self.env['SUMMARY_INPUT'] = str(prompt_file)
         before = self.db.read_bytes()
 
+        usage = serve_usage(self, self.env, self.root, self.db)
         markdown = self.run_helper('--summarize', 'codex').stdout
         self.assertIn('Showing verified status without model synthesis', markdown)
         self.assertIn(f'[Preview (unverified)](<{origin}/redirect>)', markdown)
         self.assertIn(f'[Preview (unavailable)](<{dead}>)', markdown)
         self.assertIn(f'[Task card]({board}/tasks/1)', markdown)
         self.assertIn(f'[Project kanban]({board})', markdown)
-        self.assertIn('[Token usage](', markdown)
+        self.assertIn(f'[Token usage]({usage})', markdown)
         self.assertEqual(requests, ['/redirect'])
         for value in ('other-project', 'invalid-scheme', 'terminal.invalid'):
             self.assertNotIn('/' + value, markdown)
