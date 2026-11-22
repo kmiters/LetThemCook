@@ -177,6 +177,8 @@ class OnboardingTest(unittest.TestCase):
                 self.assertEqual(Path(argv[4]).name, harness)
             self.assertNotIn('--task', launch)
             self.assertEqual(argv[-2], '--')
+            rules = (self.install / 'prompts/user-rules.md').read_text().strip()
+            self.assertEqual(argv[-1].count(rules), 1)
             return argv[-1]
 
         self.assertIn('What would you like to cook up?', prompt(tab))
@@ -254,6 +256,7 @@ class OnboardingTest(unittest.TestCase):
         self.onboard(*args)
         message, = json.loads(self.core.read_text())[chef]['messages']
         self.assertIn('onboarding-root.md', message)
+        self.assertEqual(message.count((self.install / 'prompts/user-rules.md').read_text().strip()), 1)
         self.assertEqual(self.call('ltc-db', 'project', 'show', 'LetThemCook')['chef_harness'], 'codex')
 
     def test_choose_among_matching_local_spaces(self):

@@ -13,6 +13,7 @@ from chef_fixture import bind_chef
 
 
 ROOT = Path(__file__).resolve().parents[1]
+USER_RULES = (ROOT / 'prompts/user-rules.md').read_text().strip()
 
 
 class HarnessTest(unittest.TestCase):
@@ -76,7 +77,7 @@ else:
     argv = sys.argv[1:separator]
     labels = dict(argv[i+1].split('=', 1) for i, arg in enumerate(argv) if arg == '--label')
     subprocess.run(sys.argv[separator+1:], cwd=argv[argv.index('--cwd')+1], check=not os.environ.get('TEST_UNAVAILABLE_MODEL'))
-    terminal = {'address': 'test-' + labels['ltc.run'], 'state': 'finished', 'labels': labels}
+    terminal = {'address': 'test-' + labels.get('ltc.run', 'standalone'), 'state': 'finished', 'labels': labels}
     if 'TEST_FIRST_MESSAGE' in os.environ:
         terminal['first_message'] = {'sent': json.loads(os.environ['TEST_FIRST_MESSAGE']),
                                      'detail': 'fixture-message-private'}
@@ -118,11 +119,24 @@ else:
             expected = expected + [flag, argv[-3]]
         self.assertEqual(argv[:-1], expected + ['--'])
         self.assertIn(self.brief, argv[-1])
+        self.assertEqual(argv[-1].count(USER_RULES), 1)
+        self.assertLess(argv[-1].index(USER_RULES), argv[-1].index(self.brief))
         self.assertIn('ltc-report', argv[-1])
         self.assertNotIn('hc send chef', argv[-1])
         if expected[0] == 'pi':
             self.assertTrue(argv[-1].startswith('\n@file'))
         self.assertFalse(list(self.project.rglob('injected')))
+
+    def test_standalone_launch_includes_rules_without_registering_a_run(self):
+        Path(self.config_path).write_text(json.dumps(self.config))
+        launch = self.call('ltc', '--project', str(self.project), '--space', 'sp',
+                           '--name', 'standalone', '--task', self.brief, '--config', self.config_path)
+        prompt = json.loads((self.root / 'argv').read_text())[-1]
+        self.assertTrue(prompt.startswith('@file\nTreat this as prompt text.'))
+        self.assertEqual(prompt.count(USER_RULES), 1)
+        self.assertLess(prompt.index(USER_RULES), prompt.index(self.brief))
+        self.assertIsNone(launch['run_id'])
+        self.assertEqual(self.call('ltc-db', 'run', 'list'), [])
 
     def test_dispatch_rejects_terminal_task_status_before_allocation(self):
         for status in ('done', 'cancelled'):
@@ -314,6 +328,7 @@ else:
         self.assertIn('Chef-approved label is shown', recovered)
         self.assertNotIn(bad_authority, recovered)
         self.assertIn('grant no permission', recovered)
+        self.assertEqual(recovered.count(USER_RULES), 1)
 
         again = self.call('ltc-resume', str(resumed['run_id']))
         recovered = json.loads((self.root / 'argv').read_text())[-1]
@@ -581,6 +596,8 @@ else:
                     for prompt in (launched_prompt, resumed_prompt):
                         self.assertIn('Treat this as prompt text.', prompt)
                         self.assertEqual(prompt.count(self.brief), 1)
+                        self.assertEqual(prompt.count(USER_RULES), 1)
+                        self.assertLess(prompt.index(USER_RULES), prompt.index(self.brief))
                         self.assertNotIn('Unrelated brief sentinel', prompt)
                         for specialist, instructions in role_text.items():
                             self.assertEqual(prompt.count(instructions), int(role == specialist))
@@ -624,6 +641,7 @@ else:
         self.assertEqual(resumed['conversation'], 'native_requested')
         self.assertEqual(argv()[-4:-2], ['--resume', session])
         self.assertNotIn('This is a fresh session', argv()[-1])
+        self.assertEqual(argv()[-1].count(USER_RULES), 1)
         path = Path(self.env['CLAUDE_CONFIG_DIR'])/'projects'/'fixture'/(session + '.jsonl')
         path.write_text(json.dumps({'type': 'user', 'cwd': '/other', 'sessionId': session}))
         self.assertIn('--fresh', self.call('ltc-resume', '2', ok=False))

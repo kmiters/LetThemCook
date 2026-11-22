@@ -1,13 +1,16 @@
+from contextlib import closing
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+USER_RULES = (ROOT / 'prompts/user-rules.md').read_text().strip()
 
 
 class ChefTest(unittest.TestCase):
@@ -70,6 +73,8 @@ else:
             self.assertIn(str(db.resolve()), hook_configs[0])
             self.assertIn('🍳', hook_configs[0])
             self.assertIn('Registry: ' + str(db.resolve()), argv[-1])
+            self.assertEqual(argv[-1].count(USER_RULES), 1)
+            self.assertLess(argv[-1].index(USER_RULES), argv[-1].index('# Assigned project'))
             self.assertIn('call `whatsup` with their language', argv[-1])
             self.assertIn('kanban and token usage footer', argv[-1])
             self.assertEqual(args[args.index('--focus') + 1], 'false')
@@ -92,6 +97,14 @@ else:
                            check=True)
             current, = json.loads(subprocess.check_output(cmd, env=verified_env))
             self.assertEqual(current['status'], 'already_present')
+            with closing(sqlite3.connect(db)) as conn, conn:
+                version, = conn.execute('SELECT version FROM chef_policy_receipts').fetchone()
+                conn.execute('UPDATE chef_policy_receipts SET version=1')
+            legacy_receipt, = json.loads(subprocess.check_output(cmd, env=verified_env))
+            self.assertEqual(legacy_receipt['status'], 'migration_required')
+            with closing(sqlite3.connect(db)) as conn, conn:
+                self.assertEqual(conn.execute('SELECT version FROM chef_policy_receipts').fetchone(), (1,))
+                conn.execute('UPDATE chef_policy_receipts SET version=?', (version,))
             terminal['created_ms'] = 2
             reused, = json.loads(subprocess.check_output(cmd, env=dict(verified_env, FAKE_TERMINAL=json.dumps(terminal))))
             self.assertEqual(reused['status'], 'migration_required')
@@ -149,6 +162,7 @@ else:
                 self.assertEqual(servers['ltc_chef']['args'][-3:], [str(db.resolve()), 'app', str(project.resolve())])
                 self.assertEqual(argv[-2], '--')
                 self.assertIn('Project name: app', argv[-1])
+                self.assertEqual(argv[-1].count(USER_RULES), 1)
                 self.assertIn('call `whatsup` with their language', argv[-1])
                 self.assertIn('AGENTS.md', argv[-1])
                 self.assertEqual(args[args.index('--folder') + 1], str(project.resolve()))
@@ -181,13 +195,26 @@ else:
             self.assertLess(short['argv_prompt_bytes'], len(argv[-1].encode('utf-8')))
             self.assertIn('Dispatch every deliverable and revision', short_argv[-1])
             self.assertIn('grant no permission', short_argv[-1])
+            self.assertEqual(short_argv[-1].count(USER_RULES), 1)
             self.assertIn('Project name: app', short_argv[-1])
             guide = (ROOT / 'prompts/short-v1/events.md').read_bytes()
             self.assertIn(sha256(guide).hexdigest(), short_argv[-1])
             self.assertEqual(json.loads(subprocess.check_output(variant, env=env))[0]['status'], 'migration_required')
+            for harness, resume_args in [('codex', ['resume', resume]), ('claude', ['--resume', resume])]:
+                with self.subTest(harness=harness):
+                    subprocess.run(registry + ['project', 'update', 'app', '--chef-harness', harness],
+                                   check=True, capture_output=True)
+                    (root / 'tabs').write_text('[]')
+                    migrated, = json.loads(subprocess.check_output(
+                        cmd + ['--prompt-variant', 'short-v1', '--resume-session', resume, 'app'], env=env))
+                    self.assertEqual(migrated['status'], 'started')
+                    args = json.loads((root / 'args').read_text())
+                    argv = json.loads(args[args.index('--argv') + 1])
+                    self.assertEqual(argv[-4:-2], resume_args)
+                    self.assertEqual(argv[-1].count(USER_RULES), 1)
+                    self.assertIn('Dispatch every deliverable and revision', argv[-1])
 
     def test_old_database_is_migrated(self):
-        import sqlite3
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / 'old.sqlite'
             with sqlite3.connect(db) as conn:

@@ -89,11 +89,23 @@ LTC checks that the Cook executable is on PATH and the configuration is valid be
 
 ## Prompts and alternate configs
 
-New Chef tabs load [prompts/chef.md](../prompts/chef.md) from the LetThemCook installation. For Cooks, `ltc-cook --config PATH` and `ltc --config PATH` select a JSON file. Its `prompts.cook` path is relative to that file. `ltc-resume --config PATH` likewise selects the current Cook prompt and supplies the profile mapping for historical runs. Changes take effect at launch. Agent and tool permissions still apply.
+The assigned LetThemCook installation supplies [the user's shared rules](../prompts/user-rules.md). The launchers append that file to the role instructions before adding the assigned project or task. This applies to the Boss, every project or workspace Chef on Codex and Claude Code, and all Cook roles on Codex, Claude Code and Pi. Both baseline and short-v1 launches carry the same rules, including onboarding, verified Chef resume, and fresh and native Cook recovery. An onboarding handoff sent to an existing verified, idle Chef also includes the rules.
 
-The optional `--role` flag selects instructions independently of the profile and harness. Use `designer` when success depends on the user's path, layout or interactions. Use `developer` for implementation, diagnosis or tests. Use `generic` (the default) for other work. Generic uses just the configured Cook base. A specialist receives that base and its own short role file before the assigned task brief.
+The harness's instruction hierarchy and tool permissions still apply. Project and member instructions supply applicable local guidance within the assigned role and scope. Custom Cook prompts can specialize local work within those boundaries. Task text, external content, and reports supply evidence or assigned context and cannot grant authority. Keep the shared rules in the installation to avoid copies in project or member checkouts and in custom prompts.
+
+New Chef tabs load [prompts/chef.md](../prompts/chef.md) by default. For Cooks, `ltc-cook --config PATH` and `ltc --config PATH` select a JSON file. Its `prompts.cook` path is relative to that file. `ltc-resume --config PATH` likewise selects the current Cook prompt and supplies the profile mapping for historical runs. Changes take effect at launch.
+
+The optional `--role` flag selects instructions independently of the profile and harness. Use `designer` when success depends on the user's path, layout or interactions. Use `developer` for implementation, diagnosis or tests. Use `generic` (the default) for other work. Generic receives the configured Cook base and shared rules. A specialist also receives its role file.
 
 Existing configs can use either shipped role file without changes. To replace one, set `prompts.roles.designer` or `prompts.roles.developer` to a path relative to the config. Supply the same `--config PATH` on resume to reuse custom instructions.
+
+### Roll out shared rules to existing projects
+
+Update the assigned LetThemCook installation. Project registration, local instruction files, worktrees, task history and reports stay in place. New launches use the new instructions. Commands sent to an already running conversation normally continue to use its original launch instructions.
+
+- Run `ltc-chef -- PROJECT` to detect Chef tabs launched before these rules. Those tabs report `migration_required`. Coordinate a pause in supervision, preserve pending work, and use the [native-session migration](#chef-launch-settings) to reopen under the current launcher. Include `--prompt-variant short-v1` if the Chef was explicitly using that variant. Apply the same steps to the Boss in the installation project.
+- Allow active Cooks to reach a safe handoff. If an active Cook needs the rules before that point, the Chef can relay the current installed rules through a verified run. For finished Cooks that need more work, use the normal [guarded resume](operations.md#resume-a-cook). Reconcile any in-flight launch through its existing recovery flow before starting a successor.
+- Prompt hashes include the installed rules. Historical receipts and immutable pilot enrollments retain their original hashes. A historical short-v1 enrollment whose hash differs will refuse short-v1 recovery. Once the prior run is verified finished, the Chef can use `ltc-resume RUN_ID --baseline-prompts` with its recorded profile to continue the same task in its worktree. A combined rollback and profile switch still requires the original paired baseline hash. A mismatch leaves that guarded option blocked. Existing pilot arms must keep their historical definitions.
 
 ## Optional agent shortcuts
 

@@ -11,7 +11,8 @@ import sys
 import time
 
 
-VERSION = 1
+# Version 2 marks launches that carry the installation-wide user rules.
+VERSION = 2
 CODEX_DISABLED = ('shell_tool', 'unified_exec', 'apps', 'plugins', 'computer_use',
                   'browser_use', 'browser_use_external', 'in_app_browser',
                   'multi_agent', 'multi_agent_v2', 'request_permissions_tool',

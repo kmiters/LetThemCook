@@ -15,7 +15,7 @@ import time
 sys.dont_write_bytecode = True
 from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 from ltc_harness import toml_value
-from ltc_prompt import short_instructions
+from ltc_prompt import chef_instructions
 from ltc_usage_provenance import codex_options, enabled as usage_provenance_enabled, hook_groups
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -152,8 +152,7 @@ def main():
                 if args.resume_session:
                     failed = True
             else:
-                prompt = (short_instructions('chef') if args.prompt_variant == 'short-v1'
-                          else (ROOT / 'prompts' / 'chef.md').read_text())
+                prompt = chef_instructions(short=args.prompt_variant == 'short-v1')
                 if args.prompt_variant:
                     instructions_sha256 = sha256(prompt.encode('utf-8')).hexdigest()
                 prompt += ('\n\n# Assigned project\nProject name: ' + project['name'] + '\nCheckout: ' + str(path)
