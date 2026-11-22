@@ -12,7 +12,8 @@ ORIGIN_MARKER = 'ltc-worktree-origin'
 
 
 def git(directory, *args, check=True):
-    return subprocess.run(['git', '--no-optional-locks', '-C', str(directory), *args],
+    return subprocess.run(['git', '--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false',
+                           '-C', str(directory), *args],
                           capture_output=True, check=check, timeout=30)
 
 
@@ -100,8 +101,9 @@ def record_creation(conn, run_id, worktree, *, operation=None, admin=None):
 
 def verify_retention(worktree, origin, latest_run_at, now_ns):
     admin = git_dir(worktree)
+    marker_path = admin / ORIGIN_MARKER
     try:
-        marker = (admin / ORIGIN_MARKER).read_text() if origin else None
+        marker = marker_path.read_text() if origin and stat.S_ISREG(marker_path.lstat().st_mode) else None
     except FileNotFoundError:
         marker = None
     if (not origin or marker != origin['token'] or not isinstance(origin['created_at'], int)
@@ -126,7 +128,7 @@ def verify_retention(worktree, origin, latest_run_at, now_ns):
     return admin
 
 
-def inspect(project_path, worktree_path, base):
+def inspect(project_path, worktree_path, base, *, target=None):
     project = Path(project_path).resolve(strict=True)
     recorded = Path(worktree_path)
     worktree = recorded.resolve(strict=True)
@@ -140,6 +142,32 @@ def inspect(project_path, worktree_path, base):
     top = os.fsdecode(git(worktree, 'rev-parse', '--show-toplevel').stdout).strip()
     if Path(top).resolve() != worktree:
         raise ValueError('Worktree is not its own Git root')
+    if target is not None:
+        branch = target.removeprefix('refs/heads/')
+    else:
+        branch = default_branch(project)
+    ref = 'refs/heads/' + branch
+    head = os.fsdecode(git(worktree, 'rev-parse', '--verify', 'HEAD^{commit}').stdout).strip()
+    main_head = os.fsdecode(git(project, 'rev-parse', '--verify', ref + '^{commit}').stdout).strip()
+    base = os.fsdecode(git(project, 'rev-parse', '--verify', '--end-of-options', base + '^{commit}').stdout).strip()
+    dirty = git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching').stdout
+    paths = [os.fsdecode(x) for x in dirty.split(b'\0') if x]
+    ancestry = git(project, 'merge-base', '--is-ancestor', head, main_head, check=False)
+    if ancestry.returncode not in (0, 1):
+        raise ValueError('Could not verify commit ancestry')
+    base_ancestry = git(project, 'merge-base', '--is-ancestor', base, head, check=False)
+    if base_ancestry.returncode not in (0, 1):
+        raise ValueError('Could not verify worktree base')
+    same = changed_paths_match(project, base, head, main_head)
+    return {'project': str(project), 'worktree': str(worktree), 'branch': branch,
+            'main_commit': main_head, 'worktree_commit': head, 'base_commit': base,
+            'dirty': bool(dirty), 'dirty_entries': paths[:30], 'dirty_entries_truncated': len(paths) > 30,
+            'commit_on_main': ancestry.returncode == 0, 'base_in_history': base_ancestry.returncode == 0,
+            'changed_paths_match_main': same,
+            'safe_to_remove': not dirty and ancestry.returncode == 0 and base_ancestry.returncode == 0 and same}
+
+
+def default_branch(project):
     remote = git(project, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD', check=False)
     if remote.returncode == 0:
         remote_name = os.fsdecode(remote.stdout).strip()
@@ -153,38 +181,115 @@ def inspect(project_path, worktree_path, base):
         if len(candidates) != 1:
             raise ValueError('Cannot determine main branch unambiguously (origin/HEAD or exactly one of main/master required)')
         branch = candidates[0]
-    ref = 'refs/heads/' + branch
-    head = os.fsdecode(git(worktree, 'rev-parse', '--verify', 'HEAD^{commit}').stdout).strip()
-    main_head = os.fsdecode(git(project, 'rev-parse', '--verify', ref + '^{commit}').stdout).strip()
-    base = os.fsdecode(git(project, 'rev-parse', '--verify', '--end-of-options', base + '^{commit}').stdout).strip()
-    dirty = git(worktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching').stdout
-    entries = dirty.split(b'\0')
-    paths = [os.fsdecode(x) for x in entries if x]
-    ancestry = git(project, 'merge-base', '--is-ancestor', head, main_head, check=False)
-    if ancestry.returncode not in (0, 1):
-        raise ValueError('Could not verify commit ancestry')
-    base_ancestry = git(project, 'merge-base', '--is-ancestor', base, head, check=False)
-    if base_ancestry.returncode not in (0, 1):
-        raise ValueError('Could not verify worktree base')
+    return branch
+
+
+def changed_paths_match(project, base, head, target):
     changed = git(project, 'diff', '--no-renames', '--name-only', '-z', base, head, '--').stdout.split(b'\0')
-    changed = [x for x in changed if x]
     # Compare all changed paths against the target tree; avoids treating reverted
     # commits as landed. A later unrelated change to the same file blocks cleanup.
-    same = True
-    for raw in changed:
-        path = os.fsdecode(raw)
-        result = git(project, '--literal-pathspecs', 'diff', '--quiet', head, main_head, '--', path, check=False)
+    for raw in filter(None, changed):
+        result = git(project, '--literal-pathspecs', 'diff', '--quiet', head, target, '--', os.fsdecode(raw), check=False)
         if result.returncode not in (0, 1):
-            raise ValueError('Could not compare changes with the main branch')
+            raise ValueError('Could not compare changes with the target branch')
         if result.returncode == 1:
-            same = False
-            break
-    return {'project': str(project), 'worktree': str(worktree), 'branch': branch,
-            'main_commit': main_head, 'worktree_commit': head, 'base_commit': base,
-            'dirty': bool(dirty), 'dirty_entries': paths[:30], 'dirty_entries_truncated': len(paths) > 30,
-            'commit_on_main': ancestry.returncode == 0, 'base_in_history': base_ancestry.returncode == 0,
-            'changed_paths_match_main': same,
-            'safe_to_remove': not dirty and ancestry.returncode == 0 and base_ancestry.returncode == 0 and same}
+            return False
+    return True
+
+
+def verify_managed_tree(project, worktree, evidence):
+    """Check the linked checkout, its Git backlink, and the creation marker."""
+    worktree, admin = Path(worktree), Path(evidence['admin'][0])
+    common = Path(os.fsdecode(git(project, 'rev-parse', '--path-format=absolute',
+                                  '--git-common-dir').stdout).rstrip('\n'))
+    dotgit = worktree / '.git'
+    backlink = admin / 'gitdir'
+    marker = admin / ORIGIN_MARKER
+    common_pointer = admin / 'commondir'
+    if (worktree.resolve(strict=True) != worktree or admin.resolve(strict=True) != admin
+            or admin.parent != common / 'worktrees'
+            or directory_identity(worktree) != evidence['worktree']
+            or directory_identity(admin) != evidence['admin']
+            or worktree not in registered_worktrees(project)
+            or not all(is_owned_file(path) for path in (dotgit, backlink, marker, common_pointer))
+            or not dotgit.read_bytes().startswith(b'gitdir: ')
+            or (worktree / os.fsdecode(dotgit.read_bytes()[8:].rstrip(b'\n'))).resolve() != admin
+            or (admin / os.fsdecode(backlink.read_bytes().rstrip(b'\n'))).resolve() != dotgit
+            or (admin / os.fsdecode(common_pointer.read_bytes().rstrip(b'\n'))).resolve() != common
+            or marker.read_text() != evidence['origin'] or git_dir(worktree) != admin):
+        raise ValueError('Managed worktree or Git administrative identity changed')
+
+
+def is_owned_file(path):
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+
+
+def verify_removable_history(project, worktree, admin, target):
+    """Retain extra Git state and revisions reachable only from the checkout."""
+    if git(worktree, 'symbolic-ref', '--quiet', 'HEAD', check=False).returncode != 1:
+        raise ValueError('Managed cleanup requires a detached Cook HEAD')
+    allowed = {'HEAD', 'ORIG_HEAD', 'gitdir', 'commondir', 'index', ORIGIN_MARKER, 'logs', 'refs', 'COMMIT_EDITMSG'}
+    for path in Path(admin).iterdir():
+        if path.name not in allowed:
+            raise ValueError(f'Unexpected Git worktree state: {path.name}')
+        if path.name == 'logs':
+            if not stat.S_ISDIR(path.lstat().st_mode) or any(
+                    p.name != 'HEAD' or not is_owned_file(p) for p in path.iterdir()):
+                raise ValueError('Unexpected Git worktree logs')
+        elif path.name == 'refs':
+            if not stat.S_ISDIR(path.lstat().st_mode) or any(path.iterdir()):
+                raise ValueError('Unexpected Git worktree refs')
+        elif not is_owned_file(path):
+            raise ValueError(f'Unexpected Git worktree file type: {path.name}')
+        elif path.name == 'COMMIT_EDITMSG' and path.read_bytes().strip() != git(
+                worktree, 'show', '--no-notes', '-s', '--format=%B', 'HEAD').stdout.strip():
+            raise ValueError('Cook has a commit message draft outside the approved revision')
+    index = git(worktree, 'ls-files', '-v', '-z').stdout.split(b'\0')
+    if any(entry and not entry.startswith(b'H ') for entry in index):
+        raise ValueError('Cook index contains hidden, sparse or unresolved entries')
+    revisions = set()
+    log = Path(admin) / 'logs' / 'HEAD'
+    if log.is_file():
+        for line in log.read_bytes().splitlines():
+            hashes = line.split(b' ', 2)[:2]
+            if len(hashes) != 2:
+                raise ValueError('Cannot verify Cook HEAD reflog')
+            revisions.update(raw.decode('ascii', errors='replace') for raw in hashes if raw.strip(b'0'))
+    if (Path(admin) / 'ORIG_HEAD').is_file():
+        revisions.add((Path(admin) / 'ORIG_HEAD').read_text().strip())
+    for revision in revisions:
+        if (len(revision) != len(target) or any(char not in '0123456789abcdef' for char in revision)
+                or git(project, 'merge-base', '--is-ancestor', revision, target, check=False).returncode != 0):
+            raise ValueError('Cook Git history has a revision outside the approved target')
+
+
+def verify_tracked_files(worktree):
+    """Git status omits empty directories and cannot vouch for file ownership."""
+    root = Path(worktree)
+    device = root.stat().st_dev
+    expected = {root / '.git': stat.S_IFREG}
+    for entry in filter(None, git(root, 'ls-files', '--stage', '-z').stdout.split(b'\0')):
+        metadata, name = entry.split(b'\t', 1)
+        mode = metadata.split(b' ', 1)[0]
+        if mode not in (b'100644', b'100755', b'120000'):
+            raise ValueError('Managed cleanup preserves checkouts with Git submodules or unknown modes')
+        path = root / os.fsdecode(name)
+        expected[path] = stat.S_IFLNK if mode == b'120000' else stat.S_IFREG
+        for parent in path.parents:
+            if parent == root:
+                break
+            expected[parent] = stat.S_IFDIR
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            info = path.lstat()
+            kind = stat.S_IFMT(info.st_mode)
+            if (expected.get(path) != kind or info.st_dev != device or info.st_uid != os.getuid()
+                    or (kind != stat.S_IFDIR and info.st_nlink != 1)):
+                raise ValueError(f'Cook checkout contains an unowned or unexpected entry: {path.relative_to(root)}')
+            if kind == stat.S_IFDIR:
+                pending.append(path)
 
 
 def verify_resume_origin(conn, run, worktree, *, required):

@@ -170,6 +170,54 @@ Keep the preview server separate, with a recorded owner and stop point. Use a fr
 
 Leave changes uncommitted until explicit acceptance unless the user explicitly authorizes an earlier commit. The Chef reviews the diff and checks before asking for acceptance. Once accepted, the Chef coordinates a final commit and local integration of the approved changes in the assigned repository. A Cook may do this only if the Chef relays acceptance and authorizes the exact task and action. Preserve unrelated work. If integration is blocked, report it and preserve the worktree. Pushes and PR creation or updates each need separate authorization.
 
+### Finalize an accepted managed Cook
+
+Use this path for launches with a verified creation receipt and an acknowledged delivery. The reviewed report identifies the selected run, the test results and the approved Git tree. For a staged result, the Cook supplies the tree ID from `git write-tree`. The tracked checkout must match that index. An already committed result uses its exact HEAD tree. The Chef records explicit user acceptance with an event reference and an exact local branch ref, normally `refs/heads/main`. Review the target with `check --target` and capture its tip before proceeding. Local changes in the target checkout require a decision before recording acceptance.
+
+```sh
+bin/ltc-cook-control check --target=refs/heads/main -- RUN_ID
+bin/ltc-cook-control authorize --report-id=REPORT_ID --approval=EVENT_REFERENCE \
+  --source-tree=APPROVED_TREE --target=refs/heads/main --target-before=BEFORE_COMMIT -- RUN_ID
+```
+
+The authorized Cook commits the approved staged tree directly on the reviewed HEAD and integrates that exact commit with ancestry preserved. For an already committed result, integrate that exact revision. If the approved version changes before confirmed integration, record a new reviewed report and explicit acceptance with `authorize --supersedes=OLD_REPORT_ID`. The registry retains the previous evidence. After integration, verify the branch, stop owned previews and browsers, finalize all owned Lavish reviews, drain their feedback and confirm the Cook has finished or is idle or done. Mark the task done and call finalization.
+
+```sh
+bin/ltc-cook-control finalize --source-commit=COOK_COMMIT --target-after=INTEGRATED_TIP -- RUN_ID
+bin/ltc-cook-control finalization-status RUN_ID
+```
+
+Finalization checks the accepted tree, exact source ancestry, the named branch and its changed paths. It records integration before starting Herdr operations, verifies terminal absence in the recorded session, then removes the checkout with unforced Git removal while holding Git's lock on the verified target ref. Finally it removes any sealed managed cache. It records dated outcomes for each phase and keeps the report, acceptance history and all run records. Unlanded HEAD history, unexpected Git administrative files, tracked changes, ignored or untracked entries, submodules and unsupported file types block removal. Keep other processes out of the Cook checkout during finalization.
+
+On interruption, repeat the same finalization using the same run and commit IDs. A branch advance can proceed if the branch still contains the recorded integration and the approved contents of its changed paths. A rewrite, content drift, ambiguous terminal, or partial Git removal requires inspection. A blocked result contains the completed phase timestamps and a reason. The Chef reports the task, Cook and exact reason and distinguishes integrated work from resources still awaiting removal. Finalization uses the launcher task lock, so a simultaneous operation on that task can return `busy`.
+
+#### Managed dependency cache
+
+Create a dedicated, per-task checkout cache outside the worktree. Its original run identifies the cache across resumptions. Run dependency commands only with the user's explicit approval for that task and scope. Use the same approval reference to retry the same command. A changed command requires its own approval.
+
+```sh
+bin/ltc-cook-control cache-create RUN_ID
+bin/ltc-cook-control cache-use --approval=DEPENDENCY_APPROVAL RUN_ID -- COMMAND ARGUMENTS
+bin/ltc-cook-control cache-seal --recipe='How to reconstruct these files from pinned inputs' RUN_ID
+```
+
+`cache-use` provides `LTC_MANAGED_CACHE` and holds the task lock while the command runs in the worktree. Configure the approved dependency command to place only reproducible cache files there, and keep all cache users within that foreground command. Seal only after those processes exit and after checking that the recipe can reproduce all entries. The seal records directory and file identities and file digests. Links, special files, foreign owners and filesystem boundaries are refused. After sealing, the command interface disallows further writes. Finalization will preserve files added or changed after sealing. A deletion retry accepts a matching subset only after a recorded cache removal intent. Existing dependency directories inside a checkout remain subject to the untracked and ignored file checks.
+
+### Chef MCP connection for managed finalization
+
+The CLI and fixture coverage are available in #101. Production MCP registration depends on the Chef tools from #99. Until that connection ships, the registry operator can use the guarded CLI after the Chef relays the user's acceptance. All callable tools below use the existing live Chef binding and project/run checks. Keep the configured registry and member checkout implicit, use fixed argv without a shell and reject extra fields. Require positive integer IDs and full lowercase Git object IDs. Forward the CLI's structured response only after validating its `run_id`, `task_id` and `worktree` against the registered run.
+
+| MCP tool | Fields | Fixed CLI route |
+| --- | --- | --- |
+| `check` | Required `run_id`, optional `target` | `ltc-cook-control check [--target=REF] -- RUN_ID` |
+| `cook_authorize` | Required `run_id`, `report_id`, `approval`, `source_tree`, `target`, `target_before`. Optional `supersedes` | `ltc-cook-control authorize` with the corresponding named flags and `-- RUN_ID` |
+| `cook_finalize` | Required `run_id`, `source_commit`, `target_after` | `ltc-cook-control finalize --source-commit=OID --target-after=OID -- RUN_ID` |
+| `cook_finalization_status` | Required `run_id` | `ltc-cook-control finalization-status -- RUN_ID` |
+
+Return verified `authorized`, `closing`, `completed` and `not_authorized` records as results. Preserve the verified JSON body for exit 1 with `blocked` or `busy`, using the broker's error response so the Chef can read the reason and phase evidence. Unexpected failure output is an error. Apply current Space and member checks to all four routes and exclude cache execution and permanent discard from this contract. After #99, register the production routes and exercise tools/list and tools/call with the normal bound Chef fixture. Check schema requirements, wrong project and Space, stale generation, structured refusal and successful retries. The #101 contract test registers the proposed routes in the fixture only and runs the existing project-bound executor through approval, integration and completion.
+
+### Legacy closure and retained worktrees
+
 Verify local main, record the outcome and mark the accepted task `done`. Close each verified Cook after acceptance.
 
 ```sh
