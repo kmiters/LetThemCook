@@ -1,11 +1,18 @@
 """Select and render one explicitly requested Cook report as inert HTML."""
 from datetime import datetime
+from hashlib import sha256
 from html import escape
+import json
 from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
 
 from ltc_registry import has_reports, review_url
 
 STYLESHEET = Path(__file__).resolve().parents[1] / 'reports' / 'cook-report.css'
+PANEL = STYLESHEET.parent / 'panel'
+SLOT = re.compile(r'\{\{(\w+)\}\}')
 
 
 def saved_report(conn, project, member, task, report_id):
@@ -28,42 +35,78 @@ def paragraphs(field, value):
                      for number, line in enumerate(value.split('\n'), 1))
 
 
-def render_report(row, project, member):
-    title = escape(row['title'])
-    context = escape(project) + (f' / {escape(member)}' if member else '')
-    date = row['created_at']
+def review_button(url):
+    if not review_url(url):
+        return ''
+    try:
+        if urlsplit(url).port == 0:
+            return ''
+    except ValueError:
+        return ''
+    return f'''<footer data-slot="card-footer"><a data-slot="button" data-variant="default"
+href="{escape(url)}" target="_blank" rel="noopener noreferrer">Open review <span aria-hidden="true">↗</span></a></footer>'''
+
+
+def report_fields(row, project, member):
+    record = dict(row)
+
+    def text(name):
+        value = record.get(name)
+        return '' if value is None else str(value)
+
+    date = text('created_at')
     try:
         published = datetime.strptime(date, '%Y-%m-%d %H:%M:%S')
         stamp = f'<time datetime="{published.isoformat()}Z">{published:%d %b %Y · %H:%M} UTC</time>'
     except ValueError:
         stamp = escape(date)
-    button = ''
-    url = row['review_url']
-    if review_url(url):
-        from urllib.parse import urlsplit
+    return {
+        **{key: escape(text(key)) for key in ('title', 'task_id', 'report_id', 'run_id')},
+        'context': escape(project) + (f' / {escape(member)}' if member else ''),
+        'date': stamp,
+        'outcome': paragraphs('outcome', text('outcome')),
+        'validation': paragraphs('validation', text('validation')),
+        'review_link': review_button(text('review_url')),
+    }
+
+
+def shared_report(fields):
+    name = 'report.template.html'
+    template = (PANEL / name).read_bytes()
+    manifest = json.loads((PANEL / 'manifest.json').read_bytes())
+    expected = {'version': 1, 'files': {name: sha256(template).hexdigest()}}
+    if manifest != expected:
+        raise ValueError('incompatible report pack or checksum mismatch')
+    source = template.decode('utf-8')
+    if set(SLOT.findall(source)) != fields.keys():
+        raise ValueError('incompatible report fields')
+    # A replacement is never scanned again, even if a report contains literal slots.
+    return SLOT.sub(lambda match: fields[match[1]], source)
+
+
+def render_report(row, project, member, renderer='classic'):
+    fields = report_fields(row, project, member)
+    if renderer == 'shared':
         try:
-            valid_port = urlsplit(url).port != 0
-        except ValueError:
-            valid_port = False
-        if valid_port:
-            button = f'''<footer data-slot="card-footer"><a data-slot="button" data-variant="default"
-href="{escape(url)}" target="_blank" rel="noopener noreferrer">Open review <span aria-hidden="true">↗</span></a></footer>'''
+            return shared_report(fields)
+        except (OSError, ValueError) as error:
+            print(f'Shared report unavailable ({error}). Using classic renderer.', file=sys.stderr)
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>{title} · Cook report #{row['report_id']}</title>
+<meta name="referrer" content="no-referrer"><title>{fields['title']} · Cook report #{fields['report_id']}</title>
 <style>{STYLESHEET.read_text(encoding='utf-8')}</style></head>
 <body><main>
 <header class="report-header">
-<div class="identity"><span data-slot="badge" data-variant="secondary">Task #{row['task_id']}</span>
-<span class="project">{context}</span></div>
-<h1>{title}</h1>
-<div class="byline"><span>Cook report #{row['report_id']}</span><span>Run #{row['run_id']}</span>{stamp}</div>
+<div class="identity"><span data-slot="badge" data-variant="secondary">Task #{fields['task_id']}</span>
+<span class="project">{fields['context']}</span></div>
+<h1>{fields['title']}</h1>
+<div class="byline"><span>Cook report #{fields['report_id']}</span><span>Run #{fields['run_id']}</span>{fields['date']}</div>
 </header>
 <section data-slot="card" aria-labelledby="outcome-title">
 <header data-slot="card-header"><h2 data-slot="card-title" id="outcome-title">Outcome</h2></header>
-<div data-slot="card-content" class="outcome">{paragraphs('outcome', row['outcome'])}</div>
-{button}</section>
+<div data-slot="card-content" class="outcome">{fields['outcome']}</div>
+{fields['review_link']}</section>
 <section data-slot="card" aria-labelledby="validation-title">
 <header data-slot="card-header"><h2 data-slot="card-title" id="validation-title">Validation</h2></header>
-<div data-slot="card-content" class="validation">{paragraphs('validation', row['validation'])}</div>
+<div data-slot="card-content" class="validation">{fields['validation']}</div>
 </section></main></body></html>'''

@@ -139,7 +139,7 @@ def open_review(conn, args, root):
             elif report is None:
                 rendered, extent = capture(folder, page, source)
             else:
-                page.write_text(render_report(report, args.project, args.member), encoding='utf-8')
+                page.write_text(render_report(report, args.project, args.member, args.renderer), encoding='utf-8')
                 rendered, extent = source, 'report'
         except BaseException:
             if not (folder / 'browser').exists():
@@ -549,6 +549,8 @@ def main():
         sub.add_argument('project', help='Registered project name')
         if cmd == 'report':
             sub.add_argument('task_id', type=int)
+            sub.add_argument('--renderer', choices=('classic', 'shared'), default='classic',
+                             help='Renderer for this new report (default: classic)')
             sub.add_argument('--report-id', type=int, help='Select a specific report (default: latest for this task)')
         elif cmd == 'inbox':
             sub.add_argument('--wait', default=0, type=int, metavar='SECONDS')

@@ -1,4 +1,14 @@
 .report { max-width: 48rem; margin: auto; padding: clamp(1rem, 4vw, 3rem) }
-.report header p { margin-block: .75rem; color: var(--muted-foreground) }
+.report h1 { margin-block: .875rem }
+.report .identity, .report .byline {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .875rem;
+  color: var(--muted-foreground); font-size: .875rem;
+}
+.report .byline { font-variant-numeric: tabular-nums }
 .report section { margin-block: 1.25rem }
-.report section p { margin-block: .7rem; white-space: pre-wrap }
+.report [data-slot="card-content"] { margin-top: .75rem }
+.report section p { white-space: pre-wrap }
+.report section p + p { margin-top: .5rem }
+.report footer { margin-top: 1rem }
+.report [data-slot="button"] { text-decoration: none }
+.report [data-slot="button"]:hover { text-decoration: underline }

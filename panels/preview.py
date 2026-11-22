@@ -83,7 +83,8 @@ def load_bundle(dist):
 def render_sample(template, data):
     fields = {k: escape(str(data[k])) for k in ('title', 'context', 'task_id', 'report_id', 'run_id', 'date')}
     fields.update((k, paragraphs(k, data[k])) for k in ('outcome', 'validation'))
-    # Report links and live report selection belong to the later report pilot.
+    fields['date'] += ' UTC'
+    # The fictional sample does not have a review link.
     fields['review_link'] = ''
     return re.sub(r'\{\{(\w+)\}\}', lambda m: fields[m[1]], template.decode()).encode()
 

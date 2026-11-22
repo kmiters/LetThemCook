@@ -60,7 +60,17 @@ a { color: inherit; text-underline-offset: .23em }
 [data-slot="button"] { display: inline-block; padding: .5rem .9rem; color: var(--background); background: var(--foreground); border: 0; border-radius: var(--radius); font: inherit; font-weight: 550; cursor: pointer }
 
 .report { max-width: 48rem; margin: auto; padding: clamp(1rem, 4vw, 3rem) }
-.report header p { margin-block: .75rem; color: var(--muted-foreground) }
+.report h1 { margin-block: .875rem }
+.report .identity, .report .byline {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .875rem;
+  color: var(--muted-foreground); font-size: .875rem;
+}
+.report .byline { font-variant-numeric: tabular-nums }
 .report section { margin-block: 1.25rem }
-.report section p { margin-block: .7rem; white-space: pre-wrap }
-</style></head><body><main class="report"><header><span data-slot="badge">Task #{{task_id}}</span><p>{{context}} · Cook report #{{report_id}} · Run #{{run_id}}</p><h1>{{title}}</h1><p>{{date}} UTC</p></header><section data-slot="card"><h2 id="outcome-title">Outcome</h2>{{outcome}}{{review_link}}</section><section data-slot="card"><h2 id="validation-title">Validation</h2>{{validation}}</section></main></body></html>
+.report [data-slot="card-content"] { margin-top: .75rem }
+.report section p { white-space: pre-wrap }
+.report section p + p { margin-top: .5rem }
+.report footer { margin-top: 1rem }
+.report [data-slot="button"] { text-decoration: none }
+.report [data-slot="button"]:hover { text-decoration: underline }
+</style></head><body><main class="report"><header><div class="identity"><span data-slot="badge" data-variant="secondary">Task #{{task_id}}</span><span>{{context}}</span></div><h1>{{title}}</h1><div class="byline"><span>Cook report #{{report_id}}</span><span>Run #{{run_id}}</span>{{date}}</div></header><section data-slot="card" aria-labelledby="outcome-title"><h2 id="outcome-title">Outcome</h2><div data-slot="card-content">{{outcome}}</div>{{review_link}}</section><section data-slot="card" aria-labelledby="validation-title"><h2 id="validation-title">Validation</h2><div data-slot="card-content">{{validation}}</div></section></main></body></html>

@@ -9,10 +9,11 @@
   "packageManager": "npm@10.9.8",
   "scripts": {
     "build": "python3 scripts/statuses.py && tsc --noEmit && npm run build:foundation && npm run build:usage && npm run build:board",
-    "build:foundation": "vite build && node --import tsx scripts/package.tsx",
+    "build:foundation": "vite build && npm run build:report && node --import tsx scripts/package.tsx",
     "build:usage": "node --import tsx scripts/build-usage-pilot.tsx",
     "build:board": "node --import tsx scripts/build-board-pilot.ts",
-    "test": "node --import tsx --test src/components.test.tsx src/board-pilot.test.tsx"
+    "test": "node --import tsx --test src/components.test.tsx src/board-pilot.test.tsx src/report.test.tsx",
+    "build:report": "node --import tsx scripts/build-report.tsx"
   },
   "dependencies": {
     "react": "19.2.3",

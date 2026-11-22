@@ -575,6 +575,7 @@ class LavishTest(unittest.TestCase):
                                    (32, 21, 'API only', 'Private', ''), (33, 22, 'Other only', 'Private', ''),
                                    (34, 23, 'Wrong run member', 'Private', ''),
                                    (35, 24, 'Wrong run project', 'Private', '')])
+        self.args.renderer = 'classic'
         self.args.command, self.args.task_id, self.args.report_id = 'report', 10, None
 
     def test_saved_report_html_and_feedback_are_scoped_to_the_selected_record(self):
@@ -601,7 +602,24 @@ class LavishTest(unittest.TestCase):
         self.action('end')
         self.assertFalse(self.folder.exists())
 
+    def test_shared_report_selects_scoped_record_and_keeps_feedback_target(self):
+        self.fixture_reports()
+        self.args.renderer = 'shared'
+        opened = self.open()
+        self.assertEqual((opened['task'], opened['run'], opened['report']), (10, 20, 31))
+        doc = cli.artifact(self.folder).read_text()
+        self.assertIn('<main class="report">', doc)
+        self.assertIn('id="validation-2">Second detail', doc)
+        self.assertNotIn('Wrong run', doc)
+        self.queue.append(({'status': 'feedback', 'session_ended': True},
+                           [{'selector': 'p#validation-2', 'text': 'Second detail', 'prompt': 'Clarify'}]))
+        batch = self.action('import')
+        task = self.conn.execute('SELECT description FROM tasks WHERE id=?', (batch['task'],)).fetchone()
+        self.assertEqual(json.loads(task['description'])['source'], 'ltc:project/1/task/10/run/20/report/31')
+        self.action('end')
+
     def test_history_missing_and_foreign_reports(self):
+        self.args.renderer = 'classic'
         self.args.command, self.args.task_id, self.args.report_id = 'report', 10, None
         with self.assertRaisesRegex(ValueError, 'No saved Cook report'):
             self.open()
