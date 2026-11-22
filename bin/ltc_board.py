@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 
+import ltc_board_panel as panel
 from ltc_registry import get_brief, has_reports, review_url, task_reports
 
 ASSETS = Path(__file__).resolve().parent.parent / 'board'
@@ -138,10 +139,12 @@ def page(title, body, *, projects=(), active_href=None, task_id=None):
 <span id="sync" role="status">Read-only view</span></footer></body></html>''', revision
 
 
-def index(conn):
+def index(conn, shared=False):
     rows = conn.execute("""SELECT p.id, p.name, p.description, COUNT(t.id) AS total
                            FROM projects p LEFT JOIN tasks t ON p.id = t.project_id
                            GROUP BY p.id ORDER BY p.name COLLATE NOCASE, p.id""").fetchall()
+    if shared:
+        return panel.document(panel.catalog(rows))
     links = ''.join(f'''<a class="project-link" href="/projects/{p['id']}">
 <span><strong>{escape(p['name'])}</strong><small>{escape(p['description'])}</small></span>
 <span class="project-meta">{p['total']} {'task' if p['total'] == 1 else 'tasks'} <span class="arrow" aria-hidden="true">›</span></span></a>''' for p in rows)
@@ -162,7 +165,7 @@ def card(task, base):
 {summary}<span class="stamp">Updated {escape(task['updated_at'][:10])}</span></a>'''
 
 
-def board(conn, p, base):
+def board(conn, p, base, shared=False):
     has_briefs = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_briefs'").fetchone()
     preview = 'b.intent' if has_briefs else "''"
     join = 'LEFT JOIN task_briefs b ON b.task_id = t.id' if has_briefs else ''
@@ -170,6 +173,8 @@ def board(conn, p, base):
         WHERE r.task_id=t.id AND r.project_id=t.project_id ORDER BY cr.id DESC LIMIT 1)""" if has_reports(conn) else "NULL"
     tasks = conn.execute(f"""SELECT t.*, {outcome} AS outcome, {preview} AS preview FROM tasks t {join}
                              WHERE t.project_id = ? ORDER BY t.updated_at DESC, t.id DESC""", (p['id'],)).fetchall()
+    if shared:
+        return panel.document(panel.board(p, navigation_rows(conn), tasks, LANES, panel.member_names(conn, p['id'])))
     counts = Counter(t['status'] for t in tasks)
     lanes = []
     for status, label in LANES.items():
@@ -315,13 +320,17 @@ def format_brief(value):
     return '\n'.join(blocks)
 
 
-def detail(conn, task, project, base):
+def detail(conn, task, project, base, shared=False):
     brief = get_brief(conn, task['id']) or {}
     fields = [(label, brief.get(key)) for key, label in BRIEF.items()]
     fields.append(('Additional notes', task['description']))
+    reports = task_reports(conn, project['id'], task['id'])
+    if shared:
+        return panel.document(panel.detail(task, project, navigation_rows(conn), fields, reports,
+                                           format_brief, review_url, panel.member_names(conn, project['id'])))
     sections = ''.join(f'<section><h2>{label}</h2>{format_brief(value)}</section>'
                        for label, value in fields if value and value.strip())
-    for report in task_reports(conn, project['id'], task['id']):
+    for report in reports:
         url = report['review_url']
         link = f'<p><a href="{escape(url)}">Open review</a></p>' if url and review_url(url) else ''
         sections += (f'<section><h2>Cook report · Run {report["run_id"]}</h2>'
@@ -338,20 +347,27 @@ def detail(conn, task, project, base):
                 projects=list_projects(conn), active_href=base, task_id=task['id'])
 
 
-def lookup(conn, path):
+def navigation_rows(conn):
+    return conn.execute('SELECT id, name FROM projects ORDER BY name COLLATE NOCASE, id')
+
+
+def lookup(conn, path, shared=False):
     if path == '/':
-        return 200, index(conn)
+        return 200, index(conn, shared)
     match = re.fullmatch(r'/projects/([1-9][0-9]{0,18})(?:/tasks/([1-9][0-9]{0,18}))?/?', path)
     if match:
         project_id, task_id = match.groups()
         p = conn.execute('SELECT * FROM projects WHERE id = ?', (project_id,)).fetchone()
         base = f'/projects/{project_id}'
         if p and not task_id:
-            return 200, board(conn, p, base)
+            return 200, board(conn, p, base, shared)
         if p:
             task = conn.execute('SELECT * FROM tasks WHERE project_id = ? AND id = ?', (project_id, task_id)).fetchone()
             if task:
-                return 200, detail(conn, task, p, base)
+                return 200, detail(conn, task, p, base, shared)
+    if shared:
+        return 404, panel.document(dict(view='missing', title='Page unavailable',
+                                        projects=[panel.project_ref(p) for p in navigation_rows(conn)]))
     return 404, page('Page unavailable', '<h1>Page unavailable</h1><p>Check the project and task address or <a href="/">choose a project</a>.</p>',
                      projects=list_projects(conn))
 
@@ -365,10 +381,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         status, mime, headers = 200, 'text/plain', {}
-        path = self.path.partition('?')[0]
+        path, _, query = self.path.partition('?')
         if path == '/health':
             body = str(os.getpid()).encode()
             headers['X-LTC-Board'] = database_key(self.server.db)
+        elif path in self.server.panel:
+            mime, body = self.server.panel[path]
         elif path in ('/board.css', '/board.js'):
             body = (ASSETS / path[1:]).read_bytes()
             mime = 'text/css' if path.endswith('css') else 'application/javascript'
@@ -376,12 +394,18 @@ class Handler(BaseHTTPRequestHandler):
             body = (ASSETS.parent / path.lstrip('/')).read_bytes()
             mime = 'image/png'
         else:
+            shared = query == 'renderer=shared' and bool(self.server.panel)
+            if query == 'renderer=shared':
+                headers['X-LTC-Renderer'] = 'shared' if shared else 'classic-fallback'
             try:
                 with closing(connect(self.server.db)) as conn:
-                    status, (doc, revision) = lookup(conn, path)
+                    status, (doc, revision) = lookup(conn, path, shared)
             except (sqlite3.Error, OSError, ValueError):
                 status = 503
-                doc, revision = page('Registry unavailable', '<h1>Registry unavailable</h1><p>Check the registry path and file permissions, then refresh.</p>')
+                if shared:
+                    doc, revision = panel.document(dict(view='unavailable', title='Registry unavailable', projects=[]))
+                else:
+                    doc, revision = page('Registry unavailable', '<h1>Registry unavailable</h1><p>Check the registry path and file permissions, then refresh.</p>')
             body, mime = doc.encode(), 'text/html'
             headers['ETag'] = f'"{revision}"'
             if status == 200 and self.headers.get('If-None-Match') == headers['ETag']:
@@ -393,8 +417,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-DNS-Prefetch-Control', 'off')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
@@ -407,5 +432,6 @@ class Handler(BaseHTTPRequestHandler):
 
 class BoardServer(ThreadingHTTPServer):
     def __init__(self, db, port):
+        self.panel = panel.load_panel()
         self.db = db
         super().__init__(('127.0.0.1', port), Handler)

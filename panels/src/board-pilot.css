@@ -1,0 +1,39 @@
+@import './style.css';
+
+.mast-row { padding-block: .2rem }
+nav { min-width: 0; gap: 0 1.25rem }
+.page-head > div { min-width: 0 }
+.kicker a { display: inline-block; padding-block: .35rem }
+.registered { color: var(--muted-foreground); font-size: .9rem }
+.registered strong { font-size: 1.35rem; color: var(--foreground); font-variant-numeric: tabular-nums }
+.project-list, .lane ul { list-style: none; padding: 0; margin: 0 }
+.project-list { border-top: 1px solid var(--border) }
+.project-list a { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 1rem .75rem; border-bottom: 1px solid var(--border); text-decoration: none }
+.project-list a:hover { background: var(--muted) }
+.project-list small, .ticket small { display: block; color: var(--muted-foreground) }
+.project-count { flex: none; color: var(--muted-foreground); font-variant-numeric: tabular-nums }
+.lanes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem }
+.notice + .lanes { margin-top: 1rem }
+.lane { min-width: 0 }
+.lane h2 { display: flex; align-items: center; justify-content: space-between; gap: .35rem; padding-block: .6rem; margin-bottom: .65rem; border-block: 1px solid var(--border) }
+.lane h2 > span:last-child { color: var(--muted-foreground); font-size: .88rem; font-variant-numeric: tabular-nums }
+.lane li + li { margin-top: .65rem }
+.ticket { display: grid; gap: .45rem; padding: .9rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); text-decoration: none }
+.ticket:hover { border-color: var(--control-border) }
+.ticket:hover strong, .project-list a:hover strong { text-decoration: underline }
+.ticket p, .empty-lane { font-size: .88rem; color: var(--muted-foreground) }
+.ticket strong { line-height: 1.35 }
+.ticket small, .task-sections small { font-variant-numeric: tabular-nums }
+.empty-lane { padding: .5rem .15rem }
+.task-sections { display: grid; gap: 1rem; max-width: 52rem }
+.task-sections section { min-width: 0 }
+.task-sections h2 + *, .brief-text > * + *, .review-link { margin-top: .65rem }
+.task-sections small, .review-link { display: inline-block }
+.brief-text :is(ol,ul) { padding: 0; list-style: none }
+.brief-text li { display: flex; gap: .4rem }
+.brief-text li > span:first-child { flex: none }
+.brief-text p { white-space: pre-wrap }
+.brief-text code { background: var(--muted); border-radius: .2rem; font-size: .9em }
+.brief-text pre { background: var(--muted); padding: .8rem; white-space: pre-wrap; overflow-wrap: anywhere }
+@media (max-width: 52rem) { .lanes { grid-template-columns: repeat(2, minmax(0,1fr)) } }
+@media (max-width: 32rem) { .lanes { grid-template-columns: minmax(0,1fr) } }

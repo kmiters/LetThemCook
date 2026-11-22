@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "files": {
+    "board.js": "856290a525b5aaef90aa5ebb261926e957273cc7fc2e65c42166bfd6d21593fb",
+    "board.css": "e2f329d5a42e5196ad27e1c840ae5949a190bd83173f0e0064da2ec751389525",
+    "InterVariable.woff2": "693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3",
+    "light.png": "b9d053dd515533f80ac7ec905efd345037516cde3f200de0b1e830178db78b7c",
+    "dark.png": "2b7a086dadf9b79950e1252fa5336388211939a7404cf95e20e8f55bf20637e2",
+    "refresh.js": "eeba1a194c4892d2fae01ef6fd8af71c8f6e7b3fd541d6188b13b1efe564e0f1"
+  }
+}
