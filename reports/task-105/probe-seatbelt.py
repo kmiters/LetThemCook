@@ -111,7 +111,10 @@ def run(argv, cwd, env, *, input=None, pass_fds=()):
 
 
 def git_run(git, root, *args):
-    return subprocess.run([git, '-C', root, *args], capture_output=True, check=True)
+    env = {'HOME': str(root.parent), 'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
+           'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_ATTR_NOSYSTEM': '1'}
+    return subprocess.run([git, '-c', 'core.hooksPath=/dev/null', '-C', root, *args],
+                          env=env, capture_output=True, check=True)
 
 
 def clause(kind, values):
@@ -242,7 +245,7 @@ def main():
         root = Path(folder)
         project, worktree = root / 'project', root / 'assigned'
         project.mkdir()
-        git_run(git, project, 'init', '-q')
+        git_run(git, project, 'init', '-q', '--template=')
         (project / 'tracked').write_text(MARKER)
         git_run(git, project, 'add', 'tracked')
         git_run(git, project, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
