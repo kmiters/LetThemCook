@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import light from './brand/light.png'
 import dark from './brand/dark.png'
 import { EmptyState, ErrorState } from '@/primitives'
+import { PanelLayout } from './layout'
 import './style.css'
 import type { SampleState } from './model'
 
@@ -16,13 +17,12 @@ export function Shell({ active, title, description, controls, children }: {
   active: keyof typeof routes; title: string; description: string; controls: ReactNode; children: ReactNode
 }) {
   useEffect(() => { document.title = title + ' · LetThemCook' }, [title])
-  return <><a className="skip" href="#main">Skip to content</a><header className="mast"><div className="wrap mast-row">
-    <span className="brand"><picture><source media="(prefers-color-scheme: dark)" srcSet={dark}/><img src={light} width="26" height="26" alt=""/></picture>LetThemCook</span>
-    <Nav active={active}/></div></header>
-    <main className="wrap" tabIndex={-1} id="main"><div className="page-head"><div>
-    {active === 'Board' && <p className="kicker">Project board</p>}
-    <h1>{title}</h1><p className="subtitle">{description}</p></div>{controls}</div>{children}</main>
-    <footer className="wrap foot"><span>Synthetic data · Read only</span><a href="/projects/1">Open classic board <span aria-hidden="true">↗</span></a></footer></>
+  return <PanelLayout title={title} light={light} dark={dark} skipLabel="Skip to content"
+    navigation={<Nav active={active}/>} kicker={active === 'Board' && 'Project board'}
+    description={description} controls={controls}
+    footer={<><span>Synthetic data · Read only</span><a href="/projects/1">Open classic board <span aria-hidden="true">↗</span></a></>}>
+    {children}
+  </PanelLayout>
 }
 
 export function DataState({ state, retry, empty, children }: {

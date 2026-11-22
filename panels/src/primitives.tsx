@@ -13,10 +13,10 @@ export function Button({ children, onClick }: { children: ReactNode; onClick: ()
   return <button type="button" data-slot="button" onClick={onClick}>{children}</button>
 }
 
-export function Select<T extends string>({ label, value, options, onChange }: {
-  label: string; value: T; options: Record<T, string>; onChange: (value: T) => void
+export function Select<T extends string>({ label, value, options, onChange, id }: {
+  label: string; value: T; options: Record<T, string>; id?: string; onChange: (value: T) => void
 }) {
-  return <label className="select-label">{label}<select value={value} onChange={e => onChange(e.target.value as T)}>
+  return <label className="select-label">{label}<select id={id} value={value} onChange={e => onChange(e.target.value as T)}>
     {Object.entries<string>(options).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
   </select></label>
 }
@@ -47,11 +47,13 @@ export function Table({ caption, columns, children }: { caption: string; columns
   </tr></thead><tbody>{children}</tbody></table>
 }
 
-export function EmptyState({ children }: { children: ReactNode }) {
-  return <div className="notice" role="status"><h2>No records</h2><p>{children}</p></div>
+export function EmptyState({ children, title = 'No records' }: { children: ReactNode; title?: string }) {
+  return <div className="notice" role="status"><h2>{title}</h2><p>{children}</p></div>
 }
 
-export function ErrorState({ children, onRetry }: { children: ReactNode; onRetry: () => void }) {
-  return <div className="notice"><div role="alert"><h2>Data unavailable</h2><p>{children}</p></div>
-    <Button onClick={onRetry}>Try again</Button></div>
+export function ErrorState({ children, onRetry, title = 'Data unavailable', retryLabel = 'Try again' }: {
+  children: ReactNode; onRetry: () => void; title?: string; retryLabel?: string
+}) {
+  return <div className="notice"><div role="alert"><h2>{title}</h2><p>{children}</p></div>
+    <Button onClick={onRetry}>{retryLabel}</Button></div>
 }

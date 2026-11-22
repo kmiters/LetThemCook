@@ -33,6 +33,25 @@ For all six listed GPT models, a prompt **over 272,000** tokens doubles input an
 
 Claude's explicit 5-minute and 1-hour cache creation counters take precedence. OpenAI writes use an explicit 30-minute or 12-hour retention when present. Unspecified writes use the shorter rate, so long-lived writes can cost more. Daily details flag the affected token count. The dashboard quotes only exact model matches and identifiable requests. Unlisted models such as codex-auto-review, unknown model IDs and multi-response legacy deltas contribute to token totals only. Coverage is the share of recorded tokens included in the estimate. Partially priced periods compare their priced subtotals. Fully unpriced activity shows “Brak wyceny”. A covered empty day contributes zero.
 
+## Opt-in panel pilot
+
+Open **Wypróbuj nowy widok** on the classic dashboard, or append `?renderer=shared` to its root URL. **Widok klasyczny** returns to `/` on the same port. Reloading or bookmarking the URL keeps the selection. Existing launchers still print the classic URL. **Dane wykresu** expands a table of dates, tokens and USD for the selected period and model. It uses the chart adapter’s daily rows, including zero and unpriced days.
+
+Python serves the prebuilt files under `usage/panel/`. At startup the launcher verifies their exact names, manifest version and SHA-256 hashes and keeps the verified bytes together in memory. On a missing or damaged pilot pack, the opt-in URL serves the classic page with `X-LTC-Renderer: classic-fallback`. The foreground launcher prints the diagnostic. The classic URL, chart adapter, API and source directories retain their existing behavior. Restart the Usage listener to pick up a rebuilt pack.
+
+The pilot uses the shared panel foundation from task #84. The React layout, controls and states compile to static Polish HTML. The existing controller binds the native controls, polls the API and imports the original chart bundle separately. Only that bundle mounts React in the browser. The build compiles the foundation stylesheet with Vite and Tailwind and reuses Usage’s local Inter URL.
+
+From `panels/`, use the pinned Node and npm versions and run `npm ci`, `npm run build`, `node --import tsx scripts/build-usage-pilot.tsx` and `npm test`. The foundation build regenerates `panels/dist/`. The pilot build writes the three files in `usage/panel/`.
+
+For repeatable comparisons, run `python3 tests/preview_usage.py --port 30287 --no-open`. It runs the Usage launcher in the foreground with disposable synthetic JSONL, including priced, unpriced and absent-source cases. While the fixture is running, exercise it with the commands below. Ctrl-C stops the preview.
+
+```sh
+python3 panels/scripts/check_usage.py http://127.0.0.1:30287 --browser /path/to/assigned/bin/ltc-browser --axe /path/to/panels/node_modules/axe-core/axe.min.js
+python3 panels/scripts/cold_open.py http://127.0.0.1:30287 --panel usage --pairs 10 --browser /path/to/assigned/bin/ltc-browser
+```
+
+The timing check waits for a painted chart series and local fonts, then reads buffered Largest Contentful Paint. Each navigation starts in a fresh headless profile, alternating the first renderer in each pair. The p90 ceiling is the classic p90 plus the larger of 100 ms or 10%.
+
 ## Rebuilding the local chart
 
 The launcher serves the included production bundle. Node and internet access are needed only to install the locked build dependencies. To reproduce the bundle and license notices, use Node 24 and npm 11 from the checkout:

@@ -61,7 +61,12 @@ if (typeof document !== 'undefined') startDashboard();
 
 function startDashboard() {
   const el = id => document.getElementById(id);
-  let data, selected, visible, daily, first;
+  const pilot = document.body.dataset.renderer === 'shared';
+  const errorState = el('usage-error');
+  let data, selected, visible, daily, first, chartRows, refreshing = false;
+  const chartReady = pilot ? import('/usage-chart.js').then(() => {
+    if (typeof window.renderUsageHistory !== 'function') throw Error('Missing chart adapter');
+  }).catch(() => { location.replace('/'); }) : Promise.resolve();
   const filter = el('filter'), period = el('period'), dayInput = el('day');
 
   function element(tag, text) {
@@ -156,20 +161,30 @@ function startDashboard() {
     }
     host.append(table);
   }
-  function draw() {
-    el('tokens-label').textContent = 'Tokeny łącznie';
-    const rows = visible.map(day => {
+  function historyRows() {
+    return visible.map(day => {
       const usage = daily.get(day) || zero();
       const known = first && day >= first;
       const today = day === data.today;
       const tokens = known ? amount(usage) : null;
       const usd = known ? cost(usage) : null;
-      return {day, today, tokens, usd, tokenLabel:'Tokeny łącznie', dateLabel:day,
+      return {day, today, tokens, usd, partialPrice:usd !== null && partiallyPriced(usage), tokenLabel:'Tokeny łącznie', dateLabel:day,
         tickLabel:today ? 'Dziś*' : label(day),
         tokenText:known ? fmt.format(tokens) : 'Brak historii',
         costText:known ? money(usd) : 'Brak historii'};
     });
-    window.renderUsageHistory({rows, selected, selectDay});
+  }
+  function updateHistoryTable() {
+    const body = el('history-table')?.querySelector('tbody');
+    if (!body) return;
+    body.replaceChildren(...chartRows.map(point => {
+      const tr = element('tr');
+      const day = element('th', point.dateLabel);
+      day.scope = 'row';
+      const price = point.partialPrice ? point.costText + ' · częściowa wycena' : point.costText;
+      tr.append(day, element('td', point.tokenText), element('td', price));
+      return tr;
+    }));
   }
   function selectDay(d) {
     selected = dayInput.value = d;
@@ -197,7 +212,7 @@ function startDashboard() {
       if (row.assumed_write_tokens) note.append(values` Dla ${fmt.format(row.assumed_write_tokens)} zapisanych tokenów przyjęto krótszy czas cache.`);
       detail.append(note);
     }
-    draw();
+    window.renderUsageHistory({rows:chartRows, selected, selectDay});
   }
   function render() {
     const [source, model] = JSON.parse(filter.value);
@@ -219,18 +234,29 @@ function startDashboard() {
     el('pricing-status').textContent = pricingStatus;
     visible = [];
     for (let d = start; d <= end; d = shift(d,1)) visible.push(d);
+    chartRows = historyRows();
+    updateHistoryTable();
+    if (pilot) el('empty-history').hidden = historyAvailable;
     dayInput.replaceChildren(...visible.slice().reverse().map(d =>
       new Option(d, d)));
     modelTable(inRange);
     selectDay(visible.includes(selected) ? selected : end);
   }
   async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
     try {
       const reply = await fetch('/api/usage', {cache:'no-store'});
       if (!reply.ok) throw Error();
       const next = await reply.json();
+      await chartReady;
       const changed = data?.updated !== next.updated;
       data = next;
+      if (pilot) {
+        el('usage-filters').disabled = false;
+        if (errorState.contains(document.activeElement)) filter.focus();
+        errorState.hidden = true;
+      }
       el('status').hidden = true;
       if (changed) {
         options();
@@ -248,10 +274,18 @@ function startDashboard() {
         render();
       }
     } catch {
-      el('status').hidden = false;
-      el('status').textContent = 'Dane chwilowo niedostępne. Kolejna próba za minutę.';
+      if (pilot) {
+        el('status').hidden = true;
+        errorState.hidden = false;
+      } else {
+        el('status').hidden = false;
+        el('status').textContent = 'Dane chwilowo niedostępne. Kolejna próba za minutę.';
+      }
+    } finally {
+      refreshing = false;
     }
   }
+  errorState?.querySelector('button').addEventListener('click', refresh);
   for (const control of [filter, period]) control.addEventListener('change', render);
   dayInput.addEventListener('change', () => selectDay(dayInput.value));
   async function poll() {

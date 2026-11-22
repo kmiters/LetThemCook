@@ -23,6 +23,16 @@ ROUTES = {'/': ('index.html', 'text/html'), '/usage.css': ('usage.css', 'text/cs
           '/brand/let-them-cook-dark.png': ('../brand/let-them-cook-dark.png', 'image/png')}
 
 
+def load_panel(directory):
+    """Snapshot a complete pilot before serving any of its bytes."""
+    files = {name: (directory / name).read_bytes() for name in ('index.html', 'panel.css')}
+    manifest = json.loads((directory / 'manifest.json').read_bytes())
+    expected = {name: sha256(body).hexdigest() for name, body in files.items()}
+    if manifest != {'version': 1, 'files': expected}:
+        raise ValueError('incompatible or incomplete Usage panel')
+    return files
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -38,7 +48,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        if self.path == '/health':
+        renderer = None
+        if self.path == '/?renderer=shared':
+            mime = 'text/html'
+            if self.server.panel:
+                renderer = 'shared'
+                body = self.server.panel['index.html']
+            else:
+                renderer = 'classic-fallback'
+                body = (ASSETS / 'index.html').read_bytes()
+        elif self.path == '/usage-panel/panel.css' and self.server.panel:
+            body, mime = self.server.panel['panel.css'], 'text/css'
+        elif self.path == '/health':
             body, mime = str(os.getpid()).encode(), 'text/plain'
         elif self.path == '/api/usage':
             body, mime = json.dumps(self.server.index.snapshot(), separators=(',', ':')).encode(), 'application/json'
@@ -49,6 +70,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404, 'Not found')
             return
         self.send_response(200)
+        if renderer:
+            self.send_header('X-LTC-Renderer', renderer)
         if self.path == '/health':
             self.send_header('X-LTC-Usage', self.server.identity)
         self.send_header('Content-Type', mime + '; charset=utf-8' if mime.startswith(('text/', 'application/json')) else mime)
@@ -90,6 +113,11 @@ def main():
     url = f'http://127.0.0.1:{args.port}/'
     if args.serve:
         with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
+            try:
+                server.panel = load_panel(ASSETS / 'panel')
+            except (OSError, ValueError) as error:
+                print(f'Usage pilot unavailable, using classic: {error}', file=sys.stderr)
+                server.panel = None
             server.index = UsageIndex(roots)
             server.identity = identity
             print(url, flush=True)
