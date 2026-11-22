@@ -16,6 +16,8 @@ VERSION = 1
 LEASE_SECONDS = 120
 APPROVAL_SECONDS = 3600
 MAX_BODY_BYTES = 16000
+READY = '''m.recipient=? AND m.acknowledged_at IS NULL
+    AND (m.lease_until IS NULL OR m.lease_until<=? OR m.lease_generation!=?)'''
 ADDRESS = re.compile(r'(?:boss|chef:[1-9][0-9]{0,18}|cook:[1-9][0-9]{0,18})')
 IDENTIFIER = re.compile(r'[a-zA-Z0-9_-]{1,80}')
 TOKEN = re.compile(r'[a-f0-9]{64}')
@@ -219,6 +221,10 @@ class Broker:
             raise BrokerError('unauthorized')
         return principal
 
+    def authenticated_address(self, credential):
+        with self.transaction() as conn:
+            return self.authenticate(conn, credential)['address']
+
     @staticmethod
     def cross_project(sender, recipient):
         if not sender or not recipient or sender['address'] == recipient['address']:
@@ -289,11 +295,9 @@ class Broker:
             recipient = self.authenticate(conn, credential)
             address, generation = recipient['address'], recipient['generation']
             now = int(time.time())
-            message = conn.execute('''SELECT m.*, s.project_id AS sender_project
+            message = conn.execute(f'''SELECT m.*, s.project_id AS sender_project
                 FROM messages m JOIN principals s ON s.address=m.sender
-                WHERE m.recipient=? AND m.acknowledged_at IS NULL
-                  AND (m.lease_until IS NULL OR m.lease_until<=? OR m.lease_generation!=?)
-                ORDER BY m.sequence LIMIT 1''', (address, now, generation)).fetchone()
+                WHERE {READY} ORDER BY m.sequence LIMIT 1''', (address, now, generation)).fetchone()
             if message is None:
                 return None
             receipt = secrets.token_hex(32)
@@ -305,6 +309,13 @@ class Broker:
                         sender_project=message['sender_project'], recipient_project=recipient['project_id'],
                         kind=message['kind'], body=message['body'], receipt=receipt, lease_until=lease_until,
                         approved=message['approval_id'] is not None, attempt=message['attempts'] + 1)
+
+    def pending(self, credential):
+        """Signal deliverable mail without exposing metadata or taking a lease."""
+        with self.transaction() as conn:
+            recipient = self.authenticate(conn, credential)
+            return conn.execute(f'SELECT 1 FROM messages m WHERE {READY} LIMIT 1',
+                                (recipient['address'], int(time.time()), recipient['generation'])).fetchone() is not None
 
     def acknowledge(self, credential, message_id, receipt):
         check(message_id, IDENTIFIER)
@@ -349,6 +360,7 @@ OPERATIONS = {
     'receive': ((), ()),
     'acknowledge': (('message_id', 'receipt'), ()),
     'status': (('message_id',), ()),
+    'pending': ((), ()),
 }
 
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+import ltc_mail_client as mail
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_registry import cleanup_report_condition, has_reports
 
@@ -125,7 +126,7 @@ def registry_busy(error):
                                            'database schema is locked')
 
 
-def wait(conn, db, project, args, *, now=time.monotonic, sleep=time.sleep):
+def wait(conn, db, project, args, *, mailbox=None, now=time.monotonic, sleep=time.sleep):
     address = os.environ.get('HC_TERMINAL_ID')
     if not address:
         raise ValueError('Run from the bound Chef terminal')
@@ -155,13 +156,24 @@ def wait(conn, db, project, args, *, now=time.monotonic, sleep=time.sleep):
             failures = 0
             refs = []
             result = None
+            mail_pending = False
+            mail_unavailable = False
+            if mailbox is not None:
+                try:
+                    mail_pending = mail.pending(db, mailbox)
+                except mail.BrokerError:
+                    mail_unavailable = True
             if busy or feedback:
                 idle_since = None
             elif idle_since is None:
                 # A follow-up can make a previously done Cook live before the
                 # watcher has recorded its next observation.
                 idle_since = now()
-            if updates or batches:
+            if mail_pending:
+                result = {'status': 'updates', 'updates': updates, 'lavish_batches': batches, 'mail_pending': True}
+            elif mail_unavailable:
+                result = {'status': 'mail_unavailable', 'updates': updates, 'lavish_batches': batches}
+            elif updates or batches:
                 result = {'status': 'updates', 'updates': updates, 'lavish_batches': batches}
             elif (busy or unknown or not feedback) and not watcher_running(lock):
                 result = {'status': 'watcher_unavailable'}
@@ -204,10 +216,12 @@ def main():
     mode = 'rw' if args.ack else 'ro'
     with sqlite3.connect(db.as_uri() + '?mode=' + mode, uri=True, timeout=1) as conn:
         conn.row_factory = sqlite3.Row
-        project = conn.execute('SELECT id FROM projects WHERE name=?', (args.project,)).fetchone()
+        project = conn.execute('SELECT id, path FROM projects WHERE name=?', (args.project,)).fetchone()
         if project is None:
             raise ValueError('Project is not registered')
-        print(json.dumps(wait(conn, db, project['id'], args)), flush=True)
+        mailbox = (mail.chef_address(Path(project['path']).resolve(), project['id'], root)
+                   if mail.configured(db) else None)
+        print(json.dumps(wait(conn, db, project['id'], args, mailbox=mailbox)), flush=True)
 
 
 if __name__ == '__main__':
