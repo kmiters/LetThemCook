@@ -108,6 +108,8 @@ For inbox history or older clients, `ltc-watch inbox my-app --recent` reads up t
 
 For automated checks, run `bin/ltc-tasks --db /absolute/path/to/registry.sqlite3 --no-open -- my-app` to get the project URL. Append `/tasks/TASK_ID` with the real task ID for a ticket URL, and check it with `curl -fsS URL` before sharing. The board needs an existing registry and serves read-only views on loopback. Other local processes can access it. A user can follow the link or run the board command without `--no-open` to open it in their browser.
 
+Append `?renderer=shared` to preview the [opt-in board and task renderer](../panels/BOARD.md) on the same registry. Use **Open classic view** on a pilot page to return to the same route.
+
 The default port is stable for a resolved registry path. If occupied by another service, choose a free `--port NUMBER` and reuse that port for links. The launcher reuses its registry's listener and prints its PID to stderr. The detached listener lasts until stopped or the machine restarts. Run the launcher again to restore the URL at the same port. For an owned foreground listener, start `bin/ltc-tasks --serve my-app` and stop it with Ctrl-C when finished.
 
 ## Progress evidence

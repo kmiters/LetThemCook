@@ -41,7 +41,7 @@ Python serves the prebuilt files under `usage/panel/`. At startup the launcher v
 
 The pilot uses the shared panel foundation from task #84. The React layout, controls and states compile to static Polish HTML. The existing controller binds the native controls, polls the API and imports the original chart bundle separately. Only that bundle mounts React in the browser. The build compiles the foundation stylesheet with Vite and Tailwind and reuses Usage’s local Inter URL.
 
-From `panels/`, use the pinned Node and npm versions and run `npm ci`, `npm run build`, `node --import tsx scripts/build-usage-pilot.tsx` and `npm test`. The foundation build regenerates `panels/dist/`. The pilot build writes the three files in `usage/panel/`.
+From `panels/`, use the pinned Node and npm versions and run `npm ci`, `npm run build` and `npm test`. The foundation build regenerates `panels/dist/`. The pilot build writes the three files in `usage/panel/`.
 
 For repeatable comparisons, run `python3 tests/preview_usage.py --port 30287 --no-open`. It runs the Usage launcher in the foreground with disposable synthetic JSONL, including priced, unpriced and absent-source cases. While the fixture is running, exercise it with the commands below. Ctrl-C stops the preview.
 
