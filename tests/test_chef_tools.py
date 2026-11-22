@@ -239,11 +239,17 @@ if sys.argv[1:] == ['cleanup', '--help']:
     sys.exit(0)
 with Path({str(calls)!r}).open('a') as handle:
     handle.write(str(sys.argv[1:]) + '\\n')
+if sys.argv[1:] == ['finalization-status', '--', '1']:
+    print('{{"run_id":99,"task_id":2,"worktree":"foreign-private","state":"blocked"}}')
+    sys.exit(1)
 assert sys.argv[1:] == ['cleanup', '--', '1']
 print({json.dumps(refusal)!r})
 sys.exit(1)
 """)
         for tool, fields in (('cleanup', {'run_id': 99}), ('close', {'run_id': 99}),
+                             ('cook_finalization_status', {'run_id': 99}),
+                             ('cook_finalize', {'run_id': 99, 'source_commit': 'a' * 40, 'target_after': 'a' * 40}),
+                             ('cook_finalize', {'run_id': 1, 'discard_changes': True}),
                              ('close', {'run_id': 1, 'discard_changes': True}),
                              ('cleanup', {'run_id': 1, 'discard_changes': True}),
                              ('cleanup_status', {'project': 'other'}), ('cleanup', {'scheduled': True})):
@@ -252,7 +258,11 @@ sys.exit(1)
         rejected = self.call('cleanup', run_id=1)
         self.assertTrue(rejected['isError'])
         self.assertEqual(json.loads(rejected['content'][0]['text']), refusal)
-        self.assertEqual(calls.read_text(), "['cleanup', '--', '1']\n")
+        foreign = self.call('cook_finalization_status', run_id=1)
+        self.assertTrue(foreign['isError'])
+        self.assertIn('Unverified cleanup response', foreign['content'][0]['text'])
+        self.assertNotIn('foreign-private', foreign['content'][0]['text'])
+        self.assertEqual(calls.read_text(), "['cleanup', '--', '1']\n['finalization-status', '--', '1']\n")
         self.assertTrue(Path(run['worktree']).exists())
 
     def test_codex_preflight_and_configuration_failure(self):

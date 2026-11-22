@@ -27,7 +27,7 @@ Claude Code receives hook definitions and display defaults through per-launch `-
 
 ### Chef permissions
 
-A fresh Chef tab uses the project-bound `ltc_chef` MCP server. The Chef calls `bind` and `status`, creates a task with `task_add`, and sends its ID to `dispatch`. The server runs the installation’s registered-task launcher, which creates the worktree and starts the Cook with its configured permissions. The Chef can read files, review diffs, verify a board or task link with `board`, track reports, manage reviews and send follow-ups. After explicit user acceptance, it authorizes the exact commit and local integration through the Cook, then verifies the result with `check`. Project build and test commands run in the Cook worktree.
+A fresh Chef tab uses the project-bound `ltc_chef` MCP server. The Chef calls `bind` and `status`, creates a task with `task_add`, and sends its ID to `dispatch`. The server runs the installation’s registered-task launcher, which creates the worktree and starts the Cook with its configured permissions. The Chef can read files, review diffs, verify a board or task link with `board`, track reports, manage reviews and send follow-ups. After explicit user acceptance, the Chef records the managed result and target with `cook_authorize` and relays the authorization to the Cook. The Chef verifies the actual integration with `check` and calls `cook_finalize` after marking the task done. Project build and test commands run in the Cook worktree.
 
 | Chef harness | Per-session enforcement |
 | --- | --- |
@@ -109,7 +109,7 @@ bin/ltc-db project show my-workspace
 bin/ltc-db task add my-workspace 'Update the shared button' --member design-system
 ```
 
-The Chef starts at the workspace root. Dispatch uses the normal `ltc-cook PROJECT TASK_ID` command and creates the worktree in the task's member repository. Run identity checks, status, resume, and close use the same member. The Chef relays acceptance for integration into that member's local main.
+The Chef starts at the workspace root. Dispatch uses the normal `ltc-cook PROJECT TASK_ID` command and creates the worktree in the task's member repository. Run identity checks, status, resume, and finalization use the same member. The Chef relays acceptance for integration into the named local branch in that member, normally `main`.
 
 For changes spanning repositories, trace the affected consumers, record a task per affected member, and specify upstream inputs and verification order. Sibling Cook worktrees have separate committed bases. Coordinate a reproducible shared input for cross-repository checks.
 

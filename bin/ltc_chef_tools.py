@@ -44,7 +44,11 @@ COMMANDS = {
                ('native', 'fresh', 'profile', 'escalation_reason', 'routing_note', 'baseline_prompts',
                 'model', 'reasoning_effort', 'route_note', 'recovery_note')),
     'send': ('ltc-cook-control send', ('run_id', 'message'), ()),
-    'check': ('ltc-cook-control check', ('run_id',), ()),
+    'check': ('ltc-cook-control check', ('run_id',), ('target',)),
+    'cook_authorize': ('ltc-cook-control authorize', ('run_id',),
+                       ('report_id', 'approval', 'source_tree', 'target', 'target_before', 'supersedes')),
+    'cook_finalize': ('ltc-cook-control finalize', ('run_id',), ('source_commit', 'target_after')),
+    'cook_finalization_status': ('ltc-cook-control finalization-status', ('run_id',), ()),
     'close': ('ltc-cook-control close', ('run_id',), ()),
     'cleanup': ('ltc-cook-control cleanup', ('run_id',), ()),
     'cleanup_status': ('ltc-cleanup status', (), ()),
@@ -69,8 +73,18 @@ READS = {
     'diff': ('Read changes against HEAD or a registered Cook run base. Select a workspace member '
              'with member, and optionally narrow output with a literal path.', (), ('run_id', 'member', 'path')),
 }
-INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset'}
+INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset', 'supersedes'}
 FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts', 'confirm_init'}
+FINALIZATION = {
+    'cook_authorize': ('Record explicit user acceptance of the reviewed Cook tree and local target before integration.',
+                       {'authorized', 'closing', 'blocked', 'completed'}),
+    'cook_finalize': ('After verifying integration and marking the task done, close the Cook and remove its verified resources.',
+                      {'completed'}),
+    'cook_finalization_status': ('Read the durable authorization, integration and cleanup phases for a Cook.',
+                                {'not_authorized', 'authorized', 'closing', 'blocked', 'completed'}),
+}
+OBJECT_IDS = {'source_tree', 'target_before', 'source_commit', 'target_after'}
+OBJECT_ID_PATTERN = r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
 
 
 def definition(name):
@@ -98,6 +112,17 @@ def definition(name):
     if name == 'board':
         properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
     required = [k for k in positional if k != '@project']
+    if name in FINALIZATION:
+        description = FINALIZATION[name][0]
+        required.extend(field for field in options if field != 'supersedes')
+        for field in properties.keys() & OBJECT_IDS:
+            properties[field]['pattern'] = OBJECT_ID_PATTERN
+    if 'target' in properties:
+        properties['target']['pattern'] = '^refs/heads/.+$'
+        properties['target']['description'] = 'Exact local branch ref, such as refs/heads/main.'
+    if name == 'cook_authorize':
+        properties['approval'].update(maxLength=2048, description='Reference to explicit user acceptance.')
+        properties['supersedes']['description'] = 'Previous report ID when a new explicit acceptance replaces it.'
     if name in BOSS_ONBOARDING:
         required.append('goal')
         properties['harness']['enum'] = ['codex', 'claude']
@@ -130,6 +155,12 @@ def validate(name, arguments):
             raise ValueError('Invalid text field: ' + field)
         elif len(value) > 64000 or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', value):
             raise ValueError('Invalid text field: ' + field)
+        elif field in OBJECT_IDS and not re.fullmatch(OBJECT_ID_PATTERN, value):
+            raise ValueError('Expected a full Git object ID for ' + field)
+        elif field == 'target' and not re.fullmatch(r'refs/heads/\S+', value):
+            raise ValueError('Expected an exact local branch ref under refs/heads/')
+        elif field == 'approval' and len(value) > 2048:
+            raise ValueError('Acceptance reference exceeds 2048 characters')
 
 
 def within(root, path):
@@ -215,10 +246,11 @@ def execute(name, args, db, project, root, harness, pages):
                                (args['run_id'], row[0])).fetchone()
             if not run:
                 raise ValueError('Run is outside the assigned project')
-        if name in ('close', 'cleanup'):
+        if name in FINALIZATION or name in ('check', 'close', 'cleanup'):
             member_for_run(conn, dict(run, project_path=str(root)))
             if run['space'] != row['space']:
                 raise ValueError('Run is outside the current project Space')
+        if name in ('close', 'cleanup'):
             require_split_cleanup(BIN)
         if name in BOSS_ONBOARDING and root != BIN.parent:
             raise ValueError('Only the installation Chef can register projects')
@@ -254,15 +286,25 @@ def execute(name, args, db, project, root, harness, pages):
         argv = command_argv(name, args, project, harness)
     result = subprocess.run(argv, cwd=BIN, env=dict(os.environ, LTC_DB=str(db), PYTHONDONTWRITEBYTECODE='1'),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
-    if name in ('close', 'cleanup') and result.stdout.strip():
-        # #41 writes a single verified receipt on success and a structured
-        # refusal to stdout on exit 1. Never relay an unrelated receipt.
+    scoped_check = name == 'check' and 'target' in args and not result.returncode
+    if (name in FINALIZATION or name in ('close', 'cleanup') or scoped_check) and result.stdout.strip():
         receipt = json.loads(result.stdout)
-        if (not isinstance(receipt, dict) or receipt.get('run_id') != run['id']
-                or receipt.get('task_id') != run['task_id'] or receipt.get('worktree') != run['worktree']):
+        if (not isinstance(receipt, dict) or type(receipt.get('run_id')) is not int
+                or type(receipt.get('task_id')) is not int or receipt['run_id'] != run['id']
+                or receipt['task_id'] != run['task_id'] or receipt.get('worktree') != run['worktree']):
             raise ValueError('Unverified cleanup response. Inspect the registered run before retrying.')
+        if name in FINALIZATION:
+            state = receipt.get('state')
+            if result.returncode == 1 and state in ('blocked', 'busy'):
+                raise ValueError(result.stdout.strip())
+            if result.returncode or not isinstance(state, str) or state not in FINALIZATION[name][1]:
+                raise ValueError('Unexpected Cook finalization response.')
+        if scoped_check and receipt.get('target') != args['target']:
+            raise ValueError('Git check returned a different target ref.')
         if receipt.get('state') == 'refused':
             raise ValueError(result.stdout.strip())
+    elif (name in FINALIZATION or scoped_check) and not result.returncode:
+        raise ValueError('Cook control returned no receipt.')
     if result.returncode:
         raise ValueError(result.stderr.strip()[:4000] or 'Supervision operation failed')
     if name == 'board':

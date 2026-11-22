@@ -8,14 +8,12 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 from chef_fixture import bind_chef
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 from ltc_launch import reserve, setup, task_lock, update
-from ltc_chef_tools import COMMANDS as CHEF_COMMANDS, INTEGERS, execute as chef_execute
 from ltc_registry import ensure_reports
 from ltc_worktree import ORIGIN_MARKER, WEEK, directory_identity, git_dir, project_identity, record_creation
 
@@ -150,7 +148,7 @@ runpy.run_path(path, run_name='__main__')
     def git(self, *args, checkout=None):
         return subprocess.check_output(['git', '-C', checkout or self.project, *args], text=True).strip()
 
-    def managed(self):
+    def managed(self, *, delivered=False):
         delivery = 'test-managed-delivery'
         admin = git_dir(self.worktree)
         (admin / ORIGIN_MARKER).write_text(delivery)
@@ -159,11 +157,13 @@ runpy.run_path(path, run_name='__main__')
             ensure_reports(conn)
             reserve(conn, 1, delivery, 'cook', project_identity(self.project), [], 1, None, None)
             now = time.time()
-            update(conn, 1, git_ready_at=now, ack_at=now, stage='acknowledged', terminal_intent_at=now,
+            update(conn, 1, git_ready_at=now, ack_at=None if delivered else now, delivery_at=now,
+                   stage='delivered' if delivered else 'acknowledged', terminal_intent_at=now,
                    git_admin=json.dumps(directory_identity(admin)), git_tree=json.dumps(directory_identity(self.worktree)))
             conn.execute('UPDATE worktree_origins SET token=?', (delivery,))
-            conn.execute("""INSERT INTO cook_reports(run_id,outcome,validation,review_url)
-                            VALUES (1,'Reviewed','checks passed','')""")
+            if not delivered:
+                conn.execute("""INSERT INTO cook_reports(run_id,outcome,validation,review_url)
+                                VALUES (1,'Reviewed','checks passed','')""")
         self.labels.update({'ltc.generation': '1', 'ltc.delivery': delivery})
         self.state.write_text(json.dumps({'address': 't1', 'state': 'live', 'status': {'state': 'idle'},
                                           'labels': self.labels}))
@@ -884,44 +884,112 @@ runpy.run_path(path, run_name='__main__')
             self.assertEqual(backup.execute('PRAGMA foreign_key_check').fetchall(), [])
             self.assertIsNone(original.execute("SELECT 1 FROM sqlite_master WHERE name='finalization_schema'").fetchone())
 
-    def test_chef_finalization_contract_through_project_bound_execution(self):
-        self.managed()
+    def test_chef_finalization_over_production_mcp(self):
+        self.managed(delivered=True)
         env = self.env | {'HC_TERMINAL_ID': 'chef', 'HC_SESSION': 'my-session'}
         env.pop('HC_SOCKET')
         bind_chef(env, 'sp1')
-        target = 'refs/heads/main'
+        server = [sys.executable, '-I', '-B', ROOT / 'bin/ltc_chef_tools.py',
+                  'codex', self.db, 'app', self.project]
+
+        def rpc(method, **params):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
+            response = subprocess.run(server, input=json.dumps(request) + '\n', env=env,
+                                      text=True, capture_output=True, check=True, timeout=20)
+            return json.loads(response.stdout)['result']
+
+        def invoke(name, *, error=False, structured=True, **arguments):
+            result = rpc('tools/call', name=name, arguments=arguments)
+            self.assertEqual(bool(result.get('isError')), error, result)
+            output = result['content'][0]['text']
+            return json.loads(output) if structured else output
+
+        tools = {tool['name']: tool['inputSchema'] for tool in rpc('tools/list')['tools']}
+        expected = {
+            'cook_authorize': {'run_id', 'report_id', 'approval', 'source_tree', 'target', 'target_before'},
+            'cook_finalize': {'run_id', 'source_commit', 'target_after'},
+            'cook_finalization_status': {'run_id'},
+        }
+        for name, required in expected.items():
+            self.assertEqual(set(tools[name]['required']), required)
+            self.assertFalse(tools[name]['additionalProperties'])
+        self.assertNotIn('cache-use', tools)
+        self.assertIn('target', tools['check']['properties'])
+        self.assertEqual(tools['cook_authorize']['properties']['supersedes']['type'], 'integer')
+        self.assertEqual(invoke('cook_finalization_status', run_id=1)['state'], 'not_authorized')
+        self.assertIn('missing', invoke('cook_authorize', run_id=1, error=True, structured=False))
+        self.assertIn('full Git object ID', invoke('cook_finalize', run_id=1, error=True, structured=False,
+                                                  source_commit='HEAD', target_after='a' * 40))
+        self.assertIn('local branch', invoke('check', run_id=1, target='origin/main',
+                                             error=True, structured=False))
+
+        target = 'refs/heads/release'
+        self.git('branch', 'release')
         target_before = self.git('rev-parse', target)
         (self.worktree / 'file').write_text('reviewed')
         self.git('add', 'file', checkout=self.worktree)
         source_tree = self.git('write-tree', checkout=self.worktree)
-        routes = {
-            'check': ('ltc-cook-control check', ('run_id',), ('target',)),
-            'cook_authorize': ('ltc-cook-control authorize', ('run_id',),
-                               ('report_id', 'approval', 'source_tree', 'target', 'target_before', 'supersedes')),
-            'cook_finalize': ('ltc-cook-control finalize', ('run_id',), ('source_commit', 'target_after')),
-            'cook_finalization_status': ('ltc-cook-control finalization-status', ('run_id',), ()),
-        }
+        cook_env = env | {'HC_TERMINAL_ID': 't1'}
+        acknowledged = subprocess.check_output([ROOT / 'bin/ltc-launch-ack', '--db', self.db,
+                                                self.labels['ltc.delivery']], cwd=self.worktree,
+                                               env=cook_env, text=True, timeout=20)
+        self.assertTrue(json.loads(acknowledged)['acknowledged'])
 
-        def invoke(name, **arguments):
-            return json.loads(chef_execute(name, arguments, self.db, 'app', self.project, 'codex', {}))
+        def report(outcome, validation):
+            output = subprocess.check_output([ROOT / 'bin/ltc-report', '--outcome', outcome,
+                                              '--validation', validation], cwd=self.worktree,
+                                             env=cook_env, text=True, timeout=20)
+            return json.loads(output)['report_id']
 
-        # The production broker has no routes for these commands until #99 is integrated.
-        with patch.dict(CHEF_COMMANDS, routes), patch('ltc_chef_tools.INTEGERS', INTEGERS | {'supersedes'}), \
-                patch.dict(os.environ, env, clear=True):
-            self.assertEqual(invoke('check', run_id=1, target=target)['main_commit'], target_before)
-            approval = invoke('cook_authorize', run_id=1, report_id=1, approval='fixture-acceptance',
-                              source_tree=source_tree, target=target, target_before=target_before)
-            self.assertEqual(approval['state'], 'authorized')
-            self.git('commit', '-qm', 'reviewed', checkout=self.worktree)
-            source = self.git('rev-parse', 'HEAD', checkout=self.worktree)
-            self.git('merge', '--ff-only', source)
-            invoke('task_update', task_id=1, status='done')
-            with self.assertRaisesRegex(ValueError, 'outside the assigned project'):
-                invoke('cook_finalize', run_id=999, source_commit=source, target_after=source)
-            completed = invoke('cook_finalize', run_id=1, source_commit=source, target_after=source)
-            self.assertEqual(completed['state'], 'completed')
-            self.assertEqual(invoke('cook_finalization_status', run_id=1), completed)
+        report_id = report('Reviewed', 'tests passed, source tree ' + source_tree)
+        self.assertEqual(invoke('check', run_id=1, target=target)['target_commit'], target_before)
+        authority = dict(run_id=1, report_id=report_id, approval='fixture-acceptance', source_tree=source_tree,
+                         target=target, target_before=target_before)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_runs SET space='unrelated'")
+        self.assertIn('current project Space', invoke('cook_authorize', error=True, structured=False, **authority))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_runs SET space='sp1'")
+        self.assertEqual(invoke('cook_authorize', **authority)['state'], 'authorized')
+
+        cache = Path(self.managed_command('cache-create')['cache'])
+        (cache / 'dependency').write_text('fixture')
+        self.managed_command('cache-seal', '--recipe=fixture')
+        self.git('commit', '-qm', 'reviewed', checkout=self.worktree)
+        source = self.git('rev-parse', 'HEAD', checkout=self.worktree)
+        self.git('switch', 'release')
+        self.git('merge', '--ff-only', source)
+        integrated_report = report('Integrated', f'{source} to {target} at {source}')
+        check = invoke('check', run_id=1, target=target)
+        self.assertEqual((check['target_commit'], check['worktree_commit']), (source, source))
+        invoke('task_update', task_id=1, status='done')
+        integration = dict(source_commit=source, target_after=source)
+        self.assertIn('outside the assigned project', invoke('cook_finalize', run_id=999,
+                                                           error=True, structured=False, **integration))
+        with task_lock(self.db.resolve(), 1):
+            busy = invoke('cook_finalize', run_id=1, error=True, **integration)
+        self.assertEqual(busy['state'], 'busy')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET generation=2')
+        blocked = invoke('cook_finalize', run_id=1, error=True, **integration)
+        self.assertEqual(blocked['state'], 'blocked')
+        self.assertIn('different Cook or launch identity', blocked['reason'])
+        self.assertEqual(invoke('cook_finalization_status', run_id=1)['state'], 'blocked')
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET generation=1')
+        completed = invoke('cook_finalize', run_id=1, **integration)
+        self.assertEqual(completed['state'], 'completed')
+        self.assertEqual(invoke('cook_finalization_status', run_id=1), completed)
+        self.assertEqual(invoke('cook_finalize', run_id=1, **integration), completed)
+        self.assertEqual(invoke('cook_authorize', **authority), completed)
+        self.assertFalse(self.state.exists())
         self.assertFalse(self.worktree.exists())
+        self.assertFalse(cache.exists())
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT id FROM cook_reports ORDER BY id').fetchall(),
+                             [(report_id,), (integrated_report,)])
 
 
 if __name__ == '__main__':

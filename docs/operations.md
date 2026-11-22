@@ -207,7 +207,7 @@ bin/ltc-cook-control cache-seal --recipe='How to reconstruct these files from pi
 
 ### Chef MCP connection for managed finalization
 
-The CLI and fixture coverage are available in #101. Production MCP registration depends on the Chef tools from #99. Until that connection ships, the registry operator can use the guarded CLI after the Chef relays the user's acceptance. All callable tools below use the existing live Chef binding and project/run checks. Keep the configured registry and member checkout implicit, use fixed argv without a shell and reject extra fields. Require positive integer IDs and full lowercase Git object IDs. Forward the CLI's structured response only after validating its `run_id`, `task_id` and `worktree` against the registered run.
+Use `check` with the exact target before recording acceptance and again after the Cook integrates the approved commit. The targeted result includes `target_commit` and `worktree_commit`. Call `cook_authorize` after the user accepts the identified report, tree and target, then relay the scoped authorization to the Cook. After verifying the integrated result, recording the outcome and marking the task done, call `cook_finalize` with the verified commit IDs. The project-bound tools verify the active Chef, project, Space, task and member using the configured registry. They run fixed commands and reject extra fields.
 
 | MCP tool | Fields | Fixed CLI route |
 | --- | --- | --- |
@@ -216,7 +216,7 @@ The CLI and fixture coverage are available in #101. Production MCP registration 
 | `cook_finalize` | Required `run_id`, `source_commit`, `target_after` | `ltc-cook-control finalize --source-commit=OID --target-after=OID -- RUN_ID` |
 | `cook_finalization_status` | Required `run_id` | `ltc-cook-control finalization-status -- RUN_ID` |
 
-Return verified `authorized`, `closing`, `completed` and `not_authorized` records as results. Preserve the verified JSON body for exit 1 with `blocked` or `busy`, using the broker's error response so the Chef can read the reason and phase evidence. Unexpected failure output is an error. Apply current Space and member checks to all four routes and exclude cache execution and permanent discard from this contract. After #99, register the production routes and exercise tools/list and tools/call with the normal bound Chef fixture. Check schema requirements, wrong project and Space, stale generation, structured refusal and successful retries. The #101 contract test registers the proposed routes in the fixture only and runs the existing project-bound executor through approval, integration and completion.
+The broker verifies `run_id`, `task_id` and `worktree` before returning a finalization receipt. A refused or busy call returns the verified JSON in the MCP error response, including the reason and saved phase timestamps. Use `cook_finalization_status` after an interruption or to check what remains. The registry operator handles cache execution and explicitly authorized permanent discard through their dedicated CLI commands.
 
 ### Legacy closure and retained worktrees
 

@@ -450,6 +450,9 @@ def main():
                 checkout = select_checkout(conn, run)
                 target_tip(checkout, args.target)
             report = inspect(checkout, run['worktree'], run['base'], target=args.target)
+            if args.target is not None:
+                report.update(run_id=run['id'], task_id=run['task_id'], target=args.target,
+                              target_commit=report['main_commit'])
             if member:
                 report['member'] = member['name']
             print(json.dumps(report, ensure_ascii=False))

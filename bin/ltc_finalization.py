@@ -391,7 +391,8 @@ def run_command(db, args):
         run = get_run(conn, args.run_id)
         with task_lock(db, run['task_id']) as fd:
             if fd is None:
-                return {**show(run, receipt(conn, run['id'])), 'state': 'busy'}, 1
+                return {**show(run, receipt(conn, run['id'])), 'state': 'busy',
+                        'reason': 'Another operation is active for this task'}, 1
             run = get_run(conn, args.run_id)
             run['_operation_fd'] = fd
             migrate(conn)
@@ -403,6 +404,9 @@ def run_command(db, args):
                 if saved and saved['completed_at'] and args.command == 'finalize':
                     if (args.source_commit, args.target_after) != (saved['source_commit'], saved['target_after']):
                         raise ValueError('This Cook run was finalized for a different integration')
+                    return show(run, saved), 0
+                if saved and saved['completed_at'] and args.command == 'authorize':
+                    authorize(conn, run, json.loads(saved['identity']), args)
                     return show(run, saved), 0
                 identity = managed_identity(conn, run, project)
                 if args.command in CACHE_COMMANDS:
