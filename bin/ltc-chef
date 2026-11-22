@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from ltc_login import BOOT_ID, remember_attempt, resume_at_login
+from ltc_login import BOOT_ID, remember_attempt, resume_at_login, space_folder_warning
 from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 from ltc_harness import toml_value
 from ltc_prompt import short_instructions
@@ -140,6 +140,11 @@ def main():
             path = Path(project['path'])
             if not path.is_dir():
                 raise ValueError('Project checkout is unavailable')
+            if args.login_recovery:
+                path = path.resolve(strict=True)
+                warning = space_folder_warning(space, path)
+                if warning:
+                    report['warnings'] = [warning]
             installation = path.resolve() == ROOT
             labels = {project['name']}
             if installation:

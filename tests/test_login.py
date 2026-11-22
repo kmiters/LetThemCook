@@ -108,7 +108,8 @@ class LoginJobTest(unittest.TestCase):
             self.assertEqual(argv[-2:], ['--login-recovery', '2.0'])
             self.assertNotIn('HC_TERMINAL_ID', kwargs['env'])
             self.assertNotIn('HC_SOCKET', kwargs['env'])
-            return reply(argv, output='[{"project":"Boss","status":"already_present","detail":"private"}]')
+            return reply(argv, output='[{"project":"Boss","status":"already_present","detail":"private",'
+                                      '"warnings":["Space folder differs"]}]')
 
         with (patch('ltc_login.boot_id', return_value='2.0'),
               patch('ltc_login.command', side_effect=desktop),
@@ -118,9 +119,11 @@ class LoginJobTest(unittest.TestCase):
             ready = True
             result = ltc_login.tick(self.db, self.app)
         self.assertEqual(sum(argv[0] == '/usr/bin/open' for argv in calls), 1)
-        self.assertEqual(result['projects'], [{'project': 'Boss', 'status': 'already_present'}])
+        self.assertEqual(result['projects'], [{'project': 'Boss', 'status': 'already_present',
+                                               'warnings': ['Space folder differs']}])
         ltc_login.record_status(self.db, result)
         self.assertEqual(ltc_login.recovery_status(self.db)['state'], 'reconciled')
+        self.assertEqual(ltc_login.recovery_status(self.db)['projects'], result['projects'])
 
     def test_does_not_reopen_desktop_after_observing_it_ready(self):
         responses = [reply([]), reply([], output='[]'), reply([], 1)]
@@ -185,12 +188,19 @@ class ChefResumeTest(unittest.TestCase):
         hc.chmod(0o700)
         args = self.root / 'tab-args.json'
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'], HC_SESSION='default',
-                   FIXTURE_ARGS=str(args), FIXTURE_SPACE=json.dumps({'spaces': [self.space]}))
+                   FIXTURE_ARGS=str(args),
+                   FIXTURE_SPACE=json.dumps({'spaces': [dict(self.space, folder=str(self.root))]}))
         env.pop('HC_SOCKET', None)
         cmd = [ROOT / 'bin/ltc-chef', '--db', self.db, '--login-recovery', '5.0']
         launch = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
-        self.assertEqual(json.loads(launch.stdout)[0]['status'], 'started')
+        result = json.loads(launch.stdout)[0]
+        self.assertEqual(result['status'], 'started')
+        self.assertEqual(result['warnings'], ['Herdr Space saved folder differs from the registered Chef checkout'])
         tab = json.loads(args.read_text())
+        self.assertEqual(tab[:2], ['do', 'tab.new'])
+        self.assertEqual(tab[tab.index('--space') + 1], 'sp1')
+        self.assertEqual(tab[tab.index('--folder') + 1], str(self.project))
+        self.assertEqual(tab[tab.index('--focus') + 1], 'false')
         native = json.loads(tab[tab.index('--argv') + 1])
         self.assertIn('--ltc-policy', native)
         self.assertEqual(native[native.index('resume') + 1], NATIVE)
@@ -198,3 +208,33 @@ class ChefResumeTest(unittest.TestCase):
         repeat = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertIn('attempted this boot', json.loads(repeat.stdout)[0]['error'])
         self.assertFalse(args.exists())
+
+        env['FIXTURE_SPACE'] = json.dumps({'spaces': [dict(
+            self.space, folder=str(self.root), tabs=[{'id': 'existing', 'name': 'Chef @ fixture'}]
+        )]})
+        observed = subprocess.run([*cmd[:-1], '6.0'], capture_output=True, text=True, env=env, check=True)
+        existing = json.loads(observed.stdout)[0]
+        self.assertEqual(existing['status'], 'migration_required')
+        self.assertEqual(existing['tabs'], ['existing'])
+        self.assertEqual(existing['warnings'], result['warnings'])
+        self.assertFalse(args.exists())
+
+    def test_mismatched_folder_does_not_relax_recovery_evidence(self):
+        space = dict(self.space, folder=str(self.root))
+        with patch.dict(os.environ, {'HC_SESSION': 'default', 'HC_SOCKET': ''}):
+            with patch('ltc_login.command') as herdr:
+                for changed in (dict(space, id='other'), dict(space, machine='remote')):
+                    with self.assertRaisesRegex(ValueError, 'pinned local Chef Space'):
+                        ltc_login.resume_at_login(self.db, self.scope, changed, '1.0')
+                with self.assertRaisesRegex(ValueError, 'checkout, harness or session'):
+                    ltc_login.resume_at_login(self.db, dict(self.scope, path=str(self.root)), space, '1.0')
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute('UPDATE chef_policy_receipts SET created_ms=41')
+                with self.assertRaisesRegex(ValueError, 'No matching policy receipt'):
+                    ltc_login.resume_at_login(self.db, self.scope, space, '1.0')
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute('DELETE FROM chef_login_sessions')
+                    self.assertEqual(conn.execute('SELECT COUNT(*) FROM chef_login_attempts').fetchone()[0], 0)
+                with self.assertRaisesRegex(ValueError, 'No verified native'):
+                    ltc_login.resume_at_login(self.db, self.scope, space, '1.0')
+                herdr.assert_not_called()

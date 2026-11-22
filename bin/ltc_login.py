@@ -203,12 +203,25 @@ def remember_attempt(db, project, boot, state):
             WHERE chef_login_attempts.boot!=excluded.boot''', (project, boot, state))
 
 
+def space_folder_warning(space, checkout):
+    folder = space.get('folder')
+    if not isinstance(folder, str) or not Path(folder).is_absolute():
+        return 'Herdr Space has no usable saved folder'
+    try:
+        if Path(folder).resolve() == checkout:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return 'Herdr Space has no usable saved folder'
+    return 'Herdr Space saved folder differs from the registered Chef checkout'
+
+
 def resume_at_login(db, project, space, boot):
     from ltc_endpoint import chef_binding
+    if not project['space'] or space.get('id') != project['space'] or space.get('machine') or os.environ.get('HC_SOCKET'):
+        raise ValueError('Herdr Space does not match the pinned local Chef Space')
     path = Path(project['path']).resolve(strict=True)
-    folder = space.get('folder')
-    if not isinstance(folder, str) or Path(folder).resolve() != path:
-        raise ValueError('Herdr Space folder differs from the registered Chef checkout')
+    if not path.is_dir():
+        raise ValueError('Project checkout is unavailable')
     if any((tab.get('name') or '').startswith(('Chef @ ', '👨‍🍳 Chef @ ')) for tab in space.get('tabs', [])):
         raise ValueError('Another Chef-like tab is present in this Space')
     with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True, timeout=5)) as conn, conn:
@@ -223,6 +236,13 @@ def resume_at_login(db, project, space, boot):
         if (row['space'], row['checkout'], row['harness'], row['hc_session']) != (
                 project['space'], str(path), project['chef_harness'], os.environ.get('HC_SESSION') or 'default'):
             raise ValueError('Saved Chef conversation does not match this local Space, checkout, harness or session')
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chef_policy_receipts'").fetchone():
+            raise ValueError('No matching policy receipt for the saved Chef conversation')
+        if not conn.execute('''SELECT 1 FROM chef_policy_receipts WHERE project_id=? AND space=?
+            AND hc_session=? AND terminal=? AND created_ms=? AND root=? AND harness=? AND version=?''',
+                            (project['id'], row['space'], row['hc_session'], row['terminal'],
+                             row['birth'], str(path), row['harness'], VERSION)).fetchone():
+            raise ValueError('No matching policy receipt for the saved Chef conversation')
         try:
             binding = chef_binding(conn, project['id'])
         except ValueError:
@@ -298,7 +318,7 @@ def tick(db, bundle):
     if not result.stdout.strip():
         raise ValueError('Chef login reconciliation did not return project results')
     projects = json.loads(result.stdout)
-    fields = ('project', 'space', 'status', 'error', 'action')
+    fields = ('project', 'space', 'status', 'error', 'action', 'warnings')
     return {'state': 'reconciled', 'projects': [
         {field: entry[field] for field in fields if field in entry} for entry in projects
     ]}

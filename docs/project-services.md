@@ -163,9 +163,12 @@ operator's control.
 The Chef job opens the installed Herdr app when needed, once per Mac boot,
 then reconciles its local Spaces. It uses the existing guarded launcher
 for the Boss and project Chefs. A matching existing tab is preserved.
-A missing Chef is resumed only when a native hook recorded its exact
-session through a verified policy receipt and Herdr confirms the prior
-terminal is absent. A repeated or uncertain launch attempt is held for
+A missing Chef is resumed only in the project's pinned local Space, using
+the canonical registered checkout. The native hook must have recorded
+the exact session through a matching policy receipt, and Herdr must confirm
+the prior terminal is absent. A different or missing saved Space folder
+appears as a warning in `ltc-login status`. New Chef terminals receive the
+registered checkout explicitly. A repeated or uncertain launch attempt is held for
 inspection during that boot. Use `--herdr-bundle /path/to/Herdr.app` if the
 app cannot be located from the installed CLI.
 
