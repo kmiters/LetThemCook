@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Queue and supervise project branch services and visual task previews."""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import signal
+import sqlite3
+import sys
+import time
+
+from ltc_services import (
+    ERRORS, Manager, branch_spec, initialize, locked, preview_spec,
+    private_runtime, queue, reap_snapshots, registry, service_db, status_rows,
+)
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--db', type=Path, default=os.environ.get('LTC_DB', ROOT / '.letthemcook/registry.sqlite3'))
+    sub = cli.add_subparsers(dest='command', required=True)
+    preview = sub.add_parser('preview', help='Queue an approved visual preview for an assigned run')
+    deploy = sub.add_parser('deploy', help='Queue the exact locally integrated branch revision')
+    for registration in (preview, deploy):
+        registration.add_argument('project', type=int, help='Project ID')
+        registration.add_argument('--profile', type=Path, required=True)
+        registration.add_argument('--retry', action='store_true', help='Reset the retry budget for this request')
+    preview.add_argument('task', type=int)
+    preview.add_argument('run', type=int)
+    deploy.add_argument('branch')
+    deploy.add_argument('revision')
+    deploy.add_argument('--member')
+    stop = sub.add_parser('stop', help='Withdraw the recorded service')
+    stop.add_argument('key')
+    sub.add_parser('status', help='Return service observations as JSON')
+    for command in ('run', 'launch-agent'):
+        worker = sub.add_parser(command)
+        worker.add_argument('--tailscale', help='Path to the trusted Tailscale executable')
+    return cli
+
+
+def launch_agent(db, tailscale):
+    label = 'com.letthemcook.services.' + hashlib.sha256(os.fsencode(db)).hexdigest()[:16]
+    args = [sys.executable, str(ROOT / 'bin/ltc-services'), '--db', str(db), 'run']
+    if tailscale:
+        args.extend(['--tailscale', tailscale])
+    plistlib.dump({
+        'Label': label, 'ProgramArguments': args, 'RunAtLoad': True, 'KeepAlive': True,
+        'ThrottleInterval': 10, 'WorkingDirectory': str(ROOT),
+        'EnvironmentVariables': {'PATH': os.environ.get('PATH', os.defpath)},
+    }, sys.stdout.buffer)
+
+
+def run(db, source, store, tailscale):
+    runtime = private_runtime(db)
+    with closing(os.fdopen(locked(runtime), 'rb')) as lock:
+        reap_snapshots(runtime)
+        manager = Manager(source, store, runtime, lock.fileno(), tailscale or 'tailscale')
+        stopping = False
+
+        def shutdown(*_):
+            nonlocal stopping
+            stopping = True
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, shutdown)
+        try:
+            while not stopping:
+                manager.tick()
+                for _ in range(20):
+                    if stopping:
+                        break
+                    time.sleep(0.1)
+        finally:
+            manager.close()
+
+
+def main():
+    args = parser().parse_args()
+    db = args.db.expanduser().resolve(strict=True)
+    path = service_db(db)
+    command = args.command
+    if command == 'status':
+        rows = []
+        if path.exists():
+            with closing(registry(path, readonly=True)) as store:
+                rows = list(status_rows(store))
+        print(json.dumps({'services': rows}))
+        return
+    if command == 'launch-agent':
+        launch_agent(db, args.tailscale or shutil.which('tailscale'))
+        return
+
+    os.umask(0o077)
+    with closing(registry(db, readonly=True)) as source, closing(registry(path)) as store:
+        initialize(store)
+        if command == 'run':
+            run(db, source, store, args.tailscale)
+        elif command == 'stop':
+            with store:
+                updated = store.execute('''UPDATE services SET enabled=0, generation=generation+1
+                    WHERE key=? AND enabled=1''', (args.key,))
+                if not updated.rowcount and not store.execute('SELECT 1 FROM services WHERE key=?', (args.key,)).fetchone():
+                    raise ValueError('Unknown service key')
+            print(json.dumps({'key': args.key, 'requested': 'stop'}))
+        else:
+            key, spec = (preview_spec if command == 'preview' else branch_spec)(source, args)
+            queue(store, key, spec, retry=args.retry)
+            print(json.dumps({'key': key, 'requested': command}))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (*ERRORS, sqlite3.Error) as error:
+        sys.exit(f'ltc-services: {error}')
