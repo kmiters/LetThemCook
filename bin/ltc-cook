@@ -8,7 +8,7 @@ import sys
 
 from ltc_harness import EFFORTS
 from ltc_routing import add_dispatch_options
-from ltc_prompt import ROLES
+from ltc_launch import add_options
 from ltc_workspace import member_for_task
 from ltc_registry import format_task, get_brief
 
@@ -23,8 +23,9 @@ def main():
     parser.add_argument('legacy_profile', nargs='?', metavar='profile')
     parser.add_argument('--profile', help='Cook complexity profile')
     parser.add_argument('--harness', choices=EFFORTS, help='Cook CLI')
-    parser.add_argument('--role', choices=ROLES, help='Cook specialization (default: generic)')
+    parser.add_argument('--role', help='Cook specialization (default: generic)')
     add_dispatch_options(parser)
+    add_options(parser)
     parser.add_argument('--short-prompts', action='store_true', help='Use short-v1 for an enrolled prompt candidate')
     parser.add_argument('--config', help='JSON configuration')
     args = parser.parse_args()
@@ -61,7 +62,9 @@ def main():
                '--task', format_task(task), '--chef', chef, '--task-id', task_id]
     for key, value in (('--profile', args.profile or args.legacy_profile), ('--harness', args.harness),
                        ('--role', args.role), ('--config', args.config),
-                       ('--routing-reason', args.routing_reason), ('--routing-note', args.routing_note)):
+                       ('--routing-reason', args.routing_reason), ('--routing-note', args.routing_note),
+                       ('--model', args.model), ('--reasoning-effort', args.reasoning_effort),
+                       ('--route-note', args.route_note), ('--recovery-note', args.recovery_note)):
         if value is not None:
             command.append(key + '=' + value)
     if args.short_prompts:

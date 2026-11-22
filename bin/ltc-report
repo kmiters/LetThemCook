@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from ltc_registry import ensure_reports, review_url
-from ltc_status import inspect_terminal
+from ltc_status import inspect_terminal, launch_evidence
 from ltc_workspace import member_for_run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +44,7 @@ def main():
         if not row:
             raise ValueError('No recorded Cook matches this session and address')
         run = dict(row)
+        run['launch'] = launch_evidence(conn, run['id'])
         member_for_run(conn, run)
         status, _ = inspect_terminal(run, run['token'])
         if status['state'] != 'live':

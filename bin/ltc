@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create an isolated Cook worktree and launch it in Herdr Desktop."""
 import argparse
+from contextlib import closing
 from dataclasses import asdict
 import json
 import os
@@ -13,18 +14,20 @@ from pathlib import Path
 
 from ltc_endpoint import verify_callback
 from ltc_harness import EFFORTS, resolve_route
-from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs, verify_short_assignment
+from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run, reject, reserve,
+                        routed, setup, task_lock)
+from ltc_pilot_evidence import record_inputs, verify_short_assignment
 from ltc_prompt import ROLES, cook_instructions, record_short_brief, short_brief
 from ltc_routing import RoutingDecision, add_dispatch_options, requires_handoff
 from ltc_workspace import check_member_worktree, checked_member_path, member_for_task, member_prompt
 from ltc_registry import connect, cook_reporting_context, ensure_runs, get_brief, start_run, terminal_name
-from ltc_worktree import record_creation
+from ltc_worktree import exclude_runtime, project_identity
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run(argv, cwd=None):
-    return subprocess.run(argv, cwd=cwd, text=True, capture_output=True, check=True)
+def run(argv):
+    return subprocess.run(argv, text=True, capture_output=True, check=True, timeout=30)
 
 
 def main():
@@ -35,7 +38,8 @@ def main():
     parser.add_argument('--harness', choices=EFFORTS, help='Cook CLI (default from config, otherwise codex)')
     parser.add_argument('--profile', help='Configured Cook model profile')
     add_dispatch_options(parser)
-    parser.add_argument('--role', choices=ROLES, default='generic', help='Cook specialization')
+    add_options(parser)
+    parser.add_argument('--role', default='generic', help='Cook specialization')
     parser.add_argument('--task', required=True, help='Self-contained task brief')
     parser.add_argument('--base', default='HEAD', help='Committed base (default: HEAD)')
     parser.add_argument('--chef', help='Parent Chef terminal address (defaults to HC_TERMINAL_ID)')
@@ -49,160 +53,184 @@ def main():
     if args.short_prompts and (args.task_id is None or not (args.chef or os.environ.get('HC_TERMINAL_ID'))):
         parser.error('short-v1 requires a registered task and verified Chef')
 
-    config_path = Path(args.config).resolve()
-    config = json.loads(config_path.read_text())
-    if args.routing_reason and args.task_id is None:
-        raise ValueError('--routing-reason requires a registered task')
-    decision = RoutingDecision.initial(config, args.profile, args.harness, args.routing_reason, args.routing_note)
-    project = Path(run(['git', '-C', args.project, 'rev-parse', '--show-toplevel']).stdout.strip()).resolve()
-    base = run(['git', '-C', str(project), 'rev-parse', '--verify', '--end-of-options', args.base + '^{commit}']).stdout.strip()
-    target = project / '.letthemcook' / 'worktrees' / args.name
-    changes = run(['git', '-C', str(project), 'status', '--porcelain']).stdout
+    if args.task_id is None:
+        if args.chef or args.routing_reason or args.recovery_note:
+            raise ValueError('Chef callbacks, routing and recovery require a registered --task-id')
+        return standalone(args)
 
-    context = ''
-    conn = None
-    run_id = None
-    member = None
-    if args.task_id is not None:
-        db_path = Path(args.db).expanduser().resolve()
-        if not db_path.is_file():
-            raise ValueError(f'Registry not found: {db_path}')
-        conn = connect(db_path)
-        conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute('''SELECT projects.id, projects.path, projects.space, tasks.title, tasks.status,
-            projects.name, tasks.description FROM tasks JOIN projects ON projects.id = tasks.project_id
-            WHERE tasks.id = ?''', (args.task_id,)).fetchone()
-        if row is None or row[2] != args.space:
-            raise ValueError('Task, project checkout and Space do not match the registry')
-        if row[4] in ('done', 'cancelled'):
-            raise ValueError('A finished or cancelled task cannot be dispatched')
-        ensure_runs(conn)
-        member = member_for_task(conn, row[0], args.task_id)
-        checkout = checked_member_path(member, row[1]) if member else Path(row[1]).resolve()
-        if project != checkout:
-            raise ValueError('Task, project checkout and Space do not match the registry')
-        if member:
-            check_member_worktree(checkout, target)
-            context += member_prompt(member, row[1])
-        context += cook_reporting_context(db_path, ROOT, row[5])
+    db = Path(args.db).expanduser().resolve()
+    if not db.is_file():
+        raise ValueError(f'Registry not found: {db}')
+    with closing(connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        # Do not allocate a lock or write rejection evidence for a foreign scope.
+        task, member, project = scope(conn, args)
         args.chef = args.chef or os.environ.get('HC_TERMINAL_ID')
-        if args.chef or args.routing_reason:
-            verify_callback(conn, row[0], args.chef)
-    elif args.chef:
-        raise ValueError('A Chef callback requires a registered --task-id')
-    else:
-        context += '\nLetThemCook directory: ' + str(ROOT)
-    route = None
-    failure = 'route_resolution'
+        with task_lock(db, args.task_id) as fd:
+            if fd is None:
+                return busy(conn, args.task_id)
+            return registered(conn, fd, db, args, task, member, project)
+
+
+def scope(conn, args):
+    task = conn.execute("""SELECT projects.id, projects.path, projects.space, tasks.title, tasks.status,
+        projects.name, tasks.description FROM tasks JOIN projects ON projects.id = tasks.project_id
+        WHERE tasks.id = ?""", (args.task_id,)).fetchone()
+    if task is None or task['space'] != args.space:
+        raise ValueError('Task, project checkout and Space do not match the registry')
+    member = member_for_task(conn, task['id'], args.task_id)
+    project = checked_member_path(member, task['path']) if member else Path(task['path']).resolve()
+    actual = Path(run(['git', '-C', args.project, 'rev-parse', '--show-toplevel']).stdout.strip()).resolve()
+    if project != actual:
+        raise ValueError('Task, project checkout and Space do not match the registry')
+    return task, member, project
+
+
+def settings(args):
+    path = Path(args.config).resolve()
+    config = json.loads(path.read_text())
+    decision = RoutingDecision.initial(config, args.profile, args.harness, args.routing_reason, args.routing_note)
+    return path, config, decision
+
+
+def registered(conn, fd, db, args, task, member, project):
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        ensure_runs(conn)
+        setup(conn)
+    existing = current(conn, args.task_id)
+    launch = lookup(conn, existing['id']) if existing else None
+    session = os.environ.get('HC_SESSION') or 'default'
+    member_id = member['id'] if member else None
+    if existing and (existing['project_id'], existing.get('member_id'), existing['space'], existing['hc_session']) != (
+            task['id'], member_id, args.space, session):
+        raise ValueError('Existing launch has a different project, member, Space or Herdr session')
+    if task['status'] in ('done', 'cancelled'):
+        raise ValueError('A finished or cancelled task cannot be dispatched')
+    if os.environ.get('HC_SOCKET'):
+        raise ValueError('Cannot dispatch a registered task with an HC_SOCKET override')
     try:
+        if args.chef or args.routing_reason:
+            verify_callback(conn, task['id'], args.chef)
+        if args.recovery_note and (not launch or not args.chef):
+            raise ValueError('--recovery-note requires an existing launch and a verified Chef')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        reject(conn, args.task_id, 'chef_binding_unverified')
+        raise
+    policy_handoff = (existing and args.name != existing['name']
+                      and requires_handoff(conn, args.task_id, settings(args)[2]))
+    if policy_handoff:
+        _, config, decision = settings(args)
         route = resolve_route(config, decision.profile, decision.harness)
-        session_id = str(uuid4()) if conn is not None and route.harness == 'claude' else None
-        failure = 'dispatch_precondition'
-        if target.exists() or target.is_symlink():
-            raise ValueError(f'Worktree already exists: {target}; inspect it instead of retrying')
-        if conn is not None and requires_handoff(conn, args.task_id, decision):
-            raise ValueError('This routing task already has an allocated run; inspect it and use verified resume')
+        decision.record(conn, args.task_id, route, failure='dispatch_precondition')
+        conn.commit()
+    if existing and (not launch or existing.get('resumed_from') or policy_handoff):
+        print(json.dumps({'error': 'existing_run_requires_handoff', 'run_id': existing['id'],
+                          'worktree': existing['worktree'],
+                          'next_step': 'Use verified resume (ltc-resume) for a finished terminal.'}), file=sys.stderr)
+        return 1
+
+    member_name = member['name'] if member else None
+    token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
+    if launch and (launch['terminal_intent_at'] or launch['ack_at']):
+        measured = measured_run(conn, existing['id'])
+        result, code = Launch(conn, fd, existing, launch, project, token, args.chef, measured).execute(
+            None, retry=True, note=args.recovery_note)
+        print(json.dumps({**result, 'member': member_name}), file=sys.stderr if code else sys.stdout)
+        return code
+
+    target = Path(existing['worktree']) if existing else project / '.letthemcook' / 'worktrees' / args.name
+    if member:
+        check_member_worktree(project, target)
+    delivery = launch['delivery'] if launch else uuid4().hex
+    failure = 'role_unavailable'
+    decision = route = None
+    try:
+        if args.role not in ROLES:
+            raise ValueError('Invalid role (invalid choice). Choose from: ' + ', '.join(ROLES))
+        failure = 'route_resolution'
+        config_path, config, decision = settings(args)
+        route, decision = routed(args, resolve_route(config, decision.profile, decision.harness), decision)
+        session_id = existing['claude_session_id'] if existing else str(uuid4()) if route.harness == 'claude' else None
         failure = 'prompt_preparation'
         cook_prompt = cook_instructions(config, config_path.parent, args.role, short=args.short_prompts)
         if args.short_prompts:
-            verify_short_assignment(conn, row[0], args.task_id, config, route, args.role, cook_prompt)
-            brief = short_brief({'id': args.task_id, 'title': row[3], 'description': row[6],
+            verify_short_assignment(conn, task['id'], args.task_id, config, route, args.role, cook_prompt)
+            brief = short_brief({'id': args.task_id, 'title': task['title'], 'description': task['description'],
                                  'brief': get_brief(conn, args.task_id)})
             task_prompt = '\n\n# Assigned task data\n' + brief
         else:
             task_prompt = '\n\n# Task\n' + args.task
+        context = member_prompt(member, task['path']) if member else ''
+        context += cook_reporting_context(db, ROOT, task['name'])
         prompt = cook_prompt + task_prompt + '\n\nYour worktree: ' + str(target) + context
         failure = 'harness_preparation'
-        harness_cmd = route.command(prompt, claude_session_id=session_id)
-    except (OSError, KeyError, TypeError, ValueError):
-        if conn is not None:
+        harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id)
+        failure = 'git_preflight'
+        base = existing['base'] if existing else resolve_base(project, args.base)
+        repository = project_identity(project)
+        changes = run(['git', '-C', str(project), 'status', '--porcelain']).stdout
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        if decision is not None:
             decision.record(conn, args.task_id, route, failure=failure)
-            conn.commit()
-        raise
-    measured = False
-    if conn is not None:
-        run_id = start_run(conn, args.task_id, row[0], args.space, target, base,
-                           os.environ.get('HC_SESSION') or 'default', args.name, route, session_id, role=args.role)
-        decision.record(conn, args.task_id, route, run_id=run_id)
-        if args.short_prompts:
-            record_short_brief(conn, run_id, brief)
-        measured = record_inputs(conn, run_id, args.task_id, config, route, args.role,
-                                 cook_prompt, harness_cmd[-1], 'initial')
-        if member:
-            conn.execute('UPDATE cook_runs SET member_id = ? WHERE id = ?', (member['id'], run_id))
-        conn.commit()
-
-    def record(state, terminal=None, detail=None, first_message=None):
-        if conn is not None:
-            conn.execute('UPDATE cook_runs SET launch_state = ?, terminal = ?, detail = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', (state, terminal, detail, run_id))
-            if measured and terminal:
-                record_acknowledgment(conn, run_id, first_message)
-            conn.commit()
-
-    # Local exclude keeps all nested worktrees out of the main project's Git status.
-    try:
-        exclude = Path(run(['git', '-C', str(project), 'rev-parse', '--git-path', 'info/exclude']).stdout.strip())
-        if not exclude.is_absolute():
-            exclude = project / exclude
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        existing = exclude.read_text() if exclude.exists() else ''
-        rule = '/.letthemcook/'
-        if rule not in existing.splitlines():
-            with exclude.open('a') as file:
-                file.write(('\n' if existing and not existing.endswith('\n') else '') + rule + '\n')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        run(['git', '-C', str(project), 'worktree', 'add', '--detach', str(target), base])
-        if conn is not None:
-            record_creation(conn, run_id, target)
-            conn.commit()
-
-    except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
-        if conn is not None:
-            conn.rollback()
-        record('failed', detail=str(error))
+        reject(conn, args.task_id, failure)
         raise
 
-    display_name = terminal_name(row[3]) if conn is not None else args.name
-    cmd = ['hc', 'run', '--bg', '--no-notify', '--name', display_name, '--cwd', str(target), '--label', 'herdr.space=' + args.space]
-    if conn is not None:
-        token = conn.execute('SELECT token FROM registry_identity WHERE id = 1').fetchone()[0]
-        cmd += ['--label', 'ltc.registry=' + token, '--label', 'ltc.run=' + str(run_id),
-                '--label', 'ltc.task=' + str(args.task_id), '--label', 'ltc.project=' + str(row[0])]
-    if session_id:
-        cmd += ['--label', 'ltc.claude.session=' + session_id]
-    if member:
-        cmd += ['--label', 'ltc.member=' + str(member['id'])]
-    if args.chef:
-        cmd += ['--parent', args.chef]
+    if existing:
+        run_id = existing['id']
     else:
-        cmd += ['--no-parent']
-    cmd += ['--', *harness_cmd]
-    if measured:
-        record_dispatch(conn, run_id)
-    try:
-        launched = run(cmd)
-    except (subprocess.CalledProcessError, OSError) as error:
-        state = 'failed' if isinstance(error, FileNotFoundError) else 'unknown'
-        record(state, detail=str(error))
-        print(json.dumps({'error': 'launch_failed', 'run_id': run_id, 'worktree': str(target), 'base': base, 'detail': str(error), 'stderr': getattr(error, 'stderr', None)}), file=sys.stderr)
-        return 1
-    try:
-        herdr = json.loads(launched.stdout)
-        if not isinstance(herdr, dict) or not isinstance(herdr.get('address'), str) or not herdr['address']:
-            raise ValueError('Launch response has no terminal address')
-    except (ValueError, TypeError) as error:
-        record('unknown', detail=str(error))
-        print(json.dumps({'error': 'launch_response_unknown', 'run_id': run_id, 'worktree': str(target), 'detail': str(error), 'response': launched.stdout}), file=sys.stderr)
-        return 1
-    first_message = herdr.get('first_message')
-    state = 'delivery_failed' if isinstance(first_message, dict) and first_message.get('sent') is False else 'started'
-    try:
-        record(state, terminal=herdr['address'], detail=json.dumps(first_message) if first_message is not None else None,
-               first_message=first_message)
-    except sqlite3.Error as error:
-        print(json.dumps({'error': 'registry_update_failed', 'run_id': run_id, 'worktree': str(target), 'herdr': herdr, 'detail': str(error)}), file=sys.stderr)
-        return 1
-    print(json.dumps({'run_id': run_id, 'worktree': str(target), 'base': base, 'claude_session_id': session_id, 'member': member['name'] if member else None, 'role': args.role, **asdict(route), 'uncommitted_changes_excluded': bool(changes), 'herdr': herdr}))
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if current(conn, args.task_id):
+                raise ValueError('A run was reserved concurrently; retry the same command')
+            if conn.execute('SELECT 1 FROM cook_runs WHERE worktree=?', (str(target),)).fetchone():
+                raise ValueError('Worktree path already belongs to another recorded run')
+            run_id = start_run(conn, args.task_id, task['id'], args.space, target, base, session, args.name,
+                               route, session_id, role=args.role)
+            if member:
+                conn.execute('UPDATE cook_runs SET member_id=? WHERE id=?', (member_id, run_id))
+            reserve(conn, run_id, delivery, terminal_name(task['title']), repository, harness_cmd, 1, args.route_note, args.chef)
+            decision.record(conn, args.task_id, route, run_id=run_id)
+            if args.short_prompts:
+                record_short_brief(conn, run_id, brief)
+            record_inputs(conn, run_id, args.task_id, config, route, args.role,
+                          cook_prompt, harness_cmd[-1], 'initial')
+    measured = measured_run(conn, run_id)
+    result, code = Launch(conn, fd, current(conn, args.task_id), lookup(conn, run_id), project,
+                          token, args.chef, measured).execute(harness_cmd, retry=existing is not None,
+                                                              note=args.recovery_note)
+    print(json.dumps({**result, 'member': member_name, 'uncommitted_changes_excluded': bool(changes)}),
+          file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def resolve_base(project, base):
+    return run(['git', '-C', str(project), 'rev-parse', '--verify', '--end-of-options', base + '^{commit}']).stdout.strip()
+
+
+def standalone(args):
+    path, config, decision = settings(args)
+    route, _ = routed(args, resolve_route(config, decision.profile, decision.harness), decision)
+    project = Path(run(['git', '-C', args.project, 'rev-parse', '--show-toplevel']).stdout.strip()).resolve()
+    base = resolve_base(project, args.base)
+    target = project / '.letthemcook' / 'worktrees' / args.name
+    if target.exists() or target.is_symlink():
+        raise ValueError(f'Worktree already exists: {target}')
+    changes = run(['git', '-C', str(project), 'status', '--porcelain']).stdout
+    prompt = (cook_instructions(config, path.parent, args.role) + '\n\n# Task\n' + args.task
+              + '\n\nYour worktree: ' + str(target) + '\nLetThemCook directory: ' + str(ROOT))
+    command = route.command(prompt)
+    exclude_runtime(project, run(['git', '-C', str(project), 'rev-parse', '--git-path', 'info/exclude']).stdout.strip())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    run(['git', '-C', str(project), 'worktree', 'add', '--detach', str(target), base])
+    launched = run(['hc', 'run', '--json', '--bg', '--no-notify', '--name', args.name, '--cwd', str(target),
+                    '--label', 'herdr.space=' + args.space, '--no-parent', '--', *command])
+    terminal = json.loads(launched.stdout)
+    if not isinstance(terminal, dict) or not isinstance(terminal.get('address'), str) or not terminal['address']:
+        raise ValueError('Launch response has no terminal address')
+    print(json.dumps({'run_id': None, 'worktree': str(target), 'base': base, 'claude_session_id': None,
+                      'member': None, 'role': args.role, **asdict(route),
+                      'uncommitted_changes_excluded': bool(changes), 'herdr': terminal}))
     return 0
 
 

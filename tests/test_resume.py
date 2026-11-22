@@ -46,6 +46,7 @@ import json, os, sys
 from pathlib import Path
 ''' + CHEF_GET + '''with open(os.environ['HC_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'get': print(Path(os.environ['TERMINAL_INFO']).read_text())
+elif sys.argv[1] == 'ls': print(json.dumps({'terminals': []}))
 else: print(json.dumps({'address':'t-new', 'first_message':{'sent':True}}))
 ''')
         hc.chmod(0o755)
@@ -83,7 +84,8 @@ else: print(json.dumps({'address':'t-new', 'first_message':{'sent':True}}))
             self.assertEqual(conn.execute('SELECT terminal,launch_state,resumed_from FROM cook_runs WHERE id=2').fetchone(), ('t-new', 'started', 1))
         again = self.call()
         self.assertNotEqual(again.returncode, 0)
-        self.assertIn('newer run', again.stderr)
+        self.assertEqual(json.loads(again.stderr)['run_id'], 2)
+        self.assertEqual(sum(json.loads(line)[0] == 'run' for line in (self.root / 'log').read_text().splitlines()), 1)
 
     def test_resumes_pre_routing_registry_before_any_migration(self):
         # A historical run has a profile name, no routing columns, and its original labels.

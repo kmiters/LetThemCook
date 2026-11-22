@@ -12,7 +12,7 @@ import time
 
 from ltc_registry import ensure_reports
 from ltc_lavish_inbox import verify_cook_close
-from ltc_status import inspect_terminal, terminal_env
+from ltc_status import inspect_terminal, launch_evidence, terminal_env
 from ltc_worktree import inspect, removal_evidence, removal_verified, verify_retention
 from ltc_workspace import member_for_run
 
@@ -42,7 +42,10 @@ def get_run(conn, run_id):
         CROSS JOIN registry_identity WHERE cook_runs.id = ? AND registry_identity.id = 1''', (run_id,)).fetchone()
     if row is None:
         raise ValueError('Run or registry identity not found')
-    return dict(row)
+    run = dict(row)
+    if launch := launch_evidence(conn, run_id):
+        run['launch'] = launch
+    return run
 
 
 def checked_terminal(run, token, *, verify_absent=False):
@@ -163,6 +166,7 @@ def verify_cleanup(conn, run, checkout, *, discard):
             raise ValueError('Worktree run ownership or base is inconsistent')
         if is_closed(conn, record['id']) or (not record['terminal'] and record['launch_state'] == 'failed'):
             continue
+        record['launch'] = launch_evidence(conn, record['id'])
         if checked_terminal(record, run['token'])['state'] != 'finished':
             raise ValueError(f"Run {record['id']} still has a live Cook terminal")
     report = inspect(checkout, worktree, run['base'])
