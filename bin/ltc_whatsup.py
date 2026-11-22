@@ -15,7 +15,7 @@ import unicodedata
 
 from ltc_registry import has_reports, review_url
 from ltc_status import ROOT, current_runs, inspect_terminal, read_project_status, terminal_env
-from ltc_whatsup_summary import SUMMARY_MODELS, redact_urls, render_summary
+from ltc_whatsup_summary import SUMMARY_MODELS, open_tasks, redact_urls, render_summary
 
 try:
     from ltc_workspace import matching_project_ids
@@ -190,16 +190,6 @@ def snapshot(project, tasks, runs, token, *, redact_links=False):
     return {'project': dict(project), 'runs': inspected, 'omitted_runs': len(runs) - len(relevant)}
 
 
-def latest_review_urls(conn, project_id):
-    if not has_reports(conn):
-        return {}
-    return dict(conn.execute('''SELECT r.id, p.review_url FROM cook_runs r
-        JOIN tasks t ON t.id=r.task_id AND t.project_id=r.project_id
-        JOIN cook_reports p ON p.id=(SELECT max(id) FROM cook_reports WHERE run_id=r.id)
-        WHERE r.project_id=?''', (project_id,)))
-
-
-
 def latest_task_urls(conn, project_id, valid_runs):
     """Last nonempty report link and last associated Lavish review per task."""
     links = {}
@@ -213,15 +203,20 @@ def latest_task_urls(conn, project_id, valid_runs):
                 links.setdefault(task_id, {})['Preview'] = url
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if {'lavish_reviews', 'lavish_owners', 'cook_runs'} <= tables:
-        rows = conn.execute('''SELECT c.task_id, c.id, v.url FROM lavish_reviews v
+        member_columns = all(any(col[1] == 'member_id' for col in conn.execute(f'PRAGMA table_info({table})'))
+                             for table in ('lavish_reviews', 'cook_runs'))
+        same_member = 'AND v.member_id IS c.member_id' if member_columns else ''
+        rows = conn.execute(f'''SELECT c.task_id, c.id, v.url FROM lavish_reviews v
             JOIN lavish_owners o ON o.review=v.id JOIN cook_runs c ON c.id=o.run_id
             JOIN tasks t ON t.id=c.task_id AND t.project_id=c.project_id
             WHERE v.project_id=? AND c.project_id=? AND v.url IS NOT NULL AND v.url != ''
+            {same_member}
             ORDER BY v.rowid''', (project_id, project_id))
         for task_id, run_id, url in rows:
             if run_id in valid_runs and review_url(url):
                 links.setdefault(task_id, {})['Lavish'] = url
     return links
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -239,18 +234,22 @@ def main():
         conn.execute('BEGIN')
         project = resolve_project(conn, args.project, Path.cwd())
         tasks, runs, token, _ = read_project_status(conn, project['id'], include_launch_settings=True)
-        urls = latest_review_urls(conn, project['id'])
-        task_urls = latest_task_urls(conn, project['id'], {r['id'] for r in runs if not r.get('_member_mismatch')})
-        for run in runs:
-            if run.get('_member_mismatch'):
-                urls.pop(run['id'], None)
+        if not args.json:
+            tasks = open_tasks(tasks)
+            task_ids = {task['id'] for task in tasks}
+            runs = [run for run in runs if run['task_id'] in task_ids]
+            task_urls = latest_task_urls(conn, project['id'], {
+                run['id'] for run in runs if not run.get('_member_mismatch')
+            })
+            # Only the latest run contributes a Cook status to each open card.
+            runs = list({run['task_id']: run for run in runs}.values())
     report = snapshot(project, tasks, runs, token, redact_links=not args.json)
     if args.json:
         print(json.dumps(report, ensure_ascii=True))
     else:
         report['tasks'] = tasks
         print(render_summary(report, args.summarize, args.language, db, ROOT / 'bin' / 'ltc-tasks',
-                             review_urls=urls, task_urls=task_urls))
+                             task_urls=task_urls))
     return 0
 
 
