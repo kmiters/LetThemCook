@@ -267,6 +267,42 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(self.onboard(*args, '--space', 'two')['space'], 'Kitchen two')
         self.assertEqual([len(s['tabs']) for s in self.spaces()], [0, 0, 1])
 
+    def test_normal_onboarding_reconciles_login_jobs_for_root_and_new_project(self):
+        script = r"""
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+path, *args = sys.argv[1:]
+sys.path.insert(0, str(Path(path).parent))
+sys.argv[:] = [path, *args]
+failure = ValueError('fixture GUI domain denied') if os.environ.get('FIXTURE_LOGIN_DENIED') else None
+with patch('ltc_login.install', return_value=[{'label': 'fixture'}], side_effect=failure) as install:
+    with patch('sys.platform', 'darwin'):
+        result = runpy.run_path(path)['main']()
+    print(json.dumps({'called': install.call_count, 'result': result}))
+"""
+        command = [sys.executable, '-c', script, self.install / 'bin/ltc-onboard']
+        initial = json.loads(subprocess.check_output([*command, 'root', '--harness', 'codex'],
+                                                     env=self.env, cwd=self.install))
+        self.assertEqual(initial['called'], 1)
+        self.assertEqual(initial['result']['login_recovery'], {'state': 'loaded', 'jobs': [{'label': 'fixture'}]})
+        boss = self.bind(self.spaces()[1], 'LetThemCook')
+        args = [*command, 'add', '--goal', 'fixture', str(self.project)]
+        env = dict(self.env, HC_TERMINAL_ID=boss)
+        added = json.loads(subprocess.check_output(args, env=env, cwd=self.install))
+        repeated = json.loads(subprocess.check_output(args, env=env, cwd=self.install))
+        self.assertEqual([added['called'], repeated['called']], [1, 1])
+        self.assertEqual(added['result']['login_recovery'], repeated['result']['login_recovery'])
+        blocked = json.loads(subprocess.check_output(args, env=dict(env, FIXTURE_LOGIN_DENIED='1'),
+                                                     cwd=self.install))
+        self.assertEqual(blocked['result']['login_recovery'],
+                         {'state': 'blocked', 'reason': 'fixture GUI domain denied'})
+        self.assertEqual(len(self.spaces()), 3)
+
     def test_add_configures_branch_profile_without_launching_server(self):
         boss = self.boss()
         settings = self.tmp / 'branch-service.json'

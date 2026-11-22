@@ -20,7 +20,7 @@ class ChefHookTest(unittest.TestCase):
         self.install = Path(self.tmp.name) / 'install'
         install_bin = self.install / 'bin'
         install_bin.mkdir(parents=True)
-        for name in ('ltc_chef_hooks.py', 'ltc_registry.py', 'ltc_update.py'):
+        for name in ('ltc_chef_hooks.py', 'ltc_registry.py', 'ltc_update.py', 'ltc_login.py', 'ltc_chef_policy.py'):
             shutil.copy2(ROOT / 'bin' / name, install_bin)
         self.hook = install_bin / 'ltc_chef_hooks.py'
         self.root = Path(self.tmp.name) / 'project-🍳'
@@ -62,6 +62,31 @@ class ChefHookTest(unittest.TestCase):
                                  '--project', self.project, '--root', str(self.root)],
                                 input=serialized, capture_output=True, text=True, check=True, env=env)
         return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def test_native_start_records_recovery_receipt_for_verified_terminal(self):
+        from contextlib import closing
+
+        subprocess.run(self.cli + ['project', 'update', self.project, '--space', 'fixture-space'],
+                       check=True, capture_output=True)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""CREATE TABLE chef_policy_receipts (
+                project_id INTEGER, space TEXT, hc_session TEXT, terminal TEXT, created_ms INTEGER,
+                root TEXT, harness TEXT, version INTEGER)""")
+            conn.execute("INSERT INTO chef_policy_receipts VALUES (1,'fixture-space','default','fixture',1,?,'codex',1)",
+                         (str(self.root.resolve()),))
+        hc = Path(self.tmp.name) / 'hc'
+        hc.write_text("#!/usr/bin/env python3\nimport os\nprint(os.environ['CHEF_FIXTURE'])\n")
+        hc.chmod(0o700)
+        env = dict(os.environ, PATH=str(hc.parent) + os.pathsep + os.environ['PATH'],
+                   HC_TERMINAL_ID='fixture', HC_SESSION='default')
+        env.pop('HC_SOCKET', None)
+        env['CHEF_FIXTURE'] = json.dumps({'address': 'fixture', 'created_ms': 1, 'state': 'live',
+                                          'cwd': str(self.root.resolve())})
+        native = '619b8d99-b05b-4b04-9740-927fff06c91d'
+        self.assertIsNotNone(self.call_hook('session-start', 'SessionStart', session=native, env=env))
+        with closing(sqlite3.connect(self.db)) as conn:
+            receipt = conn.execute('SELECT native,terminal,birth FROM chef_login_sessions').fetchone()
+        self.assertEqual(receipt, (native, 'fixture', 1))
 
     def test_startup_and_completion_stdout_match_both_native_hook_shapes(self):
         recent_task_id = self.add_task('previously accepted task')

@@ -2,7 +2,6 @@
 """Queue and supervise project branch services and visual task previews."""
 import argparse
 from contextlib import closing
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +13,7 @@ import sys
 import time
 
 from ltc_launch import task_lock
+from ltc_login import service_job
 from ltc_services import (
     ERRORS, Manager, branch_spec, configure_branch, initialize, locked, preview_spec,
     private_runtime, profile, queue, reap_snapshots, registry, selected_member, service_db, status_rows,
@@ -53,15 +53,7 @@ def parser():
 
 
 def launch_agent(db, tailscale):
-    label = 'com.letthemcook.services.' + hashlib.sha256(os.fsencode(db)).hexdigest()[:16]
-    args = [sys.executable, str(ROOT / 'bin/ltc-services'), '--db', str(db), 'run']
-    if tailscale:
-        args.extend(['--tailscale', tailscale])
-    plistlib.dump({
-        'Label': label, 'ProgramArguments': args, 'RunAtLoad': True, 'KeepAlive': True,
-        'ThrottleInterval': 10, 'WorkingDirectory': str(ROOT),
-        'EnvironmentVariables': {'PATH': os.environ.get('PATH', os.defpath)},
-    }, sys.stdout.buffer)
+    plistlib.dump(service_job(db, tailscale), sys.stdout.buffer)
 
 
 def run(db, source, store, tailscale):

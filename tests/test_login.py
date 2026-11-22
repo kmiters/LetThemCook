@@ -1,0 +1,200 @@
+"""Exercise login jobs and native resume without changing the real GUI domain."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import plistlib
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'bin'))
+import ltc_login
+
+NATIVE = '619b8d99-b05b-4b04-9740-927fff06c91d'
+
+
+def reply(argv, code=0, output='', error=''):
+    return subprocess.CompletedProcess(argv, code, output, error)
+
+
+class LoginJobTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='ltc-104-login-')
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.db = self.home / 'registry.sqlite'
+        with closing(sqlite3.connect(self.db)):
+            pass
+        self.domain = f'gui/{os.getuid()}'
+        self.app = self.home / 'Applications/Herdr Desktop.app'
+        (self.app / 'Contents').mkdir(parents=True)
+        (self.app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'dev.herdr.app'}))
+        self.jobs = {}
+        self.calls = []
+        self.fail = None
+
+    def launchctl(self, argv):
+        self.calls.append(argv[1:])
+        _, action, target, *extra = argv
+        if action == 'print' and target == self.domain:
+            return reply(argv)
+        label = target.removeprefix(self.domain + '/')
+        if action == 'print':
+            if label not in self.jobs:
+                return reply(argv, 113, error=f'Could not find service "{label}"')
+            path, spec = self.jobs[label]
+            args = '\n'.join('\t\t' + arg for arg in spec['ProgramArguments'])
+            return reply(argv, output=f'\tpath = {path}\n\targuments = {{\n{args}\n\t}}\n')
+        self.assertEqual((action, target), ('bootstrap', self.domain))
+        path = Path(extra[0])
+        self.assertTrue(path.is_file())
+        spec = plistlib.loads(path.read_bytes())
+        if self.fail == spec['Label']:
+            return reply(argv, 5, error='fixture failure')
+        self.jobs[spec['Label']] = (path, spec)
+        return reply(argv)
+
+    def install(self):
+        with (patch('ltc_login.Path.home', return_value=self.home),
+              patch('ltc_login.sys.platform', 'darwin'),
+              patch('ltc_login.command', side_effect=self.launchctl)):
+            return ltc_login.install(self.db, self.app)
+
+    @unittest.skipIf(os.getuid() == 0, 'LaunchAgent installation is for a non-root account')
+    def test_validated_install_idempotence_and_partial_retry(self):
+        service, chef = ltc_login.labels(self.db)
+        self.fail = chef
+        with self.assertRaisesRegex(ValueError, 'fixture failure'):
+            self.install()
+        self.assertIn(service, self.jobs)
+        self.assertNotIn(chef, self.jobs)
+        self.fail = None
+        results = self.install()
+        self.assertEqual([job['state'] for job in results], ['loaded', 'loaded'])
+        with patch.dict(os.environ, {'PATH': os.environ['PATH'] + ':/different-onboarding-shell'}):
+            self.assertEqual(self.install(), results)
+        self.assertEqual(sum(call[0] == 'bootstrap' for call in self.calls), 3)
+        self.assertTrue(self.jobs[service][1]['KeepAlive'])
+        self.assertIn('ltc-services', self.jobs[service][1]['ProgramArguments'][1])
+        self.assertEqual(self.jobs[chef][1]['StartInterval'], 30)
+        self.assertIn('ltc-login', self.jobs[chef][1]['ProgramArguments'][1])
+        self.assertEqual(self.jobs[chef][1]['ProgramArguments'][-1], str(self.app))
+
+    @unittest.skipIf(os.getuid() == 0, 'LaunchAgent installation is for a non-root account')
+    def test_foreign_job_is_not_changed(self):
+        service, chef = ltc_login.labels(self.db)
+        self.jobs[chef] = (self.home / 'elsewhere.plist', {'ProgramArguments': ['foreign']})
+        with self.assertRaisesRegex(ValueError, 'identity differs'):
+            self.install()
+        self.assertEqual(set(self.jobs), {chef})
+        self.assertFalse((self.home / 'Library/LaunchAgents').exists())
+
+    def test_waits_for_desktop_opens_once_per_boot_and_keeps_diagnostics(self):
+        calls = []
+        ready = False
+
+        def desktop(argv, **kwargs):
+            calls.append(tuple(argv))
+            if argv[:2] == ['herdr-app', 'ls']:
+                return reply(argv, 0 if ready else 1)
+            if argv[0] == '/usr/bin/open':
+                self.assertEqual(argv[-1], str(self.app))
+                return reply(argv)
+            self.assertEqual(argv[-2:], ['--login-recovery', '2.0'])
+            self.assertNotIn('HC_TERMINAL_ID', kwargs['env'])
+            self.assertNotIn('HC_SOCKET', kwargs['env'])
+            return reply(argv, output='[{"project":"Boss","status":"already_present","detail":"private"}]')
+
+        with (patch('ltc_login.boot_id', return_value='2.0'),
+              patch('ltc_login.command', side_effect=desktop),
+              patch.dict(os.environ, {'HC_SOCKET': 'fixture', 'HC_TERMINAL_ID': 'fixture'})):
+            self.assertEqual(ltc_login.tick(self.db, self.app), {'state': 'waiting_for_herdr'})
+            self.assertEqual(ltc_login.tick(self.db, self.app), {'state': 'waiting_for_herdr'})
+            ready = True
+            result = ltc_login.tick(self.db, self.app)
+        self.assertEqual(sum(argv[0] == '/usr/bin/open' for argv in calls), 1)
+        self.assertEqual(result['projects'], [{'project': 'Boss', 'status': 'already_present'}])
+        ltc_login.record_status(self.db, result)
+        self.assertEqual(ltc_login.recovery_status(self.db)['state'], 'reconciled')
+
+    def test_does_not_reopen_desktop_after_observing_it_ready(self):
+        responses = [reply([]), reply([], output='[]'), reply([], 1)]
+        with (patch('ltc_login.boot_id', return_value='2.0'),
+              patch('ltc_login.command', side_effect=responses) as calls):
+            self.assertEqual(ltc_login.tick(self.db, self.app)['state'], 'reconciled')
+            self.assertEqual(ltc_login.tick(self.db, self.app)['state'], 'waiting_for_herdr')
+        self.assertEqual(calls.call_count, 3)
+        self.assertNotIn('/usr/bin/open', [call.args[0][0] for call in calls.call_args_list])
+
+
+class ChefResumeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='ltc-104-chef-login-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.db = self.root / 'registry.sqlite'
+        self.project = self.root / 'project'
+        self.project.mkdir()
+        subprocess.run(['git', 'init', '-q', self.project], check=True)
+        subprocess.run([ROOT / 'bin/ltc-db', '--db', self.db, 'project', 'add', 'fixture',
+                        self.project, '--space', 'sp1'], check=True, capture_output=True)
+        self.scope = {'id': 1, 'space': 'sp1', 'path': str(self.project), 'chef_harness': 'codex'}
+        self.space = {'id': 'sp1', 'folder': str(self.project), 'tabs': []}
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute('''CREATE TABLE chef_policy_receipts (
+                project_id INTEGER, space TEXT, hc_session TEXT, terminal TEXT, created_ms INTEGER,
+                root TEXT, harness TEXT, version INTEGER)''')
+            conn.execute('INSERT INTO chef_policy_receipts VALUES (1,?,?,?,?,?,?,?)',
+                         ('sp1', 'default', 'old-chef', 42, str(self.project), 'codex', ltc_login.VERSION))
+            with patch.dict(os.environ, {'HC_TERMINAL_ID': 'old-chef', 'HC_SESSION': 'default', 'HC_SOCKET': ''}):
+                with patch('ltc_login.terminal_birth', return_value=41):
+                    ltc_login.record_session(conn, 1, self.project, NATIVE)
+                self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='chef_login_sessions'").fetchone())
+                with patch('ltc_login.terminal_birth', return_value=42):
+                    ltc_login.record_session(conn, 1, self.project, NATIVE)
+
+    def test_verified_absence_claimed_once_and_occupied_space_preserved(self):
+        with patch.dict(os.environ, {'HC_SESSION': 'default'}):
+            with patch('ltc_login.command', return_value=reply([], 5)):
+                with self.assertRaisesRegex(ValueError, 'not verified absent'):
+                    ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0')
+            with patch('ltc_login.command', return_value=reply([], 3)):
+                self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0'), NATIVE)
+                with self.assertRaisesRegex(ValueError, 'attempted this boot'):
+                    ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0')
+                with self.assertRaisesRegex(ValueError, 'Chef-like tab'):
+                    ltc_login.resume_at_login(self.db, self.scope, dict(self.space, tabs=[{'name': 'Chef @ other'}]), '2.0')
+                self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '2.0'), NATIVE)
+
+    def test_launcher_resumes_exact_native_id_through_existing_policy(self):
+        desktop = self.root / 'herdr-app'
+        desktop.write_text('#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n'
+                           'if sys.argv[1] == "ls": print(os.environ["FIXTURE_SPACE"])\n'
+                           'else:\n'
+                           ' Path(os.environ["FIXTURE_ARGS"]).write_text(json.dumps(sys.argv[1:]))\n'
+                           ' print("{}")\n')
+        desktop.chmod(0o700)
+        hc = self.root / 'hc'
+        hc.write_text('#!/bin/sh\nexit 3\n')
+        hc.chmod(0o700)
+        args = self.root / 'tab-args.json'
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'], HC_SESSION='default',
+                   FIXTURE_ARGS=str(args), FIXTURE_SPACE=json.dumps({'spaces': [self.space]}))
+        env.pop('HC_SOCKET', None)
+        cmd = [ROOT / 'bin/ltc-chef', '--db', self.db, '--login-recovery', '5.0']
+        launch = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(json.loads(launch.stdout)[0]['status'], 'started')
+        tab = json.loads(args.read_text())
+        native = json.loads(tab[tab.index('--argv') + 1])
+        self.assertIn('--ltc-policy', native)
+        self.assertEqual(native[native.index('resume') + 1], NATIVE)
+        args.unlink()
+        repeat = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertIn('attempted this boot', json.loads(repeat.stdout)[0]['error'])
+        self.assertFalse(args.exists())

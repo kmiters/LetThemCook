@@ -5,6 +5,7 @@ from contextlib import closing
 import fcntl
 import json
 import os
+import plistlib
 from pathlib import Path
 import shlex
 import sqlite3
@@ -12,6 +13,7 @@ import subprocess
 import sys
 
 from ltc_endpoint import chef_binding, verify_callback, verify_live_binding
+from ltc_login import install as install_login
 from ltc_onboarding_preflight import INSTALL, cli_version, git_supported, inspect_dependencies, require_command
 from ltc_registry import connect
 from ltc_services import configure_branch, profile
@@ -347,7 +349,14 @@ def setup(args, db):
         if settings:
             configure_branch(conn, db, project['id'], None, args.service_branch, settings)
         save_handoff(conn, project['id'], '' if installation else args.goal, args.language if installation else None)
-        return deliver(conn, db, project, space, installation, state['chef_space'], args.retry_missing == 'chef')
+        result = deliver(conn, db, project, space, installation, state['chef_space'], args.retry_missing == 'chef')
+        if sys.platform == 'darwin':
+            conn.commit()
+            try:
+                result['login_recovery'] = {'state': 'loaded', 'jobs': install_login(db, args.herdr_bundle)}
+            except (OSError, ValueError, plistlib.InvalidFileException, subprocess.SubprocessError) as error:
+                result['login_recovery'] = {'state': 'blocked', 'reason': str(error)}
+        return result
 
 
 def main():
@@ -370,6 +379,7 @@ def main():
         command.add_argument('--service-branch', default='main', help='Existing local branch to deploy after integration')
         command.add_argument('--harness', choices=('claude', 'codex'), help='Chef CLI for a new registration; defaults to the Boss CLI')
     for command in (root, add, create):
+        command.add_argument('--herdr-bundle', type=Path, help='Installed Herdr.app path for automatic login recovery')
         command.add_argument('--space', help='Resolve an ambiguous local Space using a returned ID')
         command.add_argument('--retry-missing', choices=('space', 'chef'), help='Retry an uncertain request after verifying absence in Herdr')
     sub.add_parser('receive').add_argument('project')

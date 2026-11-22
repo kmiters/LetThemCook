@@ -143,26 +143,44 @@ the full audience policy.
 
 ## Login and recovery
 
-Generate a per-registry LaunchAgent from the stable, accepted LetThemCook
-checkout, with the Python, Git, lsof and Tailscale CLI available on the agent's
-PATH. The generator writes the plist to stdout. Installation and bootstrapping
-are separate operator actions in the logged-in user's GUI domain.
+On macOS, normal root setup and project onboarding from the stable LetThemCook
+checkout reconcile two per-registry LaunchAgents for the signed-in user.
 
 ```sh
-bin/ltc-services --db "$registry" launch-agent > /path/to/reviewed-service-agent.plist
+bin/ltc-onboard --db "$registry" root --harness codex
+bin/ltc-login --db "$registry" status
 ```
 
-The agent runs at login and keeps one foreground manager alive. The manager
-takes an exclusive registry lock. Each server group and Serve session is tied
-to a private pipe that closes on manager exit. The group keeper holds the lock
-until that group has been stopped. On restart, the manager revalidates
-registered worktrees and the branch source, restarts the last healthy branch
-revision first, and reconciles enabled requests. It waits for the approved
-Tailnet before recreating routes. The registered source must still contain the
-commit object of the last healthy deploy. The project manager owns only these HTTP
-services. Herdr, Boss and Chef login recovery call it independently.
-This design targets recovery after login and leaves system boot and FileVault
-unlock behavior to the host.
+The service job (also available separately through
+`ltc-services launch-agent`) starts the foreground manager at login.
+The manager takes an exclusive registry lock, verifies prior ownership,
+and restores desired state without creating duplicate services. The branch
+server restores its last healthy revision while the commit object remains
+available. A still-eligible preview is restored after the approved Tailnet
+is available. Tailscale configuration and access policy remain under the
+operator's control.
+
+The Chef job opens the installed Herdr app when needed, once per Mac boot,
+then reconciles its local Spaces. It uses the existing guarded launcher
+for the Boss and project Chefs. A matching existing tab is preserved.
+A missing Chef is resumed only when a native hook recorded its exact
+session through a verified policy receipt and Herdr confirms the prior
+terminal is absent. A repeated or uncertain launch attempt is held for
+inspection during that boot. Use `--herdr-bundle /path/to/Herdr.app` if the
+app cannot be located from the installed CLI.
+
+An existing or loaded job with a conflicting definition causes a refusal.
+A subsequent onboarding shell may have a different PATH. The job retains
+its previously installed PATH. An interrupted installation can be repeated,
+and onboarding reports a blocked job while preserving the project and Chef. Check the per-project
+diagnostics from `ltc-login status` and the service statuses from
+`ltc-services status`. LaunchAgent installation applies after graphical
+login. It cannot unlock FileVault, reopen a missing or remote Space,
+repair a restored shell tab, or complete native provider sign-in and
+workspace trust. Older Chef conversations need a verified native hook
+event or a manual resume through the existing policy. A restored native
+terminal still needs to bind its watcher through the normal Chef flow.
+[Apple LaunchAgents](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
 
 ## Integration contract
 
@@ -205,8 +223,8 @@ footer from #97/#100 keeps its existing source.
    `ltc-services configure-branch PROJECT_ID BRANCH --profile PROFILE [--member NAME]`.
    Supply a trusted, operator-reviewed command. Profiles are copied into
    the private service registry. Registration prepares the branch for its
-   next accepted integration. Use the documented LaunchAgent command to
-   prepare the manager for login. Preflight reports optional local and
+   next accepted integration. Normal macOS onboarding installs or verifies
+   the jobs for login recovery. Preflight reports optional local and
    Tailnet capability without starting services.
 2. **Review and integrate.** Register the assigned visual worktree with
    `ltc-services preview`. When `ltc-cook-control finalize` verifies the
