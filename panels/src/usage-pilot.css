@@ -1,0 +1,29 @@
+@import "./style.css";
+
+header.mast { max-width: none; padding: 0 }
+.mast-row { min-height: 3.5rem; justify-content: space-between }
+.classic-link { font-size: .85rem; padding-block: .5rem }
+main.wrap { padding: 0 }
+.page-head { align-items: end }
+.controls { margin: 0; border: 0; padding: 0; min-width: 0; max-width: 100% }
+.controls select { max-width: min(19rem, 100%) }
+.metrics { grid-template-columns: 1fr; margin-bottom: 1rem }
+.metrics h2, #current-period, .legend { color: var(--muted-foreground); font-size: .85rem }
+#average { display: block; font-variant-numeric: tabular-nums; letter-spacing: -.04em }
+#pricing-status { color: var(--warning); font-size: .85rem }
+#pricing-status:not(:empty) { padding-bottom: .8rem }
+[data-slot="card"], #empty-history, #usage-error { margin-block: 1rem }
+[data-slot="card"] h2 { margin-bottom: .75rem }
+#history-table { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--border) }
+#history-table table { margin-top: .75rem }
+summary, #day-detail p, #day-detail small, #status, .notes p, td small { color: var(--muted-foreground) }
+.legend, #plot { --bars: var(--chart-tokens); --cost: var(--chart-cost) }
+#plot { --paper: var(--card); --muted: var(--muted-foreground) }
+tbody th { background: transparent; color: var(--foreground); font-weight: 450 }
+thead th { color: var(--muted-foreground) }
+@media (max-width: 40rem) {
+  .page-head { display: grid }
+  .controls { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) }
+  .controls select { width: 100% }
+  td:last-child { white-space: normal }
+}
