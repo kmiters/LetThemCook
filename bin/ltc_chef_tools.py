@@ -140,8 +140,14 @@ def within(root, path):
     return target
 
 
-def read_path(root, path, offset):
+def read_path(root, path, offset, *, registry=None):
     target = within(root, path)
+    if registry is not None:
+        store = mail.storage_path(registry)
+        database_files = {registry, *(registry.with_name(registry.name + suffix)
+                                     for suffix in ('-wal', '-shm', '-journal'))}
+        if target.is_relative_to(store) or target in database_files:
+            raise ValueError('Use the scoped registry and mailbox tools for runtime data')
     if target.is_dir():
         entries = sorted(p.name for p in target.iterdir())
         return json.dumps({'entries': entries[offset:offset+200], 'total': len(entries)}, ensure_ascii=False)
@@ -249,7 +255,8 @@ def execute(name, args, db, project, root, harness, pages):
                     raise ValueError('Unknown workspace member')
                 directory = checked_member_path(members[0], root)
     if name == 'read_path':
-        return read_path(BIN.parent if args.get('installation') else root, args['path'], args.get('offset', 0))
+        return read_path(BIN.parent if args.get('installation') else root, args['path'],
+                         args.get('offset', 0), registry=db)
     if name == 'review_html':
         args = dict(args, file=str(within(root, args['file'])))
     if name == 'diff':

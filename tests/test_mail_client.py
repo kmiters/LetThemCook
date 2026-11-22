@@ -22,12 +22,12 @@ class MailClientTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.db = self.root / 'r.db'
+        self.project = self.root / 'project'
+        self.db = self.project / 'r.db'
         self.env = dict(os.environ, HC_SESSION='mail-fixture', LTC_DB=str(self.db),
                         PATH=str(self.root) + os.pathsep + os.environ['PATH'],
                         TERMINALS=str(self.root / 'terminals.json'))
         self.env.pop('HC_SOCKET', None)
-        self.project = self.root / 'project'
         self.other = self.root / 'other'
         for path in (self.project, self.other):
             subprocess.run(['git', 'init', '-q', path], check=True, timeout=10)
@@ -110,6 +110,8 @@ class MailClientTest(unittest.TestCase):
         self.assertNotIn('send', tools)
         self.assertFalse(self.db.with_name(self.db.name + '.mail').exists())
         self.assertEqual(self.chef('mail_wait', seconds=0), {'mail_pending': False})
+        for private in ('r.db', 'r.db.mail/messages.sqlite'):
+            self.assertIn('scoped registry and mailbox tools', self.denied('read_path', path=private))
         self.cook_ok(1, 'peers')
         self.cook_ok(2, 'peers')
         self.cook_ok(3, 'peers')

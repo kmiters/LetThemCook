@@ -9,8 +9,12 @@ from ltc_message_binding import bind_chef, bind_cook
 from ltc_message_broker import Broker, BrokerError, OPERATIONS
 
 
+def storage_path(db):
+    return db.with_name(db.name + '.mail')
+
+
 def broker_for(db):
-    storage = db.with_name(db.name + '.mail')
+    storage = storage_path(db)
     storage.mkdir(mode=0o700, exist_ok=True)
     broker = Broker(storage / 'messages.sqlite')
     broker.initialize()
