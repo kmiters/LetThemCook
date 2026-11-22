@@ -38,6 +38,9 @@ class HarnessTest(unittest.TestCase):
         for harness in ('codex', 'pi', 'claude'):
             self.executable(harness, """import json, os, sys
 from pathlib import Path
+if os.environ.get('TEST_UNAVAILABLE_MODEL') in sys.argv[1:]:
+    print('Requested model unavailable', file=sys.stderr)
+    sys.exit(1)
 if Path(sys.argv[0]).name == 'claude':
     flag = '--resume' if '--resume' in sys.argv else '--session-id'
     session = sys.argv[sys.argv.index(flag) + 1]
@@ -67,7 +70,7 @@ else:
     separator = sys.argv.index('--')
     argv = sys.argv[1:separator]
     labels = dict(argv[i+1].split('=', 1) for i, arg in enumerate(argv) if arg == '--label')
-    subprocess.run(sys.argv[separator+1:], cwd=argv[argv.index('--cwd')+1], check=True)
+    subprocess.run(sys.argv[separator+1:], cwd=argv[argv.index('--cwd')+1], check=not os.environ.get('TEST_UNAVAILABLE_MODEL'))
     terminal = {'address': 'test-' + labels['ltc.run'], 'state': 'finished', 'labels': labels}
     if 'TEST_FIRST_MESSAGE' in os.environ:
         terminal['first_message'] = {'sent': json.loads(os.environ['TEST_FIRST_MESSAGE']),
@@ -126,17 +129,100 @@ else:
         self.assertEqual(self.call('ltc-db', 'run', 'list'), [])
         self.assertFalse((self.project / '.letthemcook').exists())
 
-    def enroll_pilot_task(self, harness):
+    def enroll_pilot_task(self, harness, experiment='prompt'):
         Path(self.config_path).write_text(json.dumps(self.config))
         hashes = self.call('ltc-pilot', 'fingerprint', '--config', self.config_path, '--harness', harness)
-        self.call('ltc-pilot', 'arm', 'p', '--experiment', 'prompt', '--variant', 'baseline', '--harness', harness,
+        self.call('ltc-pilot', 'arm', 'p', '--experiment', experiment, '--variant', 'baseline', '--harness', harness,
                   '--fingerprint-version', str(hashes['fingerprint_version']),
                   '--prompt-hash', hashes['prompt_hash'], '--routing-hash', hashes['routing_hash'])
-        self.call('ltc-pilot', 'enroll', 'p', '1', '--experiment', 'prompt', '--variant', 'baseline',
+        self.call('ltc-pilot', 'enroll', 'p', '1', '--experiment', experiment, '--variant', 'baseline',
                   '--class', 'routine', '--profile', 'routine')
 
-    def pilot_arm(self):
-        return self.call('ltc-pilot', 'report', 'p', '--experiment', 'prompt')['arms'][0]
+    def pilot_arm(self, experiment='prompt'):
+        return self.call('ltc-pilot', 'report', 'p', '--experiment', experiment)['arms'][0]
+
+    def test_opt_in_routing_levels_and_explicit_user_override(self):
+        cases = (
+            ('small_checked', (), 'codex', 'simple', 'gpt-6-luna', 'policy'),
+            ('routine_programming', (), 'pi', 'routine', 'openai-codex/gpt-6.1-sol', 'policy'),
+            ('design_judgment', (), 'claude', 'complex', 'opus', 'policy'),
+            ('exceptional_programming', ('--routing-note', 'Cross-runtime state cannot be verified in isolation'),
+             'codex', 'complex', 'gpt-6.2-astra', 'policy'),
+            ('user_choice', ('--profile', 'simple'), 'claude', 'simple', 'haiku', 'explicit'),
+            ('design_judgment', ('--profile', 'routine'), 'codex', 'routine', 'gpt-6.2-sol', 'explicit'),
+        )
+        self.assertIn('concrete', self.launch('--routing-reason', 'exceptional_programming', ok=False))
+        self.assertIn('explicit profile', self.launch('--routing-reason', 'user_choice', ok=False))
+        Path(self.config_path).write_text(json.dumps(self.config))
+        for reason, options, harness, profile, model, source in cases:
+            with self.subTest(reason=reason, harness=harness, profile=profile):
+                task = self.call('ltc-db', 'task', 'add', 'p', 'Routing fixture')
+                launched = self.call('ltc-cook', 'p', str(task['id']), '--config', self.config_path,
+                                     '--harness', harness, '--routing-reason', reason, *options)
+                self.assertEqual((launched['profile'], launched['model']), (profile, model))
+                with sqlite3.connect(self.env['LTC_DB']) as conn:
+                    receipt = conn.execute('''SELECT reason, profile_source, requested_model, justification_supplied
+                                              FROM cook_routing_receipts WHERE run_id=?''',
+                                           (launched['run_id'],)).fetchone()
+                self.assertEqual(receipt, (reason, source, model, int(reason == 'exceptional_programming')))
+
+    def test_routing_handoff_and_unavailable_model(self):
+        self.enroll_pilot_task('claude', 'routing')
+        # The CLI rejects the request even though Herdr returns a terminal address.
+        self.env['TEST_UNAVAILABLE_MODEL'] = 'sonnet'
+        first = self.launch('--harness', 'claude', '--routing-reason', 'routine_programming')
+        self.env.pop('TEST_UNAVAILABLE_MODEL')
+        self.assertFalse((self.root / 'argv').exists())
+        self.assertIn('verified resume', self.launch('duplicate', '--profile', 'simple', ok=False))
+        worktree = Path(first['worktree'])
+        (worktree / 'unfinished').write_text('preserve me')
+        terminal_file = self.root / 'terminal'
+        finished = json.loads(terminal_file.read_text())
+        note = 'Provider refused the requested alias in the previous terminal'
+        base = ('1', '--config', self.config_path, '--profile', 'simple',
+                '--escalation-reason', 'model_unavailable', '--routing-note', note)
+        self.assertIn('--fresh', self.call('ltc-resume', *base, '--native', ok=False))
+        terminal_file.write_text(json.dumps(finished | {'state': 'live'}))
+        self.assertIn('not confirmed finished', self.call('ltc-resume', *base, '--fresh', ok=False))
+        terminal_file.write_text(json.dumps(finished))
+        git_dir = subprocess.check_output(['git', '-C', str(worktree), 'rev-parse', '--absolute-git-dir'],
+                                          text=True).strip()
+        marker = Path(git_dir) / 'ltc-worktree-origin'
+        token = marker.read_text()
+        marker.write_text('replaced')
+        self.assertIn('identity is unverified', self.call('ltc-resume', *base, '--fresh', ok=False))
+        marker.write_text(token)
+        self.config['profiles']['simple']['claude']['model'] = 'gpt-incompatible'
+        Path(self.config_path).write_text(json.dumps(self.config))
+        self.assertIn('cannot be used', self.call('ltc-resume', *base, '--fresh', ok=False))
+        self.config['profiles']['simple']['claude']['model'] = 'haiku'
+        Path(self.config_path).write_text(json.dumps(self.config))
+        switched = self.call('ltc-resume', *base, '--fresh')
+        self.assertEqual((switched['worktree'], switched['model']), (str(worktree), 'haiku'))
+        self.assertNotEqual(switched['claude_session_id'], first['claude_session_id'])
+        self.assertEqual((worktree / 'unfinished').read_text(), 'preserve me')
+        self.call('ltc-resume', str(switched['run_id']), '--config', self.config_path)
+
+        arm = self.pilot_arm('routing')
+        task = arm['tasks'][0]
+        first, switched, resumed = task['runs']
+        duplicate, live, replaced, incompatible = task['routing_preflight_failures']
+        for attempt in (duplicate, live, replaced, incompatible, first, switched, resumed):
+            self.assertIsNone(attempt['observed_model'])
+            self.assertIsNone(attempt['task_attributed_cost_usd'])
+        self.assertIsNone(live['verified_previous_run_id'])
+        self.assertIsNone(replaced['verified_previous_run_id'])
+        self.assertIsNone(replaced['worktree_origin_verified'])
+        self.assertTrue(switched['routing_receipt']['worktree_origin_verified'])
+        self.assertEqual(incompatible['verified_previous_run_id'], first['run_id'])
+        self.assertEqual(incompatible['requested_model'], 'gpt-incompatible')
+        self.assertEqual(switched['routing_receipt']['reason'], 'model_unavailable')
+        self.assertEqual(resumed['routing_receipt']['reason'], 'resume_same_profile')
+        self.assertEqual(resumed['requested_model'], 'haiku')
+        self.assertEqual(arm['metrics']['known_attempt_count'], 7)
+        self.assertEqual(arm['metrics']['allocated_profile_changes_with_verified_handoff'], 1)
+        self.assertEqual(arm['metrics']['profile_change_preflight_failures'], 3)
+        self.assertNotIn(note, json.dumps(arm))
 
     def test_pilot_records_launch_report_and_changed_resume_through_cli(self):
         self.enroll_pilot_task('codex')

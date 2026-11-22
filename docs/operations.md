@@ -126,6 +126,8 @@ The snapshot uses the same run scoping as `ltc-status`. It verifies each termina
 
 ## Resume a Cook
 
+For opt-in P0 routing, recorded decisions and verified profile changes, see the [routing pilot protocol](routing-pilot.md).
+
 If the Cook has stopped and the task still needs work, update the brief with what the next session needs. From the verified Chef terminal, in the same registry and recorded Herdr session, run `bin/ltc-resume RUN_ID` using the latest run for that worktree. Keep the previous terminal record available. Resume verifies labels, worktree ownership and a `finished` state before recording a new run in the same worktree. It refuses an unknown or missing terminal, a newer run, or an `HC_SOCKET` override. Check any intentionally detached processes separately.
 
 Newer runs reuse the recorded role, harness, profile, model and effort even if the profile changes. Runs predating roles resume as generic. Null settings use the CLI defaults. Historical Codex-only runs resolve their saved profile against the selected config. Supply the original `--config PATH` if the mapping changed. Every resumed Cook gets the current task brief.

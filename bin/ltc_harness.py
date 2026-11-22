@@ -7,6 +7,9 @@ import shutil
 from typing import Optional
 
 
+MODEL_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._:/@+\[\]-]*')
+
+
 EFFORTS = {
     'codex': ('low', 'medium', 'high', 'xhigh', 'max', 'ultra'),
     'pi': ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
@@ -22,12 +25,12 @@ class CookRoute:
     reasoning_effort: Optional[str]
 
     def command(self, prompt, *, claude_session_id=None, resume=False):
-        """Build interactive CLI argv and check it before allocating a run."""
+        """Validate interactive CLI arguments and find the executable."""
         if not isinstance(self.harness, str) or self.harness not in EFFORTS:
             raise ValueError(f'Unknown Cook harness {self.harness!r}. Choose codex, pi or claude.')
         model, effort = self.model, self.reasoning_effort
         if model is not None:
-            if not isinstance(model, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/@+\[\]-]*', model):
+            if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
                 raise ValueError(f'Invalid model ID for {self.harness}: {model!r}')
             if self.harness == 'pi' and not re.fullmatch(r'[^/:]+/[^/:]+(?:/[^/:]+)*', model):
                 raise ValueError('Pi profiles require a provider/model ID. Set thinking via reasoning_effort.')

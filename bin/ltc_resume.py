@@ -2,7 +2,7 @@
 """Resume a recorded Cook in the same worktree after its terminal has finished."""
 import argparse
 from uuid import uuid4
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -12,6 +12,8 @@ from ltc_endpoint import verify_callback
 from ltc_harness import CookRoute, resolve_route
 from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs
 from ltc_prompt import cook_instructions
+from ltc_routing import ESCALATION_REASONS, RoutingDecision
+from ltc_worktree import verify_resume_origin
 from ltc_workspace import member_for_run, member_label_matches, member_prompt
 from ltc_registry import cook_reporting_context, ensure_runs, format_task, get_brief, start_run, terminal_name
 import sqlite3
@@ -21,6 +23,47 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def verify_handoff(conn, run, member):
+    if run['task_status'] in ('done', 'cancelled'):
+        raise ValueError('A finished or cancelled task cannot be resumed')
+    if run['space'] != run['current_space']:
+        raise ValueError('Project Space changed; inspect before resuming')
+    if (os.environ.get('HC_SESSION') or 'default') != run['hc_session']:
+        raise ValueError('Chef is not in the recorded Herdr session')
+    latest = conn.execute('SELECT MAX(id) FROM cook_runs WHERE worktree = ?', (run['worktree'],)).fetchone()[0]
+    if latest != run['id']:
+        raise ValueError('A newer run exists for this worktree; inspect it instead')
+    if not run['terminal']:
+        raise ValueError('No recorded terminal; cannot prove the previous Cook stopped')
+    env = dict(os.environ, HC_SESSION=run['hc_session'])
+    previous = json.loads(subprocess.run(['hc', 'get', run['terminal']], env=env, capture_output=True,
+                                          text=True, check=True, timeout=10).stdout)
+    expected = {'ltc.registry': run['token'], 'ltc.run': str(run['id']), 'ltc.task': str(run['task_id']),
+                'ltc.project': str(run['project_id']), 'herdr.space': run['space']}
+    labels = previous.get('labels') if isinstance(previous, dict) else None
+    if (not isinstance(labels, dict) or previous.get('address') != run['terminal'] or not member_label_matches(run, labels)
+            or any(labels.get(key) != value for key, value in expected.items())):
+        raise ValueError('Previous terminal identity does not match the run')
+    old_session = run.get('claude_session_id')
+    if labels.get('ltc.claude.session') != old_session:
+        raise ValueError('Previous terminal conversation identity does not match the run')
+    if previous.get('state') != 'finished':
+        raise ValueError('Previous terminal is not confirmed finished')
+    project = Path(member['path'] if member else run['project_path']).resolve(strict=True)
+    worktree = Path(run['worktree']).resolve(strict=True)
+    if Path(run['worktree']) != worktree or worktree == project or not worktree.is_dir():
+        raise ValueError('Recorded worktree is invalid')
+    listed = subprocess.run(['git', '-C', str(project), 'worktree', 'list', '--porcelain', '-z'],
+                            capture_output=True, check=True).stdout.split(b'\0')
+    worktrees = [Path(os.fsdecode(field[9:])).resolve() for field in listed if field.startswith(b'worktree ')]
+    if worktree not in worktrees:
+        raise ValueError('Recorded worktree is not registered to this project')
+    current_root = subprocess.run(['git', '-C', str(worktree), 'rev-parse', '--show-toplevel'], capture_output=True, text=True, check=True).stdout.strip()
+    if Path(current_root).resolve() != worktree:
+        raise ValueError('Recorded worktree is not its own Git root')
+    return worktree, env, old_session
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
@@ -28,8 +71,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--native', action='store_true', help='Require the exact recorded Claude conversation')
     mode.add_argument('--fresh', action='store_true', help='Intentionally start a fresh conversation')
+    parser.add_argument('--profile', help='Switch profile in the verified worktree with --fresh')
+    parser.add_argument('--escalation-reason', choices=ESCALATION_REASONS)
+    parser.add_argument('--routing-note', help='Concrete justification for the profile change')
     parser.add_argument('run_id', type=int, help='Most recent recorded run for the worktree')
     args = parser.parse_args()
+    if args.profile:
+        if not args.fresh or not args.escalation_reason or not (args.routing_note or '').strip():
+            parser.error('Changing profile requires --fresh, --escalation-reason and a concrete --routing-note')
+    elif args.escalation_reason or args.routing_note is not None:
+        parser.error('Escalation options require --profile')
     chef = os.environ.get('HC_TERMINAL_ID')
     if not chef:
         raise ValueError('Run from the Chef Herdr terminal (HC_TERMINAL_ID missing)')
@@ -53,76 +104,59 @@ def main():
         raise ValueError('Run or registry identity not found')
     run = dict(row)
     role = run.get('role', 'generic')
-    prompt_base = cook_instructions(config, config_path.parent, role)
     member = member_for_run(conn, run)
     task_brief = format_task({'id': run['task_id'], 'title': run['title'], 'description': run['description'], 'brief': get_brief(conn, run['task_id'])})
-    if run['task_status'] in ('done', 'cancelled'):
-        raise ValueError('A finished or cancelled task cannot be resumed')
-    if run['space'] != run['current_space']:
-        raise ValueError('Project Space changed; inspect before resuming')
-    if (os.environ.get('HC_SESSION') or 'default') != run['hc_session']:
-        raise ValueError('Chef is not in the recorded Herdr session')
-    latest = conn.execute('SELECT MAX(id) FROM cook_runs WHERE worktree = ?', (run['worktree'],)).fetchone()[0]
-    if latest != run['id']:
-        raise ValueError('A newer run exists for this worktree; inspect it instead')
-    if not run['terminal']:
-        raise ValueError('No recorded terminal; cannot prove the previous Cook stopped')
-    env = dict(os.environ, HC_SESSION=run['hc_session'])
     verify_callback(conn, run['project_id'], chef)
-    previous = json.loads(subprocess.run(['hc', 'get', run['terminal']], env=env, capture_output=True,
-                                          text=True, check=True, timeout=10).stdout)
-    expected = {'ltc.registry': run['token'], 'ltc.run': str(run['id']), 'ltc.task': str(run['task_id']),
-                'ltc.project': str(run['project_id']), 'herdr.space': run['space']}
-    labels = previous.get('labels') or {}
-    if (previous.get('address') != run['terminal'] or not member_label_matches(run, labels)
-            or any(labels.get(key) != value for key, value in expected.items())):
-        raise ValueError('Previous terminal identity does not match the run')
-    old_session = run.get('claude_session_id')
-    if labels.get('ltc.claude.session') != old_session:
-        raise ValueError('Previous terminal conversation identity does not match the run')
-    if previous.get('state') != 'finished':
-        raise ValueError('Previous terminal is not confirmed finished')
-    project = Path(member['path'] if member else run['project_path']).resolve(strict=True)
-    worktree = Path(run['worktree']).resolve(strict=True)
-    if worktree == project or not worktree.is_dir():
-        raise ValueError('Recorded worktree is invalid')
-    listed = subprocess.run(['git', '-C', str(project), 'worktree', 'list', '--porcelain', '-z'],
-                            capture_output=True, check=True).stdout.split(b'\0')
-    worktrees = [Path(os.fsdecode(field[9:])).resolve() for field in listed if field.startswith(b'worktree ')]
-    if worktree not in worktrees:
-        raise ValueError('Recorded worktree is not registered to this project')
-    current_root = subprocess.run(['git', '-C', str(worktree), 'rev-parse', '--show-toplevel'], capture_output=True, text=True, check=True).stdout.strip()
-    if Path(current_root).resolve() != worktree:
-        raise ValueError('Recorded worktree is not its own Git root')
     name = terminal_name(run['title'])
-    if run.get('harness') is None:
-        # Old runs recorded only the Codex profile name.
-        route = resolve_route(config, run['profile'], 'codex')
-    else:
-        route = CookRoute(run['profile'], run['harness'], run['model'], run['reasoning_effort'])
-    if args.native and (route.harness != 'claude' or old_session is None):
-        raise ValueError('Native recovery requires a recorded Claude conversation UUID. Choose --fresh to start again.')
-    if old_session is not None and route.harness != 'claude':
-        raise ValueError('Recorded conversation does not match the harness')
-    native = old_session is not None and not args.fresh
-    session_id = None
-    if native:
-        confirm_transcript(old_session, worktree)
-        session_id = old_session
-    elif route.harness == 'claude':
-        session_id = str(uuid4())
-    context = ('Continue the recorded Claude conversation.' if native else
-               'This is a fresh session continuing the same task in the existing worktree.')
-    prompt = (prompt_base + '\n\n# Resumed task\n' + task_brief
-              + '\n\n' + context + ' Inspect existing changes and prior context before editing; preserve the work. Do not assume the task is complete.'
-              + '\nPrevious run ID: ' + str(run['id']) + '\nYour worktree: ' + str(worktree)
-              + cook_reporting_context(db, ROOT, run['project_name']))
-    if member:
-        prompt += member_prompt(member, run['project_path'])
-    harness_cmd = route.command(prompt, claude_session_id=session_id, resume=native)
+    harness = run.get('harness') or 'codex'
+    decision = RoutingDecision(args.profile or run['profile'], harness, 'escalation' if args.profile else 'resume',
+                               args.escalation_reason or 'resume_same_profile', args.profile is not None)
+    route = None
+    failure = 'route_resolution'
+    try:
+        if args.profile or run.get('harness') is None:
+            # Old runs recorded only the Codex profile name.
+            route = resolve_route(config, decision.profile, harness)
+        else:
+            route = CookRoute(run['profile'], harness, run['model'], run['reasoning_effort'])
+        failure = 'handoff_unverified'
+        worktree, env, old_session = verify_handoff(conn, run, member)
+        if args.profile == run['profile']:
+            raise ValueError('The profile is unchanged; omit the escalation options to resume')
+        origin_verified = verify_resume_origin(conn, run, worktree, required=bool(args.profile))
+        decision = replace(decision, previous_run_id=run['id'], worktree_origin_verified=origin_verified)
+        failure = 'conversation_preparation'
+        if args.native and (harness != 'claude' or old_session is None):
+            raise ValueError('Native recovery requires a recorded Claude conversation UUID. Choose --fresh to start again.')
+        if old_session is not None and harness != 'claude':
+            raise ValueError('Recorded conversation does not match the harness')
+        native = old_session is not None and not args.fresh
+        session_id = None
+        if native:
+            confirm_transcript(old_session, worktree)
+            session_id = old_session
+        elif harness == 'claude':
+            session_id = str(uuid4())
+        failure = 'prompt_preparation'
+        prompt_base = cook_instructions(config, config_path.parent, role)
+        context = ('Continue the recorded Claude conversation.' if native else
+                   'This is a fresh session continuing the same task in the existing worktree.')
+        prompt = (prompt_base + '\n\n# Resumed task\n' + task_brief
+                  + '\n\n' + context + ' Inspect existing changes and prior context before editing; preserve the work. Do not assume the task is complete.'
+                  + '\nPrevious run ID: ' + str(run['id']) + '\nYour worktree: ' + str(worktree)
+                  + cook_reporting_context(db, ROOT, run['project_name']))
+        if member:
+            prompt += member_prompt(member, run['project_path'])
+        failure = 'harness_preparation'
+        harness_cmd = route.command(prompt, claude_session_id=session_id, resume=native)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        decision.record(conn, run['task_id'], route, failure=failure)
+        conn.commit()
+        raise
     ensure_runs(conn)
     new_id = start_run(conn, run['task_id'], run['project_id'], run['space'], worktree,
                        run['base'], run['hc_session'], name, route, session_id, role=role)
+    decision.record(conn, run['task_id'], route, run_id=new_id)
     measured = record_inputs(conn, new_id, run['task_id'], config, route, role,
                              prompt_base, harness_cmd[-1], 'native' if native else 'fresh')
     conn.execute('UPDATE cook_runs SET resumed_from=? WHERE id=?', (run['id'], new_id))
@@ -179,6 +213,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f'ltc-resume: {error}', file=sys.stderr)
         sys.exit(1)

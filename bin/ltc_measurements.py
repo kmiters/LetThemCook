@@ -1,5 +1,5 @@
 """Project-scoped registry measurements that never read report or transcript content."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import math
 import re
@@ -52,7 +52,7 @@ def project_id(conn, name):
 def project_tasks(conn, project):
     tables = tables_in(conn)
     task_member = 'member_id' if 'member_id' in columns_in(conn, 'tasks') else 'NULL'
-    tasks = {row['task_id']: dict(row) | {'runs': [], 'first_marked_done_at': None} for row in conn.execute(f'''
+    tasks = {row['task_id']: dict(row) | {'runs': [], 'routing_preflight_failures': [], 'first_marked_done_at': None} for row in conn.execute(f'''
         SELECT id AS task_id, created_at AS registered_at, status, {task_member} AS member_id
         FROM tasks WHERE project_id=? ORDER BY id''', (project,))}
     if 'task_status_events' in tables:
@@ -60,6 +60,21 @@ def project_tasks(conn, project):
                 WHERE project_id=? AND to_status='done' GROUP BY task_id''', (project,)):
             if row[0] in tasks:
                 tasks[row[0]]['first_marked_done_at'] = row[1]
+    routing = {}
+    if 'cook_routing_receipts' in tables:
+        for row in conn.execute('''SELECT e.* FROM cook_routing_receipts e
+                JOIN tasks t ON t.id=e.task_id WHERE t.project_id=? ORDER BY e.id''', (project,)):
+            receipt = dict(row)
+            task_id, run_id = receipt.pop('task_id'), receipt.pop('run_id')
+            receipt['justification_supplied'] = bool(receipt['justification_supplied'])
+            if receipt['worktree_origin_verified'] is not None:
+                receipt['worktree_origin_verified'] = bool(receipt['worktree_origin_verified'])
+            if run_id is None:
+                receipt.update(observed_model=None, observed_reasoning_effort=None,
+                               task_attributed_cost_usd=None)
+                tasks[task_id]['routing_preflight_failures'].append(receipt)
+            else:
+                routing[run_id] = receipt
     if 'cook_runs' not in tables:
         return tasks
 
@@ -95,6 +110,9 @@ def project_tasks(conn, project):
         base = run.pop('base')
         run['worktree_base_commit'] = base if isinstance(base, str) and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', base) else None
         run['observed_model'] = None
+        run['observed_reasoning_effort'] = None
+        run['task_attributed_cost_usd'] = None
+        run['routing_receipt'] = routing.get(run_id)
         run['first_report_at'], run['report_count'] = reports.get(run_id, (None, 0))
         run['verified_close_recorded_at'] = closings.get(run_id)
         launch = evidence.get(run_id)
@@ -110,6 +128,8 @@ def project_tasks(conn, project):
 
 def summarize(tasks):
     runs = [run for task in tasks for run in task['runs']]
+    preflight = [item for task in tasks for item in task['routing_preflight_failures']]
+    routing = [run['routing_receipt'] or {} for run in runs] + preflight
     intervals = defaultdict(list)
     for task in tasks:
         attempts = task['runs']
@@ -142,6 +162,16 @@ def summarize(tasks):
     return {
         'task_count': len(tasks),
         'run_count': len(runs),
+        'routing_preflight_failure_count': len(preflight),
+        'known_attempt_count': len(runs) + len(preflight),
+        'routing_reasons': dict(Counter(item['reason'] for item in routing if item.get('reason'))),
+        'attempts_with_unknown_routing_reason': sum(not item.get('reason') for item in routing),
+        'allocated_profile_changes_with_verified_handoff': sum(
+            (run['routing_receipt'] or {}).get('profile_source') == 'escalation'
+            and (run['routing_receipt'] or {}).get('verified_previous_run_id') == run['resumed_from']
+            and run['resumed_from'] is not None
+            and run['routing_receipt']['worktree_origin_verified'] is True for run in runs),
+        'profile_change_preflight_failures': sum(item['profile_source'] == 'escalation' for item in preflight),
         'tasks_without_run': sum(not task['runs'] for task in tasks),
         'tasks_cancelled': sum(task['status'] == 'cancelled' for task in tasks),
         'tasks_with_multiple_runs': sum(len(task['runs']) > 1 for task in tasks),
@@ -161,6 +191,6 @@ LIMITATIONS = [
     'Herdr acknowledgment records a terminal address. Model readiness and prompt delivery require separate evidence.',
     'First report includes questions and blockers. Elapsed intervals include human waiting and idle time.',
     'A marked-done event records a registry transition. User acceptance, first-pass quality and revision counts are unknown.',
-    'Multiple attempts include resumes. Duplicates, abandonment and escalations require separate evidence.',
+    'Multiple attempts include resumes. Duplicates, abandonment and historical escalations remain unknown.',
     'Observed model, task-attributed token usage and costs, active work, and human waiting are unknown.',
 ]

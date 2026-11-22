@@ -15,6 +15,7 @@ from ltc_endpoint import verify_callback
 from ltc_harness import EFFORTS, resolve_route
 from ltc_pilot_evidence import record_acknowledgment, record_dispatch, record_inputs
 from ltc_prompt import ROLES, cook_instructions
+from ltc_routing import RoutingDecision, add_dispatch_options, requires_handoff
 from ltc_workspace import check_member_worktree, checked_member_path, member_for_task, member_prompt
 from ltc_registry import connect, cook_reporting_context, ensure_runs, start_run, terminal_name
 from ltc_worktree import record_creation
@@ -33,6 +34,7 @@ def main():
     parser.add_argument('--name', required=True, help='Unique task name')
     parser.add_argument('--harness', choices=EFFORTS, help='Cook CLI (default from config, otherwise codex)')
     parser.add_argument('--profile', help='Configured Cook model profile')
+    add_dispatch_options(parser)
     parser.add_argument('--role', choices=ROLES, default='generic', help='Cook specialization')
     parser.add_argument('--task', required=True, help='Self-contained task brief')
     parser.add_argument('--base', default='HEAD', help='Committed base (default: HEAD)')
@@ -46,17 +48,15 @@ def main():
 
     config_path = Path(args.config).resolve()
     config = json.loads(config_path.read_text())
-    route = resolve_route(config, args.profile or config['default_profile'],
-                          args.harness or config.get('default_harness', 'codex'))
-    cook_prompt = cook_instructions(config, config_path.parent, args.role)
+    if args.routing_reason and args.task_id is None:
+        raise ValueError('--routing-reason requires a registered task')
+    decision = RoutingDecision.initial(config, args.profile, args.harness, args.routing_reason, args.routing_note)
     project = Path(run(['git', '-C', args.project, 'rev-parse', '--show-toplevel']).stdout.strip()).resolve()
     base = run(['git', '-C', str(project), 'rev-parse', '--verify', '--end-of-options', args.base + '^{commit}']).stdout.strip()
     target = project / '.letthemcook' / 'worktrees' / args.name
-    if target.exists() or target.is_symlink():
-        raise ValueError(f'Worktree already exists: {target}; inspect it instead of retrying')
     changes = run(['git', '-C', str(project), 'status', '--porcelain']).stdout
 
-    prompt = cook_prompt + '\n\n# Task\n' + args.task + '\n\nYour worktree: ' + str(target)
+    context = ''
     conn = None
     run_id = None
     member = None
@@ -78,21 +78,40 @@ def main():
             raise ValueError('Task, project checkout and Space do not match the registry')
         if member:
             check_member_worktree(checkout, target)
-            prompt += member_prompt(member, row[1])
-        prompt += cook_reporting_context(db_path, ROOT, row[5])
+            context += member_prompt(member, row[1])
+        context += cook_reporting_context(db_path, ROOT, row[5])
         args.chef = args.chef or os.environ.get('HC_TERMINAL_ID')
-        if args.chef:
+        if args.chef or args.routing_reason:
             verify_callback(conn, row[0], args.chef)
     elif args.chef:
         raise ValueError('A Chef callback requires a registered --task-id')
     else:
-        prompt += '\nLetThemCook directory: ' + str(ROOT)
-    session_id = str(uuid4()) if conn is not None and route.harness == 'claude' else None
-    harness_cmd = route.command(prompt, claude_session_id=session_id)
+        context += '\nLetThemCook directory: ' + str(ROOT)
+    route = None
+    failure = 'route_resolution'
+    try:
+        route = resolve_route(config, decision.profile, decision.harness)
+        session_id = str(uuid4()) if conn is not None and route.harness == 'claude' else None
+        failure = 'dispatch_precondition'
+        if target.exists() or target.is_symlink():
+            raise ValueError(f'Worktree already exists: {target}; inspect it instead of retrying')
+        if conn is not None and requires_handoff(conn, args.task_id, decision):
+            raise ValueError('This routing task already has an allocated run; inspect it and use verified resume')
+        failure = 'prompt_preparation'
+        cook_prompt = cook_instructions(config, config_path.parent, args.role)
+        prompt = cook_prompt + '\n\n# Task\n' + args.task + '\n\nYour worktree: ' + str(target) + context
+        failure = 'harness_preparation'
+        harness_cmd = route.command(prompt, claude_session_id=session_id)
+    except (OSError, KeyError, TypeError, ValueError):
+        if conn is not None:
+            decision.record(conn, args.task_id, route, failure=failure)
+            conn.commit()
+        raise
     measured = False
     if conn is not None:
         run_id = start_run(conn, args.task_id, row[0], args.space, target, base,
                            os.environ.get('HC_SESSION') or 'default', args.name, route, session_id, role=args.role)
+        decision.record(conn, args.task_id, route, run_id=run_id)
         measured = record_inputs(conn, run_id, args.task_id, config, route, args.role,
                                  cook_prompt, harness_cmd[-1], 'initial')
         if member:
@@ -176,6 +195,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, KeyError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f'ltc: {error}', file=sys.stderr)
         sys.exit(1)

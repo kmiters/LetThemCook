@@ -16,6 +16,7 @@ BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 from ltc_endpoint import verify_callback
 from ltc_registry import BRIEF_FIELDS
+from ltc_routing import ESCALATION_REASONS, POLICY_PROFILES
 from ltc_chef_cleanup import project_cleanup_status, require_split_cleanup
 from ltc_workspace import checked_member_path, check_member_worktree, member_for_run, members_for
 
@@ -33,8 +34,8 @@ COMMANDS = {
     'task_update': ('ltc-db task update', ('task_id',), ('title', 'status', *BRIEF)),
     'task_show': ('ltc-db task show', ('task_id',), ('report',)),
     'run_show': ('ltc-db run show', ('run_id',), ()),
-    'dispatch': ('ltc-cook', ('@project', 'task_id'), ('profile', 'role', 'harness')),
-    'resume': ('ltc-resume', ('run_id',), ('native', 'fresh')),
+    'dispatch': ('ltc-cook', ('@project', 'task_id'), ('profile', 'role', 'harness', 'routing_reason', 'routing_note')),
+    'resume': ('ltc-resume', ('run_id',), ('native', 'fresh', 'profile', 'escalation_reason', 'routing_note')),
     'send': ('ltc-cook-control send', ('run_id', 'message'), ()),
     'check': ('ltc-cook-control check', ('run_id',), ()),
     'close': ('ltc-cook-control close', ('run_id',), ()),
@@ -76,6 +77,10 @@ def definition(name):
             continue
         kind = 'integer' if key in INTEGERS else 'boolean' if key in FLAGS else 'string'
         properties[key] = {'type': kind}
+    if name == 'dispatch':
+        properties['routing_reason']['enum'] = list(POLICY_PROFILES)
+    if name == 'resume':
+        properties['escalation_reason']['enum'] = list(ESCALATION_REASONS)
     if name == 'whatsup':
         description = ('Full Whatsup Markdown with task, kanban and token links. Set language on the first call. '
                        'Read remaining pages with the returned cursor.')

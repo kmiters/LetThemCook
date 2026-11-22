@@ -91,10 +91,12 @@ def enroll_task(conn, project, args):
         if tuple(existing) != assignment:
             raise ValueError('Task is already enrolled; assignment cannot be changed')
     else:
-        has_run = 'cook_runs' in tables_in(conn) and conn.execute(
-            'SELECT 1 FROM cook_runs WHERE task_id=? LIMIT 1', (args.task,)).fetchone()
-        if task['status'] != 'todo' or has_run:
-            raise ValueError('Enroll only a todo task before its first run')
+        tables = tables_in(conn)
+        attempted = any(table in tables and conn.execute(
+            f'SELECT 1 FROM {table} WHERE task_id=? LIMIT 1', (args.task,)).fetchone()
+            for table in ('cook_runs', 'cook_routing_receipts'))
+        if task['status'] != 'todo' or attempted:
+            raise ValueError('Enroll only a todo task before its first recorded routing attempt')
         conn.execute('INSERT INTO pilot_enrollments(task_id,arm_id,task_class,planned_profile) VALUES (?,?,?,?)',
                      (args.task, *assignment))
     return {'task_id': args.task, 'arm_id': arm['id']}
@@ -119,7 +121,8 @@ def cohort_summary(tasks):
         **summarize(tasks),
         'attempts_matching_requested_configuration': matches.count(True),
         'attempts_with_different_requested_configuration': matches.count(False),
-        'attempts_with_unknown_requested_configuration': matches.count(None),
+        'attempts_with_unknown_requested_configuration': matches.count(None) + sum(
+            len(task['routing_preflight_failures']) for task in tasks),
         'attempts_with_unknown_first_message_delivery': sum(
             (run['launch_receipt'] or {}).get('first_message_sent') is None for run in runs),
         'native_resume_requests': sum((run['launch_receipt'] or {}).get('continuation') == 'native' for run in runs),

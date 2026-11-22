@@ -168,3 +168,28 @@ def inspect(project_path, worktree_path, base):
             'commit_on_main': ancestry.returncode == 0, 'base_in_history': base_ancestry.returncode == 0,
             'changed_paths_match_main': same,
             'safe_to_remove': not dirty and ancestry.returncode == 0 and base_ancestry.returncode == 0 and same}
+
+
+def verify_resume_origin(conn, run, worktree, *, required):
+    """Check the creation marker when the run lineage has creation evidence."""
+    origins_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worktree_origins'").fetchone()
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(cook_runs)')}
+    origins = conn.execute('''WITH RECURSIVE lineage(id, parent) AS (
+        SELECT id, resumed_from FROM cook_runs WHERE id=?
+        UNION
+        SELECT r.id, r.resumed_from FROM cook_runs r JOIN lineage l ON l.parent=r.id
+        WHERE r.task_id=? AND r.project_id=? AND r.worktree=?
+    ) SELECT o.token FROM worktree_origins o JOIN lineage l ON o.run_id=l.id''',
+                           (run['id'], run['task_id'], run['project_id'], run['worktree'])).fetchall() \
+        if origins_table and 'resumed_from' in columns else []
+    if not origins:
+        if required:
+            raise ValueError('Worktree creation identity is unknown; cannot change profile')
+        return None
+    try:
+        marker = (git_dir(worktree) / ORIGIN_MARKER).read_text()
+    except FileNotFoundError:
+        marker = None
+    if len(origins) != 1 or marker != origins[0][0]:
+        raise ValueError('Worktree creation identity is unverified; cannot resume')
+    return True
