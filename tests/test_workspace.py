@@ -136,6 +136,7 @@ else:
         self.assertEqual(args[args.index('--folder') + 1], str(self.workspace))
         self.assertEqual(args[args.index('--space') + 1], 'sp')
         prompt = json.loads(args[args.index('--argv') + 1])[-1]
+        self.assertEqual(prompt.count((BIN.parent / 'prompts/user-rules.md').read_text().strip()), 1)
         for name in (*NAMES, '--member', '--harness', 'registry.sqlite'):
             self.assertIn(name, prompt)
         self.assertEqual(self.cli('ltc-chef', 'group')[0]['status'], 'migration_required')

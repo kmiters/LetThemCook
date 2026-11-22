@@ -15,6 +15,7 @@ import sys
 from ltc_endpoint import chef_binding, verify_callback, verify_live_binding
 from ltc_login import install as install_login
 from ltc_onboarding_preflight import INSTALL, cli_version, git_supported, inspect_dependencies, require_command
+from ltc_prompt import with_user_rules
 from ltc_registry import connect
 from ltc_services import configure_branch, profile
 from ltc_workspace import git_paths, matching_project_ids
@@ -283,7 +284,8 @@ def deliver(conn, db, project, space, installation, attempted, retry):
     command = shlex.join([str(BIN / 'ltc-onboard'), '--db', str(db), 'receive', '--', name])
     instruction = (f'Read {ROOT / "prompts/onboarding-root.md"} and guide the user through setup.'
                    if installation else 'Greet the user with the saved goal and ask whether to begin before doing any work.')
-    message = f'Continue the requested LetThemCook setup. From your bound terminal run {command}. {instruction}'
+    message = with_user_rules(
+        f'Continue the requested LetThemCook setup. From your bound terminal run {command}. {instruction}')
     try:
         subprocess.run(['hc', 'send', '--if', 'idle', binding[0], message], check=True, timeout=5,
                        capture_output=True, env=dict(os.environ, HC_SESSION=binding[1]))

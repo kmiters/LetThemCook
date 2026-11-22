@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from ltc_chef_policy import SESSION_ID, VERSION, terminal_birth
+from ltc_chef_policy import PRE_USER_RULES_VERSION, SESSION_ID, VERSION, terminal_birth
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHCTL = '/bin/launchctl'
@@ -238,10 +238,12 @@ def resume_at_login(db, project, space, boot):
             raise ValueError('Saved Chef conversation does not match this local Space, checkout, harness or session')
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chef_policy_receipts'").fetchone():
             raise ValueError('No matching policy receipt for the saved Chef conversation')
+        # The stopped session's receipt proves its identity. The new launcher
+        # verifies current restrictions again before reopening the conversation.
         if not conn.execute('''SELECT 1 FROM chef_policy_receipts WHERE project_id=? AND space=?
-            AND hc_session=? AND terminal=? AND created_ms=? AND root=? AND harness=? AND version=?''',
+            AND hc_session=? AND terminal=? AND created_ms=? AND root=? AND harness=? AND version IN (?,?)''',
                             (project['id'], row['space'], row['hc_session'], row['terminal'],
-                             row['birth'], str(path), row['harness'], VERSION)).fetchone():
+                             row['birth'], str(path), row['harness'], PRE_USER_RULES_VERSION, VERSION)).fetchone():
             raise ValueError('No matching policy receipt for the saved Chef conversation')
         try:
             binding = chef_binding(conn, project['id'])

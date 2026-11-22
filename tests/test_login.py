@@ -192,6 +192,8 @@ class ChefResumeTest(unittest.TestCase):
                    FIXTURE_SPACE=json.dumps({'spaces': [dict(self.space, folder=str(self.root))]}))
         env.pop('HC_SOCKET', None)
         cmd = [ROOT / 'bin/ltc-chef', '--db', self.db, '--login-recovery', '5.0']
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('UPDATE chef_policy_receipts SET version=?', (ltc_login.PRE_USER_RULES_VERSION,))
         launch = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
         result = json.loads(launch.stdout)[0]
         self.assertEqual(result['status'], 'started')
@@ -204,6 +206,7 @@ class ChefResumeTest(unittest.TestCase):
         native = json.loads(tab[tab.index('--argv') + 1])
         self.assertIn('--ltc-policy', native)
         self.assertEqual(native[native.index('resume') + 1], NATIVE)
+        self.assertEqual(native[-1].count((ROOT / 'prompts/user-rules.md').read_text().strip()), 1)
         args.unlink()
         repeat = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertIn('attempted this boot', json.loads(repeat.stdout)[0]['error'])

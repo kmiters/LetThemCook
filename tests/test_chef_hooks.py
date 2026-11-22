@@ -10,6 +10,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'bin'))
+from ltc_chef_policy import VERSION
+
 REGISTRY = ROOT / 'bin' / 'ltc-db'
 MARKER = 'ltc-kind: instruction-maintenance'
 
@@ -72,8 +75,8 @@ class ChefHookTest(unittest.TestCase):
             conn.execute("""CREATE TABLE chef_policy_receipts (
                 project_id INTEGER, space TEXT, hc_session TEXT, terminal TEXT, created_ms INTEGER,
                 root TEXT, harness TEXT, version INTEGER)""")
-            conn.execute("INSERT INTO chef_policy_receipts VALUES (1,'fixture-space','default','fixture',1,?,'codex',1)",
-                         (str(self.root.resolve()),))
+            conn.execute("INSERT INTO chef_policy_receipts VALUES (1,'fixture-space','default','fixture',1,?,'codex',?)",
+                         (str(self.root.resolve()), VERSION))
         hc = Path(self.tmp.name) / 'hc'
         hc.write_text("#!/usr/bin/env python3\nimport os\nprint(os.environ['CHEF_FIXTURE'])\n")
         hc.chmod(0o700)
