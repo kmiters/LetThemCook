@@ -55,6 +55,16 @@ cmd, *args = sys.argv[1:]
 if cmd == 'get' and args == ['chef']:
     print(os.environ['TEST_CHEF'])
 elif cmd == 'get':
+    if mode := os.environ.get('HC_GET_FAULT'):
+        messages = {
+            'eperm': 'Operation not permitted (os error 1)',
+            'eacces': 'Permission denied (os error 13)',
+        }
+        message = ('cannot open core lock: ' + messages[mode]
+                   if mode in messages else 'core is unavailable')
+        print(json.dumps({'error': {'kind': 'unavailable', 'message': message,
+                                    'hint': 'private fixture detail'}}), file=sys.stderr)
+        sys.exit(5)
     print((root / (args[0] + '.terminal')).read_text())
 elif cmd == 'ls':
     filters = dict(args[i+1].split('=', 1) for i, flag in enumerate(args) if flag == '--label')
@@ -235,6 +245,44 @@ else:
         self.assertEqual(self.sql('SELECT stage FROM cook_launches'), [('terminal_requested',)])
         self.sql('DROP TRIGGER reject_receipt')
         self.assertEqual(self.cook()[1]['herdr']['address'], 't1')
+        self.assertEqual(len(list(self.root.glob('*.called'))), 1)
+
+    def test_cook_ack_and_report_retry_after_herdr_core_lock_denial(self):
+        code, pending = self.cook()
+        self.assertEqual((code, pending['launch']['problem']), (0, 'brief_delivery_unknown'))
+        delivery = pending['launch']['delivery']
+        env = self.env | {'HC_TERMINAL_ID': 't1'}
+        ack = ('ltc-launch-ack', '--db', str(self.db), delivery)
+        report = ('ltc-report', '--outcome', 'Fixture report', '--validation', 'Verified in fixture')
+
+        for mode in ('eperm', 'eperm', 'eacces', 'unavailable'):
+            for command in (ack, report):
+                with self.subTest(mode=mode, tool=command[0]):
+                    result = self.command(*command, cwd=self.tree(), env=env | {'HC_GET_FAULT': mode})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('private fixture detail', result.stderr)
+                    if mode == 'unavailable':
+                        self.assertNotIn('using your harness approval flow', result.stderr)
+                    else:
+                        self.assertIn('insufficient permissions', result.stderr)
+                        self.assertIn('using your harness approval flow', result.stderr)
+
+        path = self.root / 't1.terminal'
+        original = path.read_text()
+        terminal = json.loads(original)
+        terminal['labels']['ltc.generation'] = '2'
+        path.write_text(json.dumps(terminal))
+        for command in (ack, report):
+            self.assertNotEqual(self.command(*command, cwd=self.tree(), env=env).returncode, 0)
+        self.assertEqual(self.sql('SELECT ack_at FROM cook_launches'), [(None,)])
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name='cook_reports'"), [])
+
+        path.write_text(original)
+        for command in (ack, report, ack, report):
+            result = self.command(*command, cwd=self.tree(), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.sql('SELECT stage FROM cook_launches'), [('acknowledged',)])
+        self.assertEqual(self.sql('SELECT run_id, outcome FROM cook_reports'), [(1, 'Fixture report')])
         self.assertEqual(len(list(self.root.glob('*.called'))), 1)
 
     def test_ambiguous_absence_has_durable_budget_and_manual_decision(self):

@@ -11,6 +11,10 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+HERDR_ACCESS_RECOVERY = (
+    'Herdr could not open its core lock due to insufficient permissions. '
+    'Retry the same command from the assigned Cook terminal and worktree using your harness approval flow.'
+)
 
 try:
     from ltc_workspace import member_label_matches, members_for
@@ -29,6 +33,20 @@ def terminal_env(run):
     env = dict(os.environ, HC_SESSION=run['hc_session'])
     env.pop('HC_SOCKET', None)
     return env
+
+
+def core_lock_access_denied(error):
+    """Recognize the structured Herdr error without exposing its raw output."""
+    if error.returncode != 5:
+        return False
+    try:
+        detail = json.loads(error.stderr or '').get('error', {})
+        return detail.get('kind') == 'unavailable' and detail.get('message') in (
+            'cannot open core lock: Operation not permitted (os error 1)',
+            'cannot open core lock: Permission denied (os error 13)',
+        )
+    except (ValueError, AttributeError, RecursionError):
+        return False
 
 
 def stale_start(run):
@@ -90,7 +108,8 @@ def inspect_terminal(run, token, *, verify_absent=False):
         # have a durable, verified identity before using absence as evidence.
         if verify_absent and error.returncode == 3:
             return {'state': 'absent'}, None
-        reason = 'herdr_unavailable_or_terminal_missing'
+        reason = ('herdr_core_lock_access_denied' if core_lock_access_denied(error)
+                  else 'herdr_unavailable_or_terminal_missing')
     except OSError:
         reason = 'herdr_unavailable_or_terminal_missing'
     except (ValueError, TypeError, AttributeError, RecursionError):
