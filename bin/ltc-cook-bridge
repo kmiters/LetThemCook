@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Narrow Cook API over the private filesystem channel for this run."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from uuid import uuid4
+
+
+LIMIT = 120000
+
+
+def call(operation, arguments, *, channel=None):
+    if channel is None:
+        scope = os.environ.get('LTC_COOK_CHANNEL')
+        if not scope or not Path(scope).is_absolute():
+            raise ValueError('bridge_unavailable')
+        channel = Path(scope)
+    key = uuid4().hex
+    request = channel / ('request-' + key)
+    staging = channel / ('staging-' + key)
+    response = channel / ('response-' + key)
+    message = json.dumps({'operation': operation, 'arguments': arguments}, ensure_ascii=True)
+    if len(message) > LIMIT:
+        raise ValueError('bridge_request_too_large')
+    try:
+        with staging.open('x', encoding='ascii') as handle:
+            handle.write(message)
+        staging.replace(request)
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                with response.open('rb') as handle:
+                    message = handle.read(LIMIT + 1)
+                break
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    raise ValueError('bridge_unavailable') from None
+                time.sleep(0.1)
+        if len(message) > LIMIT:
+            raise ValueError('bridge_reply_invalid')
+        reply = json.loads(message)
+        if reply.keys() == {'error'}:
+            raise ValueError(reply['error'])
+        return reply['result']
+    finally:
+        for path in (staging, request, response):
+            path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    operations = parser.add_subparsers(dest='operation', required=True)
+    operations.add_parser('ack')
+    report = operations.add_parser('report')
+    report.add_argument('--outcome', required=True)
+    report.add_argument('--validation', required=True)
+    report.add_argument('--review-url', default='')
+    send = operations.add_parser('send')
+    send.add_argument('recipient')
+    send.add_argument('request_key')
+    send.add_argument('--kind', choices=('information', 'change_request'), default='information')
+    send.add_argument('--approval-id')
+    operations.add_parser('receive')
+    operations.add_parser('status').add_argument('message_id')
+    ack = operations.add_parser('acknowledge')
+    ack.add_argument('message_id')
+    operations.add_parser('wait').add_argument('--seconds', type=int, default=30)
+    args = vars(parser.parse_args())
+    operation = args.pop('operation')
+    try:
+        if operation == 'wait':
+            seconds = args['seconds']
+            if not 0 <= seconds <= 30:
+                raise ValueError('invalid_request')
+            deadline = time.monotonic() + seconds
+            pending = call('pending', {})
+            while not pending and time.monotonic() < deadline:
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                pending = call('pending', {})
+            result = {'mail_pending': pending}
+        else:
+            if operation == 'send':
+                body = sys.stdin.buffer.read(16001)
+                if len(body) > 16000:
+                    raise ValueError('invalid_request')
+                args['body'] = body.decode('utf-8')
+            result = call(operation, args)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(json.dumps({'error': str(error)}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

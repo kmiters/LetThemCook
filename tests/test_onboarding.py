@@ -177,6 +177,8 @@ class OnboardingTest(unittest.TestCase):
                 self.assertEqual(Path(argv[4]).name, harness)
             self.assertNotIn('--task', launch)
             self.assertEqual(argv[-2], '--')
+            rules = (self.install / 'prompts/user-rules.md').read_text().strip()
+            self.assertEqual(argv[-1].count(rules), 1)
             return argv[-1]
 
         self.assertIn('What would you like to cook up?', prompt(tab))
@@ -254,6 +256,7 @@ class OnboardingTest(unittest.TestCase):
         self.onboard(*args)
         message, = json.loads(self.core.read_text())[chef]['messages']
         self.assertIn('onboarding-root.md', message)
+        self.assertEqual(message.count((self.install / 'prompts/user-rules.md').read_text().strip()), 1)
         self.assertEqual(self.call('ltc-db', 'project', 'show', 'LetThemCook')['chef_harness'], 'codex')
 
     def test_choose_among_matching_local_spaces(self):
@@ -267,6 +270,57 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(self.onboard(*args, '--space', 'two')['space'], 'Kitchen two')
         self.assertEqual([len(s['tabs']) for s in self.spaces()], [0, 0, 1])
 
+    def test_normal_onboarding_reconciles_login_jobs_for_root_and_new_project(self):
+        script = r"""
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+path, *args = sys.argv[1:]
+sys.path.insert(0, str(Path(path).parent))
+sys.argv[:] = [path, *args]
+failure = ValueError('fixture GUI domain denied') if os.environ.get('FIXTURE_LOGIN_DENIED') else None
+with patch('ltc_login.install', return_value=[{'label': 'fixture'}], side_effect=failure) as install:
+    with patch('sys.platform', 'darwin'):
+        result = runpy.run_path(path)['main']()
+    print(json.dumps({'called': install.call_count, 'result': result}))
+"""
+        command = [sys.executable, '-c', script, self.install / 'bin/ltc-onboard']
+        initial = json.loads(subprocess.check_output([*command, 'root', '--harness', 'codex'],
+                                                     env=self.env, cwd=self.install))
+        self.assertEqual(initial['called'], 1)
+        self.assertEqual(initial['result']['login_recovery'], {'state': 'loaded', 'jobs': [{'label': 'fixture'}]})
+        boss = self.bind(self.spaces()[1], 'LetThemCook')
+        args = [*command, 'add', '--goal', 'fixture', str(self.project)]
+        env = dict(self.env, HC_TERMINAL_ID=boss)
+        added = json.loads(subprocess.check_output(args, env=env, cwd=self.install))
+        repeated = json.loads(subprocess.check_output(args, env=env, cwd=self.install))
+        self.assertEqual([added['called'], repeated['called']], [1, 1])
+        self.assertEqual(added['result']['login_recovery'], repeated['result']['login_recovery'])
+        blocked = json.loads(subprocess.check_output(args, env=dict(env, FIXTURE_LOGIN_DENIED='1'),
+                                                     cwd=self.install))
+        self.assertEqual(blocked['result']['login_recovery'],
+                         {'state': 'blocked', 'reason': 'fixture GUI domain denied'})
+        self.assertEqual(len(self.spaces()), 3)
+
+    def test_add_configures_branch_profile_without_launching_server(self):
+        boss = self.boss()
+        settings = self.tmp / 'branch-service.json'
+        settings.write_text(json.dumps({'argv': ['app', '{port}'], 'port': 23451}))
+        args = ('add', '--goal', 'Project with preview', '--branch-service-profile', str(settings),
+                '--service-branch', 'review', str(self.project))
+        self.git(self.project, 'branch', 'review')
+        self.onboard(*args, address=boss)
+        self.onboard(*args, address=boss)
+        self.assertEqual(self.call('ltc-services', 'status'), {'services': []})
+        with sqlite3.connect(self.db.with_name(self.db.name + '.services.sqlite3')) as store:
+            project, ref, profile = store.execute('SELECT project,ref,profile FROM branch_profiles').fetchone()
+        self.assertEqual((project, ref), (2, 'refs/heads/review'))
+        self.assertEqual(json.loads(profile)['port'], 23451)
+
     def test_preflight_reports_versions_and_missing_dependency_without_registry(self):
         result = self.onboard('preflight', '--harness', 'codex')
         self.assertEqual(result['status'], 'ready')
@@ -274,6 +328,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(result['desktop']['status'], 'reachable')
         self.assertFalse(result['dependencies']['tailscale']['required'])
         self.assertFalse(result['dependencies']['chrome']['required'])
+        self.assertEqual(result['project_services']['tailnet'], 'cli_missing')
         (self.tmp / 'commands/claude').unlink()
         blocked = self.onboard('preflight', '--harness', 'claude', WINDOW_CLOSED='1')
         self.assertEqual(blocked['status'], 'blocked')

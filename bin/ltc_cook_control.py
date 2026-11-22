@@ -13,6 +13,7 @@ import time
 from ltc_registry import ensure_reports
 from ltc_launch import task_lock
 from ltc_lavish_inbox import verify_cook_close
+from ltc_services import preview_withdrawn
 from ltc_status import inspect_terminal, launch_evidence, terminal_env
 from ltc_worktree import inspect, removal_evidence, removal_verified, verify_retention
 from ltc_workspace import member_for_run
@@ -49,15 +50,15 @@ def get_run(conn, run_id):
     return run
 
 
-def checked_terminal(run, token, *, verify_absent=False):
+def checked_terminal(run, token, *, verify_absent=False, with_terminal=False):
     status, terminal = inspect_terminal(run, token, verify_absent=verify_absent)
     if status['state'] == 'absent':
-        return status
+        return (status, terminal) if with_terminal else status
     if not terminal:
         raise ValueError(f"Run {run['id']} terminal could not be verified ({status['reason']})")
     if (terminal.get('labels') or {}).get('ltc.claude.session') != run.get('claude_session_id'):
         raise ValueError(f"Run {run['id']} terminal conversation identity changed")
-    return status
+    return (status, terminal) if with_terminal else status
 
 
 def hc_action(run, action, *args):
@@ -171,6 +172,8 @@ def verify_cleanup(conn, run, checkout, *, discard):
         raise ValueError('Worktree has a managed cache; use the accepted finalization path')
     if run['task_status'] not in (('done', 'cancelled') if discard else ('done',)):
         raise ValueError('Task is not marked done; user acceptance is required before cleanup')
+    db = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+    preview_withdrawn(db, run['project_id'], run['task_id'])
     runs = [dict(row) for row in conn.execute(
         '''SELECT *, (CAST(strftime('%s', created_at) AS INTEGER) + 1) * 1000000000 AS launch_ns
         FROM cook_runs WHERE worktree=? AND id>? ORDER BY id''', (worktree, boundary))]
@@ -215,13 +218,13 @@ def remove_worktree(checkout, worktree, *, discarded, pass_fds=()):
                    pass_fds=pass_fds)
 
 
-def finish_cleanup(conn, run, checkout, expected, *, discard):
+def finish_cleanup(conn, run, checkout, expected, *, discard, operation_fd):
     absent = removal_verified(checkout, expected)
     if not absent:
         current = verify_cleanup(conn, run, checkout, discard=discard)
         if current != expected:
             raise ValueError('Worktree identity or removal conditions changed since cleanup preparation')
-        remove_worktree(checkout, run['worktree'], discarded=expected['discarded'])
+        remove_worktree(checkout, run['worktree'], discarded=expected['discarded'], pass_fds=(operation_fd,))
         if not removal_verified(checkout, expected):
             raise ValueError('Git still lists the worktree after removal')
     conn.execute('INSERT INTO removed_worktrees (run_id,worktree) VALUES (?,?)', (run['id'], run['worktree']))
@@ -312,7 +315,7 @@ def result_for_run(conn, run, result, batch_id):
     return result
 
 
-def run_operation(conn, run_id, operation, *, discard, plan, batch_id):
+def run_operation(conn, run_id, operation, *, discard, plan, batch_id, operation_fd=None):
     with conn:
         conn.execute('BEGIN IMMEDIATE' if not plan else 'BEGIN')
         run = get_run(conn, run_id)
@@ -350,7 +353,7 @@ def run_operation(conn, run_id, operation, *, discard, plan, batch_id):
         if operation == 'close':
             result = finish_close(conn, run, checkout, pending)
         else:
-            result = finish_cleanup(conn, run, checkout, pending, discard=discard)
+            result = finish_cleanup(conn, run, checkout, pending, discard=discard, operation_fd=operation_fd)
         conn.execute('DELETE FROM cleanup_intents WHERE operation=? AND run_id=?', (operation, run_id))
         return result_for_run(conn, run, result, batch_id)
 
@@ -363,7 +366,8 @@ def perform(conn, run_id, operation, *, discard=False, plan=False, batch_id=None
         with task_lock(db, get_run(conn, run_id)['task_id']) as fd:
             if fd is None:
                 raise ValueError('Another operation is active for this task; retry after it finishes')
-            return run_operation(conn, run_id, operation, discard=discard, plan=False, batch_id=batch_id)
+            return run_operation(conn, run_id, operation, discard=discard, plan=False,
+                                 batch_id=batch_id, operation_fd=fd)
     except ERRORS as error:
         # Roll back the receipt, batch item and intent deletion together.
         # Record the refusal independently of the failed transaction.

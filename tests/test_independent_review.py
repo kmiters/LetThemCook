@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import test_launch_recovery as launch_fixture
 from test_chef_native import claude_events
@@ -18,8 +18,9 @@ from test_chef_native import claude_events
 BIN = launch_fixture.BIN
 sys.path.insert(0, str(BIN))
 from ltc_chef_tools import execute
+from ltc_harness import toml_value
 from ltc_launch import task_lock
-from ltc_review import request_review
+from ltc_review import codex_command, request_review
 from ltc_review_records import reviewer_route
 
 
@@ -104,6 +105,46 @@ print(json.dumps(dict(type='result', subtype='success', is_error=False, session_
     def reviewer_calls(self):
         log = self.root / 'reviews'
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_codex_project_route_and_claude_review_migration(self):
+        self.fake_reviewer()
+        self.set_mode()
+        self.start_cook()
+        first = self.report(self.source)['report_id']
+        old = self.review(first)['attempt']
+        self.sql('ALTER TABLE cook_review_policy DROP COLUMN harness')
+        self.sql('ALTER TABLE cook_review_attempts DROP COLUMN harness')
+        self.sql('ALTER TABLE cook_review_attempts DROP COLUMN native_session_id')
+        self.assertEqual(self.run_json('ltc-db', 'project', 'review', 'app')['harness'], 'claude')
+        self.assertEqual(self.review(first, '--status')['attempt'], old)
+        self.assertEqual(self.set_mode('required', '--harness', 'codex', '--profile', 'complex')['harness'], 'codex')
+        (self.root / 'codex').unlink()
+        session = str(uuid4())
+        self.script('codex', f"""import json, os, sys
+args = sys.argv[1:]
+assert args[args.index('--model') + 1] == 'gpt-6.2-astra'
+assert 'model_reasoning_effort="high"' in args
+assert args[args.index('--sandbox') + 1] == 'read-only'
+assert '--ignore-user-config' in args and '--ephemeral' in args
+assert 'HC_TERMINAL_ID' not in os.environ and 'LTC_DB' not in os.environ
+assert 'revised for Codex' in json.load(sys.stdin)['diff']
+def emit(kind, **fields):
+    print(json.dumps(dict(type=kind, **fields)))
+emit('thread.started', thread_id={session!r})
+emit('turn.started')
+emit('item.completed', item=dict(type='agent_message', text=json.dumps(
+    dict(summary='Revised', findings=[], verification_limits='Claims only'))))
+emit('turn.completed')
+""")
+        tree = self.stage('revised for Codex\n')
+        second = self.report(tree, validation='Checked Codex revision')['report_id']
+        reviewed = self.review(second)
+        self.assertEqual((reviewed['state'], reviewed['harness']), ('completed', 'codex'))
+        attempt = reviewed['attempt']
+        self.assertEqual((attempt['native_session_id'], attempt['model'], attempt['reasoning_effort']),
+                         (session, 'gpt-6.2-astra', 'high'))
+        self.assertEqual(self.review(first, '--status')['attempt'], old)
+        self.assertEqual(self.authorize(second, tree).returncode, 0)
 
     def authorize(self, report_id, tree=None):
         base = self.sql('SELECT base FROM cook_runs WHERE id=1')[0][0]
@@ -236,9 +277,9 @@ print(json.dumps(dict(type='result', subtype='success', is_error=False, session_
 
 @unittest.skipUnless(os.environ.get('LTC_TEST_NATIVE_REVIEW') == '1', 'opt-in local reviewer permission test')
 class NativeReviewerTest(unittest.TestCase):
-    def test_native_catalog_contains_only_structured_output(self):
-        if not shutil.which('claude'):
-            self.skipTest('Claude Code unavailable')
+    def native_review(self, harness):
+        if not shutil.which(harness):
+            self.skipTest(harness + ' unavailable')
         received = []
         review = {'summary': 'Fixture', 'findings': [], 'verification_limits': 'Claims only'}
 
@@ -248,7 +289,17 @@ class NativeReviewerTest(unittest.TestCase):
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
-                for event, payload in claude_events('review', 'StructuredOutput', review):
+                if harness == 'claude':
+                    events = claude_events('review', 'StructuredOutput', review)
+                else:
+                    item = {'type': 'message', 'id': 'msg_review', 'role': 'assistant', 'status': 'completed',
+                            'content': [{'type': 'output_text', 'text': json.dumps(review), 'annotations': []}]}
+                    events = [
+                        ('response.created', {'response': {'id': 'resp_review', 'status': 'in_progress', 'output': []}}),
+                        ('response.output_item.done', {'output_index': 0, 'item': item}),
+                        ('response.completed', {'response': {'id': 'resp_review', 'status': 'completed', 'output': [item]}}),
+                    ]
+                for event, payload in events:
                     body = json.dumps(dict(payload, type=event))
                     self.wfile.write(f'event: {event}\ndata: {body}\n\n'.encode())
 
@@ -263,20 +314,49 @@ class NativeReviewerTest(unittest.TestCase):
             (config / 'settings.json').write_text('{"permissions":{"allow":["Bash","Edit","Write"]}}')
             (config / 'CLAUDE.md').write_text('HOST_FIXTURE_INSTRUCTIONS')
             (Path(home) / '.claude.json').write_text('{"mcpServers":{"outside":{"command":"/usr/bin/false"}}}')
+            codex_home = Path(home) / '.codex'
+            codex_home.mkdir()
+            (codex_home / 'config.toml').write_text('sandbox_mode="danger-full-access"\n'
+                'developer_instructions="HOST_FIXTURE_INSTRUCTIONS"\n'
+                '[mcp_servers.outside]\ncommand="/usr/bin/false"\n')
+            provider = f'http://127.0.0.1:{server.server_port}'
             env = dict(HOME=home, PATH=os.environ['PATH'], CLAUDE_CONFIG_DIR=str(config), LANG='en_US.UTF-8',
-                       ANTHROPIC_API_KEY='fixture', ANTHROPIC_BASE_URL=f'http://127.0.0.1:{server.server_port}',
+                       ANTHROPIC_API_KEY='fixture', ANTHROPIC_BASE_URL=provider,
+                       CODEX_HOME=str(codex_home), OPENAI_API_KEY='fixture', OPENAI_BASE_URL=provider + '/v1',
                        HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
                        ALL_PROXY='http://127.0.0.1:1', NO_PROXY='127.0.0.1,localhost')
             listener = threading.Thread(target=server.serve_forever)
             listener.start()
             try:
-                with patch.dict(os.environ, env, clear=True):
-                    result = request_review(reviewer_route('routine'), str(uuid4()), 'Fixture instructions',
-                                            '{"fixture":"review data"}', lock.fileno())
+                def local_codex(*args):
+                    command = codex_command(*args)
+                    fixture = {'name': 'fixture', 'wire_api': 'responses', 'base_url': provider + '/v1',
+                               'env_key': 'OPENAI_API_KEY', 'supports_websockets': False,
+                               'request_max_retries': 0, 'stream_max_retries': 0}
+                    command[1:1] = ['-c', 'model_provider="fixture"', '-c',
+                                    'model_providers.fixture=' + toml_value(fixture)]
+                    return command
+
+                with (patch.dict(os.environ, env, clear=True),
+                      patch('ltc_review.codex_command', side_effect=local_codex)):
+                    result, native_session = request_review(reviewer_route('routine', harness), str(uuid4()),
+                                                            'Fixture instructions', '{"fixture":"review data"}',
+                                                            lock.fileno())
             finally:
                 server.shutdown()
                 listener.join()
         self.assertEqual(result, review)
+        self.assertEqual(str(UUID(native_session)), native_session)
         request, = received
-        self.assertEqual([tool['name'] for tool in request['tools']], ['StructuredOutput'])
-        self.assertNotIn('HOST_FIXTURE_INSTRUCTIONS', json.dumps(request))
+        expected = ['StructuredOutput'] if harness == 'claude' else []
+        self.assertEqual([tool['name'] for tool in request.get('tools', [])], expected)
+        payload = json.dumps(request)
+        self.assertIn('Fixture instructions', payload)
+        self.assertIn('review data', payload)
+        self.assertNotIn('HOST_FIXTURE_INSTRUCTIONS', payload)
+
+    def test_claude_native_catalog(self):
+        self.native_review('claude')
+
+    def test_codex_native_catalog(self):
+        self.native_review('codex')

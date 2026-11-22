@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Record an operator's explicit consent to one cross-project change request."""
+import argparse
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+from ltc_mail_client import broker_for
+from ltc_message_broker import BrokerError, MAX_BODY_BYTES
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', required=True, type=Path, help='Registered local project database')
+    parser.add_argument('sender')
+    parser.add_argument('recipient')
+    parser.add_argument('request_key')
+    args = parser.parse_args()
+    try:
+        db = args.db.resolve(strict=True)
+        raw = sys.stdin.buffer.read(MAX_BODY_BYTES + 1)
+        if len(raw) > MAX_BODY_BYTES:
+            raise BrokerError('invalid_request')
+        approval = broker_for(db).approve_change(args.sender, args.recipient, args.request_key, raw.decode('utf-8'))
+    except BrokerError as error:
+        sys.exit(f'ltc-mail-approve: {error}')
+    except (OSError, sqlite3.Error, UnicodeError):
+        sys.exit('ltc-mail-approve: approval_unavailable')
+    print(json.dumps({'approval_id': approval}))
+
+
+if __name__ == '__main__':
+    main()

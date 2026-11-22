@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 
 from ltc_registry import INSTRUCTION_MAINTENANCE_MARKER
@@ -59,6 +60,13 @@ def run(args):
             if not project or Path(project['path']).resolve() != root:
                 return 0
             event = hook['hook_event_name']
+            try:
+                if event == 'PostToolUse' or hook.get('source') in ('startup', 'resume'):
+                    from ltc_login import record_session
+
+                    record_session(conn, project['id'], root, session_id)
+            except (ImportError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+                pass  # Recovery evidence is optional and must not suppress existing hook reminders.
             if event == 'SessionStart':
                 if hook.get('source') not in ('startup', 'resume'):
                     return 0

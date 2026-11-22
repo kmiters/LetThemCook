@@ -228,6 +228,8 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
     with ThreadPoolExecutor(max_workers=8) as pool:
         urls = sorted(candidates)
         states = dict(zip(urls, pool.map(preview_state, urls)))
+    services = report.get('services', [])
+    previews = {service['task']: service for service in services if service['kind'] == 'preview'}
     lines = [f"**{plain_markdown(project['name'])} — tasks**"]
     if harness and runs:
         model = SUMMARY_MODELS[harness] + (' / low' if harness == 'codex' else '')
@@ -259,7 +261,28 @@ def render_summary(report, harness, language, db, launcher, *, review_urls=None,
             if state:
                 suffix = '' if state == 'verified' else f' ({state})'
                 status += ' · ' + preview_link(link, label + suffix)
+        if preview := previews.get(task['id']):
+            phase = plain_markdown(preview['state'].replace('_', ' '))
+            link = preview.get('url')
+            label = 'Interactive preview' if preview.get('interactive') else 'Live preview'
+            status += ' · ' + (preview_link(link, label) if link else label + ' ' + phase)
+            if preview.get('notice'):
+                status += ' · ' + plain_markdown(preview['notice'])
         lines.append(f'- **{identity}** — {status}')
+    for service in services:
+        if service['kind'] != 'branch':
+            continue
+        label = plain_markdown(service['branch'])
+        if service.get('member') is not None:
+            label += f" (member #{service['member']})"
+        phase = plain_markdown(service['state'].replace('_', ' '))
+        current, target = service.get('revision'), service.get('target_revision')
+        if current:
+            phase += ' · serving ' + plain_markdown(current[:12])
+        if target and target != current:
+            phase += ' · requested ' + plain_markdown(target[:12])
+        label = preview_link(service['url'], label) if service.get('url') else label
+        lines.append(f'- **Branch service** · {label} · {phase}')
     lines.extend(('', service_link(url, 'Project kanban', states.get(url)),
                   service_link(usage, 'Token usage', states.get(usage))))
     return '\n'.join(lines)

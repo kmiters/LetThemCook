@@ -8,14 +8,16 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 
 sys.dont_write_bytecode = True
+from ltc_login import BOOT_ID, remember_attempt, resume_at_login, space_folder_warning
 from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 from ltc_harness import toml_value
-from ltc_prompt import short_instructions
+from ltc_prompt import chef_instructions
 from ltc_usage_provenance import codex_options, enabled as usage_provenance_enabled, hook_groups
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +80,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
     parser.add_argument('--watch', action='store_true', help='Keep synchronizing open Spaces')
+    parser.add_argument('--login-recovery', metavar='BOOT_ID', help=argparse.SUPPRESS)
     parser.add_argument('--onboarding', action='store_true', help='Deliver the pending setup handoff to one Chef')
     parser.add_argument('--resume-session', metavar='UUID', type=str.lower,
                         help='Reopen this project’s native conversation through current Chef restrictions')
@@ -90,6 +93,9 @@ def main():
     parser.add_argument('--interval', type=int, default=15, help='Watch interval in seconds (default: 15)')
     parser.add_argument('project', nargs='?', help='Only synchronize this project')
     args = parser.parse_args()
+    if args.login_recovery and (not BOOT_ID.fullmatch(args.login_recovery) or args.watch
+                                or args.onboarding or args.resume_session or os.environ.get('HC_SOCKET')):
+        parser.error('Invalid login recovery invocation')
     if args.onboarding and (not args.project or args.watch):
         parser.error('--onboarding requires a single project and a one-shot launch')
     if args.resume_session and (not SESSION_ID.fullmatch(args.resume_session) or not args.project
@@ -134,6 +140,11 @@ def main():
             path = Path(project['path'])
             if not path.is_dir():
                 raise ValueError('Project checkout is unavailable')
+            if args.login_recovery:
+                path = path.resolve(strict=True)
+                warning = space_folder_warning(space, path)
+                if warning:
+                    report['warnings'] = [warning]
             installation = path.resolve() == ROOT
             labels = {project['name']}
             if installation:
@@ -143,6 +154,8 @@ def main():
             matching = [t for t in space.get('tabs', []) if t.get('name') in names]
             db = Path(args.db).expanduser().resolve()
             if matching:
+                if args.login_recovery:
+                    remember_attempt(db, project['id'], args.login_recovery, 'observed')
                 verified = len(matching) == 1 and tab_verified(db, project, matching[0])
                 report.update(status='already_present' if verified else 'migration_required',
                               tabs=[t['id'] for t in matching])
@@ -152,8 +165,9 @@ def main():
                 if args.resume_session:
                     failed = True
             else:
-                prompt = (short_instructions('chef') if args.prompt_variant == 'short-v1'
-                          else (ROOT / 'prompts' / 'chef.md').read_text())
+                resume_session = (resume_at_login(db, project, space, args.login_recovery)
+                                  if args.login_recovery else args.resume_session)
+                prompt = chef_instructions(short=args.prompt_variant == 'short-v1')
                 if args.prompt_variant:
                     instructions_sha256 = sha256(prompt.encode('utf-8')).hexdigest()
                 prompt += ('\n\n# Assigned project\nProject name: ' + project['name'] + '\nCheckout: ' + str(path)
@@ -177,7 +191,7 @@ def main():
                                    'they want to begin. The goal is context only. Wait for their answer '
                                    'before creating a task, dispatching a Cook or changing the checkout.')
                 harness = project['chef_harness']
-                metadata = [str(db), str(project['id']), str(path), space_id, args.resume_session or '']
+                metadata = [str(db), str(project['id']), str(path), space_id, resume_session or '']
                 server = {'command': sys.executable, 'args': [
                     '-I', '-B', '-u', str(ROOT / 'bin/ltc_chef_tools.py'), harness, str(db), project['name'], str(path)]}
                 evidence_hooks = {}
@@ -198,8 +212,8 @@ def main():
                             '--no-chrome', '--disable-slash-commands', '--strict-mcp-config',
                             '--mcp-config', json.dumps({'mcpServers': {'ltc_chef': server}}),
                             '--permission-mode', 'dontAsk', '--allowedTools', 'Read,Grep,Glob,mcp__ltc_chef__*']
-                    if args.resume_session:
-                        argv += ['--resume', args.resume_session]
+                    if resume_session:
+                        argv += ['--resume', resume_session]
                     argv += ['--', prompt]
                 elif harness == 'codex':
                     server.update(required=True, default_tools_approval_mode='approve', tool_timeout_sec=180,
@@ -218,8 +232,8 @@ def main():
                     if not args.use_codex_display_settings:
                         argv += ['-c', 'tui.fullscreen_transcript=true', '-c', 'tui.collapse_turn_details=true']
                     argv.extend(codex_hook_overrides(project['name'], db, path, evidence_hooks))
-                    if args.resume_session:
-                        argv += ['resume', args.resume_session]
+                    if resume_session:
+                        argv += ['resume', resume_session]
                     argv += ['--', prompt]
                 else:
                     raise ValueError('Unknown project Chef harness')
@@ -231,7 +245,7 @@ def main():
                 report.update(harness=harness, policy='awaiting_native_preflight',
                               readiness='Check terminal preflight, then native sign-in, trust and Chef registration.')
                 report.update(status='started', result=json.loads(output))
-        except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError, sqlite3.Error) as error:
             report.update(status='error', error=str(error), detail=getattr(error, 'stderr', None))
             failed = True
         reports.append(report)
@@ -242,6 +256,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError, sqlite3.Error) as error:
         print(f'ltc-chef: {error}', file=sys.stderr)
         sys.exit(1)

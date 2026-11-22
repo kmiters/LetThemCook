@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Send, receive, acknowledge or inspect agent mail using one JSON request on stdin."""
+import argparse
+import json
+import sqlite3
+import sys
+
+from ltc_message_broker import Broker, BrokerError, dispatch, read_request
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', required=True, help='Dedicated private broker database')
+    args = parser.parse_args()
+    try:
+        envelope = read_request(sys.stdin.buffer)
+        result = dispatch(Broker(args.db), envelope['credential'], envelope['request'])
+    except BrokerError as error:
+        print(json.dumps({'error': str(error)}))
+        return 1
+    except (OSError, sqlite3.Error):
+        print(json.dumps({'error': 'storage_unavailable'}))
+        return 1
+    print(json.dumps({'result': result}))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

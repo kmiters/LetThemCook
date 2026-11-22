@@ -48,6 +48,12 @@ def main():
                 or terminal.get('state') != 'live'):
             raise ValueError('Delivery does not match the live Cook')
         terminal_receipt(conn, run, saved, terminal, run['token'], measured_run(conn, run['id']), ack=True)
+        from ltc_mail_client import cook_mailbox
+
+        try:
+            cook_mailbox(args.db.resolve(), run['id'])
+        except (OSError, sqlite3.Error, ValueError):
+            print('ltc-launch-ack: saved ACK. Mailbox unavailable; retry with ltc-mailbox.', file=sys.stderr)
         print(json.dumps({'run_id': run['id'], 'delivery': args.delivery, 'acknowledged': True}))
 
 

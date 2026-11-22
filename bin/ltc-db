@@ -10,7 +10,7 @@ import sys
 
 from ltc_workspace import check_single_checkout, ensure_members, members_for, select_member, workspace_checkouts
 from ltc_status import launch_evidence
-from ltc_review_records import MODES, configure, describe_report, policy, reviewer_route
+from ltc_review_records import HARNESSES, MODES, configure, describe_report, policy, reviewer_route
 from ltc_registry import (BRIEF_FIELDS, add_task, update_brief, ensure_briefs, ensure_runs,
                           ensure_task_status_events, get_brief, task_reports)
 
@@ -43,6 +43,7 @@ def main():
     p.add_argument('name')
     p.add_argument('--mode', choices=MODES)
     p.add_argument('--profile', type=nonempty)
+    p.add_argument('--harness', choices=HARNESSES)
     p = project.add_parser('update')
     p.add_argument('name')
     p.add_argument('--path')
@@ -152,11 +153,12 @@ def main():
                 pid = project_id(args.name)
                 saved = policy(conn, pid)
                 mode, profile = args.mode or saved['mode'], args.profile or saved['profile']
-                if args.mode or args.profile:
-                    if mode != 'off' or args.profile:
-                        reviewer_route(profile)
-                    configure(conn, pid, mode, profile)
-                result = {'project': args.name, 'mode': mode, 'profile': profile, 'harness': 'claude'}
+                harness = args.harness or saved['harness']
+                if args.mode or args.profile or args.harness:
+                    if mode != 'off' or args.profile or args.harness:
+                        reviewer_route(profile, harness)
+                    configure(conn, pid, mode, profile, harness)
+                result = {'project': args.name, 'mode': mode, 'profile': profile, 'harness': harness}
             else:
                 project_id(args.name)
                 updates = {k: getattr(args, k) for k in ('path', 'description', 'space', 'chef_harness') if getattr(args, k) is not None}

@@ -1,0 +1,40 @@
+# Natywna izolacja Cooka na macOS
+
+**Wynik dla #105.** Można uruchomić odciętą powłokę, która pracuje na wskazanym worktree i porozumiewa się z wąskim pośrednikiem. Na zbadanym hoście profil nie wystarcza do bezpiecznego uruchomienia pełnych sesji obecnych Codex i Claude. Aktywacja produkcyjna pozostaje wyłączona. Kod profilu uruchomieniowego zależnego od kontenera został usunięty.
+
+## Co potwierdziła próba
+
+Test wykonano na macOS 27.2.1 (Darwin 27.2.0, Apple Silicon), z Codex CLI 0.171.0 i Claude Code 2.1.330. Test użył rzeczywistego `sandbox-exec` i zainstalowanych binariów. Rejestr, obcy projekt, worktree, pliki pośrednika i gniazda były jednorazowymi zasobami testowymi. Próbę plikową obsługiwał ten sam kod kanału, który przyjmuje żądania Cooka. Nie uruchamiano rzeczywistego Herdr ani nie wysyłano zapytań do modeli.
+
+| Próba | Obserwacja |
+| --- | --- |
+| Worktree i stan lokalny | Odczyt, zapis i uruchomienie procesu potomnego działały. Proces potomny nadal otrzymał odmowę odczytu próbnego rejestru. |
+| Rejestr i obcy projekt | Bezpośredni odczyt, otwarcie rejestru do zapisu, przejście przez symlink i odczyt aliasem woluminu danych APFS zakończyły się `EPERM`. Alias zweryfikowano na hoście jako tę samą próbkę. |
+| Istniejący hardlink | Próbka rejestru była czytelna przez hardlink leżący już w worktree. Utworzenie kolejnego hardlinku w procesie ograniczonym zostało odrzucone. |
+| Dziedziczony deskryptor | Proces odczytał próbkę przez celowo przekazany, otwarty deskryptor. Po użyciu standardowego zamykania deskryptorów próba otrzymała `EBADF`. |
+| Pośrednik i komunikacja lokalna | Klient odczytał sygnał oczekującej poczty na swoim kanale plikowym. Zmiana ścieżki na kanał drugiego uruchomienia dała `EPERM`, a obcy kanał pozostał pusty. Osobna próba Unix socket wykonała round trip na wybranym gnieździe. Testowe gniazdo Herdr, gniazdo drugiego runu i obcy port loopback były niedostępne. Dozwolony pojedynczy port loopback był osiągalny. |
+| Git | `git status` działał. Zwykły `git add` odmówił zapisu `index.lock` we wspólnych metadanych. Prywatny indeks i katalog obiektów umożliwiły `read-tree`, `add`, `write-tree` i utworzenie obiektu commita. Zawartość wszystkich plików wspólnego `.git` pozostała identyczna. |
+| Codex | `--version` działał. `codex sandbox -- /usr/bin/true` pod restrykcyjnym profilem zakończył się `Operation not permitted` przy przygotowaniu Seatbelt. Bez zewnętrznego profilu ta sama komenda zakończyła się kodem 0. Próba ponownej aplikacji Seatbelt bezpośrednio przez `sandbox-exec` pod tym profilem zwróciła kod 71. |
+| Claude | `--version` działał. Inicjalizacja protokołu CLI ze ścisłym sandboxem i odrębnymi katalogami tymczasowymi zakończyła się pułapką Bun, przed odpowiedzią `initialize`. Bez profilu zewnętrznego CLI potwierdziło `initialize` i `get_settings`. Przyczyna pułapki pozostaje nierozstrzygnięta. |
+
+`sandbox-exec(1)` na badanym systemie jest oznaczony jako przestarzały. Codex używa Seatbelt do własnych poleceń powłoki, a Claude ogranicza wbudowanym sandboxem głównie polecenia powłoki i ich procesy potomne. Nie należy przenosić wyniku z `--version` na pełną pracę modelu. [Implementacja sandboxa Codex](https://openai.com/index/inside-the-codex-sandbox/) · [Zakres sandboxa Claude](https://code.claude.com/docs/en/sandboxing#what-runs-outside-the-sandbox)
+
+Próbę można odtworzyć na tej samej klasie hosta poleceniem `python3 reports/task-105/probe-seatbelt.py` z zaufanego terminala. W ograniczonym terminalu wykonawczym samo zastosowanie profilu może być zabronione. Pole `boundary_controls_passed` oznacza zgodność prób odczytu, zapisu i kanału z oczekiwaniami testu. Pole `activation_tested` pozostaje `false`. Wyniki negatywne integracji CLI i kontrole hardlinku oraz deskryptora są raportowane osobno.
+
+## Najprostszy natywny projekt
+
+1. Zaufany launcher Herdr potwierdza rezerwację, tożsamość terminala, projekt i tożsamość katalogu Git przed uruchomieniem Cooka. Przekazuje tylko terminal, worktree i katalog kanału danego runu. Zeruje środowisko, zamyka pozostałe deskryptory i przygotowuje odrębny katalog domowy. Stan hosta oraz baza leżą poza ścieżkami dostępnymi dla Cooka. Weryfikacja ścieżek obejmuje aliasy woluminu i linki w danych dopuszczonych do odczytu. Wykryty obcy twardy link albo dostępny deskryptor blokuje start. Stabilny warunek izolacji wymaga też braku równoległego modyfikowania dozwolonych katalogów przez procesy poza granicą.
+2. Pośrednik działa w zaufanym procesie launchera i używa prywatnego kanału plikowego na run. Kod `ltc_cook_bridge` wiąże aktora z weryfikowanym uruchomieniem. Gość używa `ltc-cook-bridge` do ACK, raportów i poczty. Kanał obejmuje wyłącznie te operacje i odrzuca próby wskazania innej tożsamości, rejestru, pliku lub polecenia hosta. Granica systemowa musi odmówić otwarcia pozostałych kanałów, baz i pełnych gniazd Herdr, a także dostępu do usług hosta uruchamiających procesy w imieniu klienta. Nie potrzeba osobnego daemona pośrednika.
+3. Worktree pozostaje zapisywalne. Metadane Git wspólne dla worktree mają odczyt. Polecenia modelu mogą korzystać z prywatnego indeksu i obiektów lub pozostawić zmiany jako diff w przypisanym worktree. Zapis zaakceptowanego commita we wspólnych metadanych przechodzi przez dotychczasowy zaufany przepływ. Test prywatnego commita nie obejmuje importu obiektu przez hosta.
+4. Jeśli model i narzędzia potrzebują sieci, zewnętrzny profil daje dostęp do konkretnego lokalnego portu pośrednika ruchu. Przed aktywacją trzeba sprawdzić obsługę tego kanału przez dany harness, wiązanie obu rodzin loopback, odrzucanie lokalnych adresów po rozwiązaniu nazw oraz rzeczywisty zakres poświadczeń. Próba potwierdza dopasowanie jednego portu. Dostęp do dostawców, kompatybilność własnych sandboxów CLI, logowanie oraz pełne działanie narzędzi interaktywnych nie mają jeszcze dowodu.
+
+## Warianty bez nowych zależności
+
+| Wariant | Gwarancja i koszt |
+| --- | --- |
+| Seatbelt wokół całego harnessu | Konstrukcyjnie daje jedną granicę i najprostszy kanał. Sprawdzony profil izoluje powłokę, a aktualny Codex nie rozpoczyna normalnego wykonania poleceń i Claude nie przechodzi inicjalizacji. Można wrócić do tego wariantu po zachowaniu zabezpieczeń i zdanym teście całej sesji. |
+| Dotychczasowy harness i izolowana powłoka narzędziowa | Nadal pozwala prowadzić zwykłe sesje. Izolacja obejmuje wyłącznie wywołania obsługiwane przez tę powłokę. Główny proces, wbudowane narzędzia i inne ścieżki musiałyby mieć osobne, zweryfikowane granice. Ten wariant samodzielnie nie chroni bazy i Herdr od całego Cooka. |
+| Rodzimy osobny użytkownik systemowy na Cooka | Zachowuje możliwość, by CLI samo uruchamiało swój sandbox. Wymaga nadania odrębnej tożsamości i dostępu do przypisanego worktree, konta i profilu sieciowego bez uprawnień do innych uruchomień oraz pośrednika w zaufanym procesie. Wspólny UID projektu nie wystarcza do uwierzytelnienia odrębnych Cooków. Implementacja i test wymagają uprawnień administratora; w tej sesji nie zakładano kont. |
+| Aplikacja lub usługa macOS z App Sandbox | Publicznie wspierany mechanizm i potencjalna ścieżka na dłużej. Wymaga zaprojektowania podpisanej aplikacji, dziedziczenia sandboxa przez wykonywalne narzędzia oraz delegacji dostępu do worktree. Kompatybilność istniejących binariów, credential flow i sandboxów trzeba zweryfikować. [Uprawnienia i dziedziczenie App Sandbox](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/EnablingAppSandbox.html) |
+
+W obecnych warunkach bezpieczny stan to działający broker i zweryfikowany pośrednik, z wyłączonym uruchamianiem Cooków jako rzekomo izolowanych przez Seatbelt. Warunek włączenia to test jednego rzeczywistego startu i wznowienia obu harnessów z pracą w worktree, poprawnym ACK, raportem, pocztą oraz odmowami dla rejestru, innych projektów, kanałów i Herdr z poziomu powłoki i procesów potomnych. Osobno trzeba ocenić wszystkie dozwolone usługi systemowe i przyjęty kanał sieciowy.

@@ -18,6 +18,7 @@ from chef_fixture import bind_chef
 
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
+USER_RULES = (BIN.parent / 'prompts/user-rules.md').read_text().strip()
 
 
 def codex_events(turn, name, args):
@@ -183,7 +184,7 @@ else:
             settings_dir.mkdir(exist_ok=True)
             (settings_dir / 'settings.json').write_text(json.dumps({
                 'permissions': {'allow': ['Bash', 'Edit', 'Write']}}))
-        return json.loads(self.argv_file.read_text())[:-2]
+        return json.loads(self.argv_file.read_text())
 
     def configure_provider(self, harness, base):
         if harness == 'codex':
@@ -196,8 +197,8 @@ else:
         self.env['ANTHROPIC_BASE_URL'] = base
         return []
 
-    def run_calls(self, harness, calls, *, persist=False, resume=None, prompt='Fixture'):
-        launch = self.launch(harness, resume)
+    def run_calls(self, harness, calls, *, persist=False, resume=None, prompt=None):
+        *launch, _, launch_prompt = self.launch(harness, resume)
         if resume:
             launch = launch[:-2]
         requests = []
@@ -221,12 +222,14 @@ else:
             listener = threading.Thread(target=server.serve_forever)
             listener.start()
             try:
-                result = self.run_local([*launch, *provider, *args, '--', prompt], check=False)
+                result = self.run_local([*launch, *provider, *args, '--', prompt or launch_prompt], check=False)
             finally:
                 server.shutdown()
                 listener.join()
         # The provider ends the turn on purpose after collecting the final tool response.
         self.assertGreaterEqual(len(requests), len(calls) + 1, (result.stdout[-1500:], result.stderr[-1500:]))
+        if prompt is None:
+            self.assertIn(json.dumps(USER_RULES)[1:-1], json.dumps(requests[0]))
         catalog = {t.get('name', t.get('type')) for t in requests[0]['tools']}
         for tool in requests[0]['tools']:
             if tool.get('name') == 'mcp__ltc_chef':

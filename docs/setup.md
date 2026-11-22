@@ -40,7 +40,17 @@ If setup stops partway through, return to the conversation that opened the tab a
 
 From this checkout, run `bin/ltc-onboard preflight --harness codex` or `bin/ltc-onboard preflight --harness claude`, using the current CLI unless the user chose another. If a required dependency is missing, explain the step in its `next` field and resume when available. With a reachable desktop and the required tools available, run `bin/ltc-onboard root --harness codex` or `bin/ltc-onboard root --harness claude`. Pass the conversation language with `--language` (for example, `--language Polish`) for the root Chef’s greeting. Use this installation’s default registry or the configured `LTC_DB`. Keep sign-in, trust and global settings under the user's control.
 
-Use the returned Space and tab names in the user's language. On `awaiting_registration`, direct them to the tab for startup and any native prompts. On `bound`, relay the handoff status. For ambiguous Spaces, offer their friendly names and folders, then use the selected ID internally with `--space`. The separate root Chef collects the goal and project folder after it binds. Leave watcher binding to that Chef. Setup authorizes local registration and launch only. Git initialization, commits, global configuration changes and Cook dispatch each need their own user request.
+Use the returned Space and tab names in the user's language. On `awaiting_registration`, direct them to the tab for startup and any native prompts. On `bound`, relay the handoff status. For ambiguous Spaces, offer their friendly names and folders, then use the selected ID internally with `--space`. The separate root Chef collects the goal and project folder after it binds. Leave watcher binding to that Chef. Local setup includes project registration, Chef launch, and the two user login recovery jobs on macOS. Git initialization, commits, global configuration changes and Cook dispatch each need their own user request.
+
+### Resume after Mac restart
+
+On macOS, root setup and adding or creating a project install or verify
+the two per-registry user jobs that run after graphical login. For an
+existing installation, repeat ordinary root onboarding from the stable
+checkout using the same registry and harness. Check `login_recovery` in
+the result. A blocked login job leaves the registered project and existing
+Chef in place. For job scope, status commands and
+conditions requiring manual action, see [Login and recovery](project-services.md#login-and-recovery).
 
 ### Add or create a local project
 
@@ -53,7 +63,7 @@ bin/ltc-onboard create --goal 'Build a local prototype' --confirm-init -- /absol
 
 For `create`, agree on the new path and get approval for Git initialization and an empty first commit before passing `--confirm-init`. The destination must be a new folder under an existing directory outside Git. It starts on `main` with no remote. Use your own Git identity and signing configuration. If the commit fails, resolve the Git error and repeat the same `create` command. If you add files or stage work while setup is paused, commit that work yourself before using `add`.
 
-After interruption, reopen the same local Herdr Desktop and repeat the same command. Onboarding keeps its progress in the registry and reuses the saved project, verified Space and observed Chef tab. If it cannot confirm the outcome of a request, first inspect the local Desktop and confirm the previous request has finished. Use `--space ID` to select an existing matching Space when asked. Use `--retry-missing space` or `--retry-missing chef` only after confirming the corresponding resource is absent. A registered Space ID that is missing requires reopening that Space or an explicit reassignment through manual registration. If a reboot restores a Chef tab as a shell, inspect the tab and resolve it in Herdr before authorizing another launch. Onboarding runs when invoked after login and Desktop startup.
+After interruption, reopen the same local Herdr Desktop and repeat the same command. Onboarding keeps its progress in the registry and reuses the saved project, verified Space and observed Chef tab. If it cannot confirm the outcome of a request, first inspect the local Desktop and confirm the previous request has finished. Use `--space ID` to select an existing matching Space when asked. Use `--retry-missing space` or `--retry-missing chef` only after confirming the corresponding resource is absent. A registered Space ID that is missing requires reopening that Space or an explicit reassignment through manual registration. If a reboot restores a Chef tab as a shell, inspect the tab and resolve it in Herdr before authorizing another launch. The optional login jobs use the same registration after graphical login.
 
 ### Manual registration
 

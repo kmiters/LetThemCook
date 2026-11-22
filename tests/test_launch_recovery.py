@@ -14,10 +14,16 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from chef_fixture import bind_chef
 
 BIN = Path(__file__).resolve().parents[1] / 'bin'
+sys.path.insert(0, str(BIN))
+from ltc_cook_bridge import CookBridge, serve_one
+from ltc_message_binding import bind_chef as bind_mail_chef
+from ltc_message_broker import Broker, BrokerError
+
 USAGE_BIN = Path(os.environ.get('LTC_TEST_USAGE_BIN', BIN)).resolve()
 HAS_USAGE = (USAGE_BIN / 'ltc_usage_attribution.py').is_file()
 
@@ -139,6 +145,97 @@ else:
                 return
             time.sleep(.02)
         self.fail(f'Fixture never created {path.name}')
+
+    def test_private_cook_bridge_uses_the_verified_launch(self):
+        private = self.root / 'private'
+        private.mkdir(mode=0o700)
+        broker = Broker(private / 'mail.sqlite')
+        broker.initialize()
+        with patch.dict(os.environ, self.env, clear=True):
+            chef = bind_mail_chef(broker, self.db, 1, self.project, expected_generation=0)
+
+        added = self.command('ltc-db', 'task', 'add', 'app', 'Second task')
+        self.assertEqual(added.returncode, 0, added.stderr)
+        for run_id in (1, 2):
+            code, receipt = self.cook(str(run_id))
+            self.assertEqual((code, receipt['run_id']), (0, run_id))
+            delivery = receipt['launch']['delivery']
+            worktree = Path(receipt['worktree'])
+            channel = private / f'channel-{run_id}'
+            channel.mkdir(mode=0o700)
+
+            with patch.dict(os.environ, self.env, clear=True):
+                with self.assertRaisesRegex(ValueError, 'binding does not match'):
+                    CookBridge.bind(self.db, delivery, broker, worktree)
+
+            worker_env = self.env | {'HC_TERMINAL_ID': f't{run_id}'}
+            with patch.dict(os.environ, worker_env, clear=True):
+                bridge = CookBridge.bind(self.db, delivery, broker, worktree)
+                with self.assertRaisesRegex(BrokerError, '^invalid_request$'):
+                    bridge.dispatch({'operation': 'exec', 'arguments': {'argv': ['hc', 'ls']}})
+                with self.assertRaisesRegex(BrokerError, '^invalid_request$'):
+                    bridge.dispatch({'operation': 'report', 'arguments': {'run_id': 1}})
+                with self.assertRaisesRegex(BrokerError, '^invalid_request$'):
+                    bridge.dispatch({'operation': 'send', 'arguments': {
+                        'recipient': 'chef:1', 'request_key': 'forged', 'kind': 'information',
+                        'body': 'forged', 'sender': 'cook:999'}})
+                with self.assertRaisesRegex(BrokerError, '^endpoint_unavailable$'):
+                    bridge.dispatch({'operation': 'pending', 'arguments': {}})
+
+                fd = os.open(channel, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    protected = private / 'host-only'
+                    protected.write_text('{"operation":"ack","arguments":{}}')
+                    for key, link in (('a' * 32, os.symlink), ('b' * 32, os.link)):
+                        link(protected, channel / ('request-' + key))
+                        self.assertTrue(serve_one(fd, bridge))
+                        self.assertIn('error', json.loads((channel / ('response-' + key)).read_text()))
+                    self.assertEqual(protected.read_text(), '{"operation":"ack","arguments":{}}')
+                    self.assertEqual(self.sql('SELECT ack_at FROM cook_launches WHERE run_id=?', run_id), [(None,)])
+
+                    def guest(*args):
+                        command = [sys.executable, BIN / 'ltc-cook-bridge', *args]
+                        with subprocess.Popen(command, env={'LTC_COOK_CHANNEL': str(channel)},
+                                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                            try:
+                                for _ in range(200):
+                                    if child.poll() is not None:
+                                        break
+                                    serve_one(fd, bridge)
+                                    time.sleep(0.02)
+                                else:
+                                    self.fail('Cook bridge client did not exit')
+                                stdout, stderr = child.communicate(timeout=4)
+                            finally:
+                                if child.poll() is None:
+                                    child.terminate()
+                                    child.communicate(timeout=5)
+                        self.assertEqual(child.returncode, 0, (stdout, stderr))
+                        return json.loads(stdout)
+
+                    self.assertEqual(guest('ack')['run_id'], run_id)
+                    normal = self.command('ltc-mailbox', '--db', self.db, 'peers',
+                                          env=worker_env, cwd=worktree)
+                    self.assertEqual(normal.returncode, 0, normal.stderr)
+                    if run_id == 2:
+                        self.assertIn('cook:1', {item['address'] for item in json.loads(normal.stdout)})
+                    report = guest('report', '--outcome', 'isolated', '--validation', 'verified bridge')
+                    self.assertEqual(report['run_id'], run_id)
+                    recipient = 'chef:1' if run_id == 1 else 'cook:1'
+                    self.assertIn('id', bridge.dispatch({'operation': 'send', 'arguments': {
+                        'recipient': recipient, 'request_key': f'from-{run_id}', 'kind': 'information',
+                        'body': 'bridge payload'}}))
+                finally:
+                    os.close(fd)
+
+        self.assertEqual(self.sql('SELECT run_id,outcome FROM cook_reports ORDER BY run_id'),
+                         [(1, 'isolated'), (2, 'isolated')])
+        with patch.dict(os.environ, self.env, clear=True):
+            message = chef({'operation': 'receive'})
+        self.assertEqual((message['sender'], message['body']), ('cook:1', 'bridge payload'))
+        with sqlite3.connect(broker.path) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT sender FROM messages WHERE recipient='cook:1'").fetchall(), [('cook:2',)])
 
     def test_parallel_distinct_tasks_and_duplicate_during_launch(self):
         added = self.command('ltc-db', 'task', 'add', 'app', 'Second task')
