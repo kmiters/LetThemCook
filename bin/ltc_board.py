@@ -1,4 +1,4 @@
-"""Local read-only HTTP view over the Chef registry."""
+"""Local read-only HTTP view over the project registry."""
 from collections import Counter
 from contextlib import closing
 from hashlib import sha256
@@ -13,6 +13,7 @@ import subprocess
 
 import ltc_board_panel as panel
 from ltc_registry import get_brief, has_reports, review_url, task_reports
+from ltc_supervisor import project_supervisor_role, supervisor_label
 
 ASSETS = Path(__file__).resolve().parent.parent / 'board'
 LANES = {'todo': 'To do', 'in_progress': 'In progress', 'blocked': 'Blocked',
@@ -135,7 +136,7 @@ def page(title, body, *, projects=(), active_href=None, task_id=None):
 <title>{escape(title)} · LetThemCook</title><link rel="icon" href="data:,">
 <link rel="stylesheet" href="/board.css"><script defer src="/board.js"></script></head>
 <body><header><nav class="view-nav" aria-label="Project navigation">{trail}</nav></header>
-<main>{body}</main><footer><span>LetThemCook <b>/</b> Chef registry</span>
+<main>{body}</main><footer><span>LetThemCook <b>/</b> Project registry</span>
 <span id="sync" role="status">Read-only view</span></footer></body></html>''', revision
 
 
@@ -186,11 +187,12 @@ def board(conn, p, base, shared=False):
     context = f' <b>/</b> Space {escape(space)}' if space else ''
     description = escape(p['description'])
     desc = f'<p class="description" title="{description}">{description}</p>' if description else ''
-    empty = '' if tasks else '<p class="notice">No tasks recorded yet. Tasks saved by this project’s Chef will appear here.</p>'
+    role = project_supervisor_role(p)
+    empty = '' if tasks else f'<p class="notice">No tasks recorded yet. Tasks saved by this project’s {role} will appear here.</p>'
     return page(p['name'], f'''<div class="project-header">
 <div class="project-heading"><h1>{name}</h1>
 <span class="task-total" title="Registered tasks">{len(tasks)}<span class="visually-hidden"> registered tasks</span></span></div>
-{desc}<div class="meta">Chef @ {name}{context}</div></div>
+{desc}<div class="meta">{escape(supervisor_label(role, p['name']))}{context}</div></div>
 {empty}<div class="lanes">{''.join(lanes)}</div>''', projects=list_projects(conn), active_href=base)
 
 
@@ -339,10 +341,11 @@ def detail(conn, task, project, base, shared=False):
                      f'{format_brief(report["validation"])}{link}</section>')
     status = task['status']
     name = escape(project['name'])
+    caption = escape(supervisor_label(project_supervisor_role(project), project['name']))
     return page(task['title'], f'''<a class="back" href="{base}">← {name} board</a><article class="brief">
 <div class="brief-meta"><span class="eyebrow">#{task['id']}</span>
 <span class="status {escape(status)}"><i class="dot"></i>{escape(STATUS_LABELS.get(status, status))}</span></div>
-<h1>{escape(task['title'])}</h1><div class="meta">Chef @ {name} <b>/</b> Updated {escape(task['updated_at'])} UTC</div>
+<h1>{escape(task['title'])}</h1><div class="meta">{caption} <b>/</b> Updated {escape(task['updated_at'])} UTC</div>
 {sections or '<p class="notice">No brief or notes recorded for this task.</p>'}</article>''',
                 projects=list_projects(conn), active_href=base, task_id=task['id'])
 

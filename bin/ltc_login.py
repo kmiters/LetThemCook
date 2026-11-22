@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 from ltc_chef_policy import PRE_USER_RULES_VERSION, SESSION_ID, VERSION, terminal_birth
+from ltc_supervisor import is_supervisor_tab
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHCTL = '/bin/launchctl'
@@ -222,8 +223,8 @@ def resume_at_login(db, project, space, boot):
     path = Path(project['path']).resolve(strict=True)
     if not path.is_dir():
         raise ValueError('Project checkout is unavailable')
-    if any((tab.get('name') or '').startswith(('Chef @ ', '👨‍🍳 Chef @ ')) for tab in space.get('tabs', [])):
-        raise ValueError('Another Chef-like tab is present in this Space')
+    if any(is_supervisor_tab(tab) for tab in space.get('tabs', [])):
+        raise ValueError('Another Boss or Chef tab is present in this Space')
     with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True, timeout=5)) as conn, conn:
         conn.row_factory = sqlite3.Row
         tables(conn)

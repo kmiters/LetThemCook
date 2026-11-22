@@ -165,7 +165,8 @@ class OnboardingTest(unittest.TestCase):
         root = self.spaces()[1]
         self.assertEqual(len(root['tabs']), 1)
         tab = root['tabs'][0]
-        self.assertEqual(tab['name'], '👨‍🍳 Chef @ Let Them Cook')
+        self.assertEqual(tab['name'], 'Boss @ Let Them Cook')
+        self.assertTrue(all(r['tab'] == tab['name'] and 'Open the Boss tab' in r['next'] for r in results))
         self.assertEqual(tab['launch']['--folder'], str(self.install))
 
         def prompt(tab):
@@ -181,6 +182,8 @@ class OnboardingTest(unittest.TestCase):
             self.assertEqual(argv[-1].count(rules), 1)
             return argv[-1]
 
+        self.assertTrue(prompt(tab).startswith('# Boss\n'))
+        self.assertIn('You are the Boss for this project only.', prompt(tab))
         self.assertIn('What would you like to cook up?', prompt(tab))
         self.assertIn('Which folder is your project in?', prompt(tab))
         self.assertIn('every onboarding question in English, including follow-up questions', prompt(tab))
@@ -200,6 +203,9 @@ class OnboardingTest(unittest.TestCase):
         other, root, project = self.spaces()
         self.assertEqual(other, self.other)
         project_tab, = project['tabs']
+        self.assertEqual(project_tab['name'], '👨‍🍳 Chef @ App Design')
+        self.assertIn('You are the Chef for this project only.', prompt(project_tab))
+        self.assertNotIn('# Boss\n', prompt(project_tab))
         self.assertEqual(project_tab['launch']['--folder'], str(self.project))
         self.assertIn('receive PROJECT', prompt(project_tab))
         self.assertNotIn('What would you like to cook up?', prompt(project_tab))
@@ -232,13 +238,43 @@ class OnboardingTest(unittest.TestCase):
         self.assertFalse((empty / '.git/refs/heads/main').exists())
         self.assertEqual(self.spaces(), [self.other])
 
+    def test_boss_launcher_selects_installation_by_checkout(self):
+        local = {'id': 'manual', 'folder': str(self.install), 'name': 'Kitchen', 'tabs': []}
+        self.desktop.write_text(json.dumps([self.other, local]))
+        self.call('ltc-db', 'project', 'add', 'LetThemCook', str(self.project), '--space', self.other['id'])
+        self.call('ltc-boss', error='LetThemCook is not registered')
+        self.call('ltc-db', 'project', 'add', 'Kitchen Tools', str(self.install), '--space', local['id'],
+                  '--chef-harness', 'claude')
+        session = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        result, = self.call('ltc-boss', '--resume-session', session, '--prompt-variant', 'short-v1')
+        self.assertEqual((result['project'], result['status'], result['harness']), ('Kitchen Tools', 'started', 'claude'))
+        self.assertIn('Boss registration', result['readiness'])
+        other, installation = self.spaces()
+        self.assertEqual(other, self.other)
+        tab, = installation['tabs']
+        self.assertEqual(tab['name'], 'Boss @ Let Them Cook')
+        argv = json.loads(tab['launch']['--argv'])
+        self.assertEqual(argv[-4:-2], ['--resume', session])
+        self.assertTrue(argv[-1].startswith('# Boss\n'))
+        self.assertIn('Dispatch every deliverable and revision', argv[-1])
+        result, = self.call('ltc-chef', 'Kitchen Tools')
+        self.assertEqual(result['status'], 'migration_required')
+        self.assertIn('ltc-boss --resume-session UUID', result['action'])
+        self.assertEqual(self.spaces()[1]['tabs'], [tab])
+
     def test_manual_legacy_tab_receives_handoff_only_after_binding(self):
         local = {'id': 'manual', 'folder': str(self.install), 'name': 'Kitchen', 'tabs': []}
         self.desktop.write_text(json.dumps([self.other, local]))
         self.call('ltc-db', 'project', 'add', 'LetThemCook', str(self.install), '--space', local['id'])
         self.call('ltc-chef', 'LetThemCook')
-        tab = self.spaces()[1]['tabs'][0]
-        self.assertNotIn('What would you like to cook up?', json.loads(tab['launch']['--argv'])[-1])
+        spaces = self.spaces()
+        tab = spaces[1]['tabs'][0]
+        self.assertEqual(tab['name'], 'Boss @ Let Them Cook')
+        prompt = json.loads(tab['launch']['--argv'])[-1]
+        self.assertIn('You are the Boss for this project only.', prompt)
+        self.assertNotIn('What would you like to cook up?', prompt)
+        tab['name'] = '👨‍🍳 Chef @ LetThemCook'
+        self.desktop.write_text(json.dumps(spaces))
         args = ('root', '--harness', 'claude')
         result = self.onboard(*args)
         self.assertEqual(result['tab'], '👨‍🍳 Chef @ LetThemCook')
@@ -255,6 +291,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(self.onboard(*args)['status'], 'bound')
         self.onboard(*args)
         message, = json.loads(self.core.read_text())[chef]['messages']
+        self.assertIn('You are the Boss.', message)
         self.assertIn('onboarding-root.md', message)
         self.assertEqual(message.count((self.install / 'prompts/user-rules.md').read_text().strip()), 1)
         self.assertEqual(self.call('ltc-db', 'project', 'show', 'LetThemCook')['chef_harness'], 'codex')

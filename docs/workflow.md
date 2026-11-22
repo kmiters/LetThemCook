@@ -8,7 +8,7 @@ Tell the Chef what you want, any boundaries, and how you want to check the resul
 
 You can say “Add a keyboard shortcut for search. Keep the existing button and show me how to try both.” If you want changes after review, tell the Chef what to revise so it can follow up on the same ticket.
 
-The Chef waits for saved Cook reports and relays reviewed results, decisions and consequential blockers. As Boss, you can wait for those updates and ask the Chef directly when you need a progress check. [Cook watcher](operations.md#cook-watcher)
+The Chef waits for saved Cook reports and relays reviewed results, decisions and consequential blockers. For work on LetThemCook itself, the Boss handles the same supervision. You can ask the agent in the project's tab for a progress check. [Cook watcher](operations.md#cook-watcher)
 
 ## Open the task board
 

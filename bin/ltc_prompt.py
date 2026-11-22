@@ -16,8 +16,10 @@ def with_user_rules(instructions):
     return instructions.rstrip() + '\n\n' + rules
 
 
-def chef_instructions(*, short=False):
+def chef_instructions(*, short=False, role='Chef'):
     base = short_instructions('chef') if short else (PROMPTS / 'chef.md').read_text(encoding='utf-8')
+    if role == 'Boss':
+        base = (PROMPTS / 'boss.md').read_text(encoding='utf-8').rstrip() + '\n\n' + base
     return with_user_rules(base)
 
 

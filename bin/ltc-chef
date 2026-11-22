@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start one project Chef in each registered, open Herdr Space."""
+"""Start the Boss for LetThemCook and Chefs for other registered Herdr Spaces."""
 import argparse
 import fcntl
 from hashlib import sha256
@@ -18,9 +18,10 @@ from ltc_login import BOOT_ID, remember_attempt, resume_at_login, space_folder_w
 from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 from ltc_harness import toml_value
 from ltc_prompt import chef_instructions
+from ltc_supervisor import INSTALLATION, supervisor_role, supervisor_tab, supervisor_tab_names
 from ltc_usage_provenance import codex_options, enabled as usage_provenance_enabled, hook_groups
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = INSTALLATION
 
 
 def run(argv):
@@ -78,35 +79,40 @@ def claude_session_settings(project, db, root, use_native_display, extra=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    boss_only = parser.prog == 'ltc-boss'
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
     parser.add_argument('--watch', action='store_true', help='Keep synchronizing open Spaces')
     parser.add_argument('--login-recovery', metavar='BOOT_ID', help=argparse.SUPPRESS)
-    parser.add_argument('--onboarding', action='store_true', help='Deliver the pending setup handoff to one Chef')
+    parser.add_argument('--onboarding', action='store_true', help='Deliver the pending setup handoff to one agent')
     parser.add_argument('--resume-session', metavar='UUID', type=str.lower,
-                        help='Reopen this project’s native conversation through current Chef restrictions')
+                        help='Reopen the native conversation with current supervision restrictions')
     parser.add_argument('--prompt-variant', choices=('baseline', 'short-v1'),
-                        help='Select and fingerprint the prompt for one new Chef')
+                        help='Select and fingerprint the prompt for one new agent')
     parser.add_argument('--use-codex-display-settings', action='store_true',
-                        help='Use your Codex transcript and folding settings for new Chefs')
+                        help='Use your Codex transcript and folding settings')
     parser.add_argument('--use-claude-display-settings', action='store_true',
-                        help='Use your Claude Code transcript and renderer settings for new Chefs')
+                        help='Use your Claude Code transcript and renderer settings')
     parser.add_argument('--interval', type=int, default=15, help='Watch interval in seconds (default: 15)')
-    parser.add_argument('project', nargs='?', help='Only synchronize this project')
+    if boss_only:
+        parser.set_defaults(project=None)
+    else:
+        parser.add_argument('project', nargs='?', help='Only synchronize this project')
     args = parser.parse_args()
+    single_project = boss_only or args.project
     if args.login_recovery and (not BOOT_ID.fullmatch(args.login_recovery) or args.watch
                                 or args.onboarding or args.resume_session or os.environ.get('HC_SOCKET')):
         parser.error('Invalid login recovery invocation')
-    if args.onboarding and (not args.project or args.watch):
+    if args.onboarding and (not single_project or args.watch):
         parser.error('--onboarding requires a single project and a one-shot launch')
-    if args.resume_session and (not SESSION_ID.fullmatch(args.resume_session) or not args.project
+    if args.resume_session and (not SESSION_ID.fullmatch(args.resume_session) or not single_project
                                 or args.watch or args.onboarding):
         parser.error('--resume-session requires a UUID and a single project without --watch or --onboarding')
-    if args.prompt_variant and (not args.project or args.watch or args.onboarding):
+    if args.prompt_variant and (not single_project or args.watch or args.onboarding):
         parser.error('--prompt-variant requires one project without --watch or --onboarding')
     if args.interval < 1:
         parser.error('--interval must be positive')
     if args.watch:
-        command = [sys.executable, str(Path(__file__).resolve()), '--db', args.db]
+        command = [sys.executable, str(Path(__file__).absolute()), '--db', args.db]
         if args.use_codex_display_settings:
             command.append('--use-codex-display-settings')
         if args.use_claude_display_settings:
@@ -121,6 +127,10 @@ def main():
             return 0
     registry = [str(ROOT / 'bin' / 'ltc-db'), '--db', args.db, 'project']
     projects = [json.loads(run(registry + ['show', '--', args.project]))] if args.project else json.loads(run(registry + ['list']))
+    if boss_only:
+        projects = [p for p in projects if supervisor_role(p['path']) == 'Boss']
+        if not projects:
+            raise ValueError('LetThemCook is not registered in this registry. Run ltc-onboard root --harness codex (or claude).')
     # Serialize the tab lookup and creation across one-shot and watch invocations.
     lock_path = Path(args.db).expanduser().resolve()
     lock = lock_path.with_name(lock_path.name + '.chef.lock').open('a')
@@ -145,12 +155,9 @@ def main():
                 warning = space_folder_warning(space, path)
                 if warning:
                     report['warnings'] = [warning]
-            installation = path.resolve() == ROOT
-            labels = {project['name']}
-            if installation:
-                labels.add('Let Them Cook')
-            names = {prefix + label for prefix in ('👨‍🍳 Chef @ ', 'Chef @ ') for label in labels}
-            name = '👨‍🍳 Chef @ ' + ('Let Them Cook' if installation and args.onboarding else project['name'])
+            role = supervisor_role(path)
+            name = supervisor_tab(role, project['name'])
+            names = supervisor_tab_names(role, project['name'])
             matching = [t for t in space.get('tabs', []) if t.get('name') in names]
             db = Path(args.db).expanduser().resolve()
             if matching:
@@ -159,21 +166,27 @@ def main():
                 verified = len(matching) == 1 and tab_verified(db, project, matching[0])
                 report.update(status='already_present' if verified else 'migration_required',
                               tabs=[t['id'] for t in matching])
+                resume_command = ('ltc-boss --resume-session UUID' if role == 'Boss'
+                                  else 'ltc-chef --resume-session UUID -- PROJECT')
                 if not verified or args.resume_session:
                     report['action'] = ('Inspect the existing tab and record its native session UUID. '
-                                        'After closing it yourself, use ltc-chef --resume-session UUID -- PROJECT.')
+                                        f'After closing it yourself, use {resume_command}.')
+                elif matching[0]['name'] != name and role == 'Boss':
+                    report['action'] = (f'This Boss is running under its previous tab name. '
+                                        f'To switch to {name}, record its native session UUID, close the tab '
+                                        f'and use {resume_command}.')
                 if args.resume_session:
                     failed = True
             else:
                 resume_session = (resume_at_login(db, project, space, args.login_recovery)
                                   if args.login_recovery else args.resume_session)
-                prompt = chef_instructions(short=args.prompt_variant == 'short-v1')
+                prompt = chef_instructions(short=args.prompt_variant == 'short-v1', role=role)
                 if args.prompt_variant:
                     instructions_sha256 = sha256(prompt.encode('utf-8')).hexdigest()
                 prompt += ('\n\n# Assigned project\nProject name: ' + project['name'] + '\nCheckout: ' + str(path)
                            + '\nHerdr Space ID: ' + space_id + '\nRegistry: ' + str(Path(args.db).expanduser().resolve())
                            + '\nLetThemCook directory: ' + str(ROOT)
-                           + '\nYou are the Chef for this project only. Read the project instructions and await the user.')
+                           + f'\nYou are the {role} for this project only. Read the project instructions and await the user.')
                 if project.get('members'):
                     prompt += ('\n\n# Assigned workspace\nWorkspace root: ' + str(path)
                                + '\nProject description: ' + project['description']
@@ -182,7 +195,7 @@ def main():
                                + '\nRegistered member checkouts:\n'
                                + '\n'.join(f"- {m['name']}: {m['path']}" for m in project['members']))
                 if args.onboarding:
-                    if installation:
+                    if role == 'Boss':
                         prompt += '\n\n' + (ROOT / 'prompts' / 'onboarding-root.md').read_text()
                     else:
                         prompt += ('\n\nAfter binding and reading status, collect the setup handoff with '
@@ -236,14 +249,14 @@ def main():
                         argv += ['resume', resume_session]
                     argv += ['--', prompt]
                 else:
-                    raise ValueError('Unknown project Chef harness')
+                    raise ValueError(f'Unknown {role} harness')
                 output = run(['herdr-app', 'do', 'tab.new', '--name', name, '--space', space_id,
                               '--folder', str(path), '--argv', json.dumps(argv), '--focus', 'false'])
                 if args.prompt_variant:
                     report.update(prompt_variant=args.prompt_variant, instructions_sha256=instructions_sha256,
                                   argv_prompt_bytes=len(prompt.encode('utf-8')))
                 report.update(harness=harness, policy='awaiting_native_preflight',
-                              readiness='Check terminal preflight, then native sign-in, trust and Chef registration.')
+                              readiness=f'Check terminal preflight, then native sign-in, trust and {role} registration.')
                 report.update(status='started', result=json.loads(output))
         except (ValueError, OSError, subprocess.CalledProcessError, json.JSONDecodeError, sqlite3.Error) as error:
             report.update(status='error', error=str(error), detail=getattr(error, 'stderr', None))
@@ -257,5 +270,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError, sqlite3.Error) as error:
-        print(f'ltc-chef: {error}', file=sys.stderr)
+        print(f'{Path(sys.argv[0]).name}: {error}', file=sys.stderr)
         sys.exit(1)

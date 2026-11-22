@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sys
 
+from ltc_supervisor import project_supervisor_role, supervisor_label
+
 ROOT = Path(__file__).resolve().parents[1]
 PANEL = ROOT / 'board' / 'panel'
 # Exact routes also constrain which files a manifest may read.
@@ -58,6 +60,11 @@ def excerpt(value, limit):
     return value[:limit] + ('…' if len(value) > limit else '')
 
 
+def supervisor_fields(project):
+    role = project_supervisor_role(project)
+    return {'supervisor': role, 'supervisorLabel': supervisor_label(role, project['name'])}
+
+
 def board(project, projects, tasks, lanes, members):
     cards = {status: [] for status in lanes}
     for task in tasks:
@@ -69,7 +76,7 @@ def board(project, projects, tasks, lanes, members):
     return dict(view='board', title=project['name'], project=project_ref(project),
                 description=project['description'], total=len(tasks), lanes=cards,
                 space=project['space'] if 'space' in project.keys() else None,
-                projects=[project_ref(p) for p in projects])
+                projects=[project_ref(p) for p in projects], **supervisor_fields(project))
 
 
 def detail(task, project, projects, fields, reports, formatter, valid_url, members):
@@ -81,7 +88,8 @@ def detail(task, project, projects, fields, reports, formatter, valid_url, membe
                           for label, value in fields if value and value.strip()],
                 reports=[dict(run=str(r['run_id']), created=r['created_at'], outcome=formatter(r['outcome']),
                               validation=formatter(r['validation']),
-                              url=r['review_url'] if valid_url(r['review_url']) else None) for r in reports])
+                              url=r['review_url'] if valid_url(r['review_url']) else None) for r in reports],
+                **supervisor_fields(project))
 
 
 def document(model):

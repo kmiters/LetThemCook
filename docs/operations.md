@@ -110,7 +110,7 @@ The result identifies the task, implementation run, report, base, tree and revie
 
 ## Cook watcher
 
-The same supervision rule applies to every project Chef, including the Boss acting as LetThemCook's Chef. The bound Chef owns the project wait and relays reviewed results, decisions and consequential blockers. For work in another project, rely on that project's Chef for those updates. A project wait is scoped to its bound Chef and Space.
+The same supervision rule applies to the LetThemCook Boss and every project Chef. The bound supervisor owns the project wait and relays reviewed results, decisions and consequential blockers. For work in another project, rely on that project's Chef for those updates. A project wait is scoped to its bound Chef and Space.
 
 At startup call `bind` (`bin/ltc-watch start my-app`) in the project Space, then `status` (`bin/ltc-status my-app`). Use the assigned registry via `LTC_DB` without an `HC_SOCKET` override. One watcher holds the project and registry lock, verifies Cook terminals in their recorded sessions, and records observations in SQLite. Short transitions between scans can be missed. Reports are saved independently.
 

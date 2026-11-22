@@ -23,7 +23,8 @@ class ChefHookTest(unittest.TestCase):
         self.install = Path(self.tmp.name) / 'install'
         install_bin = self.install / 'bin'
         install_bin.mkdir(parents=True)
-        for name in ('ltc_chef_hooks.py', 'ltc_registry.py', 'ltc_update.py', 'ltc_login.py', 'ltc_chef_policy.py'):
+        for name in ('ltc_chef_hooks.py', 'ltc_registry.py', 'ltc_update.py', 'ltc_login.py',
+                     'ltc_chef_policy.py', 'ltc_supervisor.py'):
             shutil.copy2(ROOT / 'bin' / name, install_bin)
         self.hook = install_bin / 'ltc_chef_hooks.py'
         self.root = Path(self.tmp.name) / 'project-🍳'
