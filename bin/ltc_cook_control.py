@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ERRORS = (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError)
 
 
+class HerdrCoreLockAccessDenied(ValueError):
+    """Herdr reported a permission error opening its core lock."""
+
+
 def open_registry(path, *, write=True):
     db = Path(path).expanduser().resolve()
     if not db.is_file():
@@ -55,7 +59,9 @@ def checked_terminal(run, token, *, verify_absent=False, with_terminal=False):
     if status['state'] == 'absent':
         return (status, terminal) if with_terminal else status
     if not terminal:
-        raise ValueError(f"Run {run['id']} terminal could not be verified ({status['reason']})")
+        error = (HerdrCoreLockAccessDenied if status['reason'] == 'herdr_core_lock_access_denied'
+                 else ValueError)
+        raise error(f"Run {run['id']} terminal could not be verified ({status['reason']})")
     if (terminal.get('labels') or {}).get('ltc.claude.session') != run.get('claude_session_id'):
         raise ValueError(f"Run {run['id']} terminal conversation identity changed")
     return (status, terminal) if with_terminal else status

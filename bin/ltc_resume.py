@@ -58,6 +58,12 @@ def verify_handoff(conn, run, member, launch, successor_id=None):
     if launch and not matches(previous, run, launch, run['token']):
         raise ValueError('Previous terminal launch generation does not match the run')
     if previous.get('state') != 'finished':
+        status = previous.get('status')
+        if previous.get('state') == 'live' and isinstance(status, dict) and status.get('state') == 'done':
+            raise ValueError('Previous terminal is still live (agent done). '
+                             'Queue the follow-up for the same Cook with mail_send. '
+                             'See "Resume a Cook" for manual recovery when Herdr cannot wake it. '
+                             'Resume requires the previous terminal to exit and report finished.')
         raise ValueError('Previous terminal is not confirmed finished')
     project = Path(member['path'] if member else run['project_path']).resolve(strict=True)
     worktree = Path(run['worktree']).resolve(strict=True)

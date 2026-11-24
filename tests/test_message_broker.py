@@ -98,7 +98,8 @@ class BrokerTest(Mailboxes):
         token = 'fixture registry'
         self.broker.bind_registry(token)
         self.broker.send(self.chef, 'cook:10', 'retry', 'information', 'Private fixture body')
-        endpoint = ('fixture', {'address': 't1', 'status': {'state': 'idle'}}, COOK_NOTICE)
+        status = {'state': 'done'}
+        endpoint = ('fixture', {'address': 't1', 'status': status}, COOK_NOTICE)
 
         calls = []
 
@@ -108,6 +109,10 @@ class BrokerTest(Mailboxes):
                 raise subprocess.TimeoutExpired(args, kwargs['timeout'])
 
         with patch('ltc_mail_wake.target', return_value=endpoint):
+            deliver(None, self.broker, 2, token, send, clock=lambda: 99)
+            self.assertEqual(calls, [])
+            self.assertTrue(self.broker.pending(self.cook))
+            status['state'] = 'idle'
             deliver(None, self.broker, 2, token, send, clock=lambda: 100)
             restarted = Broker(self.path)
             deliver(None, restarted, 2, token, send, clock=lambda: 101)

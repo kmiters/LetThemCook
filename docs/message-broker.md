@@ -36,7 +36,7 @@ Herdr Core 0.1.21 odróżnia `done` od `idle`. Aktualny warunek `hc send --if id
 
 Chef używa `mail_send` do follow-upów na `cook:RUN_ID`. Istniejące raporty, ACK startu i kontrola terminali zachowują dotychczasowe ścieżki. Watcher musi działać z aktualnym kodem, aby wybudzać terminal. Przy aktualizacji pozwól oczekującym startom zachować oryginalny brief do zakończenia, ponieważ nowe instrukcje poczty zmieniają fingerprint polecenia startu.
 
-Jeśli sandbox powłoki Cooka blokuje dostęp do Herdr lub bazy obok rejestru, ponów konkretne wywołanie `ltc-mailbox` przez istniejący mechanizm zatwierdzania harnessu, tak jak przy ACK i raportach. Każda próba ponownie sprawdza przypisanie sesji.
+Gdy Herdr zwróci potwierdzoną odmowę dostępu do blokady, `ltc-mailbox` podaje kod `herdr_core_lock_access_denied` i wskazuje ścieżkę ponowienia. Ponów to samo wywołanie z przypisanego terminala i worktree przez istniejący mechanizm zatwierdzania harnessu, tak jak przy ACK i raportach. `endpoint_unavailable` ma szersze znaczenie. Sprawdź przypisanie terminala, katalog roboczy i dostęp do rejestru oraz bazy poczty. Każda próba ponownie sprawdza przypisanie sesji.
 
 ## Zgoda na zlecenie zmian w innym projekcie
 

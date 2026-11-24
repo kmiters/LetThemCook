@@ -8,6 +8,7 @@ import sys
 
 from ltc_mail_client import BrokerError, cook_mailbox, wait
 from ltc_message_broker import MAX_BODY_BYTES
+from ltc_status import HERDR_ACCESS_RECOVERY
 
 
 def main():
@@ -41,6 +42,8 @@ def main():
             result = mailbox(args)
     except BrokerError as error:
         print(json.dumps({'error': str(error)}))
+        if str(error) == 'herdr_core_lock_access_denied':
+            print(f'ltc-mailbox: {HERDR_ACCESS_RECOVERY}', file=sys.stderr)
         return 1
     except (OSError, sqlite3.Error, UnicodeError):
         print(json.dumps({'error': 'endpoint_unavailable'}))

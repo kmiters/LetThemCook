@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 
-from ltc_cook_control import checked_terminal, get_run, is_closed, open_registry
+from ltc_cook_control import HerdrCoreLockAccessDenied, checked_terminal, get_run, is_closed, open_registry
 from ltc_endpoint import verify_callback
 from ltc_message_broker import BrokerError, dispatch
 from ltc_workspace import member_for_run
@@ -56,6 +56,8 @@ def verified(read):
         return read()
     except BrokerError:
         raise
+    except HerdrCoreLockAccessDenied:
+        raise BrokerError('herdr_core_lock_access_denied') from None
     except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError):
         raise BrokerError('endpoint_unavailable') from None
 
