@@ -54,6 +54,10 @@ class LaunchRecoveryTest(unittest.TestCase):
         (self.root / 'codex').symlink_to('/usr/bin/false')
         self.script('git', """import os, signal, sqlite3, subprocess, sys
 argv = [os.environ['REAL_GIT'], *sys.argv[1:]]
+if sys.argv[-4:-2] == ['worktree', 'list'] and os.environ.get('GIT_FAULT') == 'rebind-at-launch':
+    with sqlite3.connect(os.environ['LTC_DB']) as conn:
+        if conn.execute('SELECT 1 FROM cook_launches WHERE generation=2 AND terminal_intent_at IS NULL').fetchone():
+            conn.execute("UPDATE watch_targets SET chef='chef-new'")
 if sys.argv[-4:-2] == ['worktree', 'list'] and os.environ.get('GIT_FAULT') == 'resume-crash':
     with sqlite3.connect(os.environ['LTC_DB']) as conn:
         if conn.execute('SELECT 1 FROM cook_launches WHERE generation=2 AND terminal_intent_at IS NULL').fetchone():
@@ -415,6 +419,23 @@ else:
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(json.loads(retry.stdout)['run_id'], 2)
         self.assertEqual(len(list(self.root.glob('*.called'))), 2)
+
+    def test_resume_rejects_chef_rebinding_at_terminal_request(self):
+        self.prepare_space_migration()
+        result = self.command('ltc-resume', '1', env=self.env | {'GIT_FAULT': 'rebind-at-launch'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr)['error'], 'chef_binding_changed')
+        self.assertEqual(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE generation=2'), [(None,)])
+        self.assertFalse((self.root / '2.called').exists())
+
+    def test_resume_retry_rejects_chef_rebinding_at_terminal_request(self):
+        self.prepare_space_migration()
+        self.command('ltc-resume', '1', env=self.env | {'GIT_FAULT': 'resume-crash'})
+        result = self.command('ltc-resume', '1', env=self.env | {'GIT_FAULT': 'rebind-at-launch'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr)['error'], 'chef_binding_changed')
+        self.assertEqual(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE generation=2'), [(None,)])
+        self.assertFalse((self.root / '2.called').exists())
 
     def test_space_migration_refuses_unfinished_review_or_feedback(self):
         self.prepare_space_migration()

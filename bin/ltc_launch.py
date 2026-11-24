@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 
+from ltc_endpoint import chef_binding
 from ltc_pilot_evidence import record_acknowledgment
 from ltc_status import terminal_env
 from ltc_usage_provenance import cook_command, enabled as usage_provenance_enabled
@@ -204,16 +205,23 @@ def busy(conn, task):
 
 
 class Launch:
-    def __init__(self, conn, fd, run, saved, project, token, chef, measured):
+    def __init__(self, conn, fd, run, saved, project, token, chef, measured, *, binding=None):
         self.conn, self.fd, self.run, self.saved = conn, fd, run, saved
         self.project, self.token, self.chef, self.measured = project, token, chef, measured
         self.target = Path(run['worktree'])
         self.id = run['id']
+        self.binding = binding
 
     def save(self, **fields):
         latest, self.saved = checked_write(self.conn, self.run, self.saved)
         if any(key in fields for key in ('git_intent_at', 'terminal_intent_at')):
             self.verify_effect_scope(latest)
+        if fields.get('terminal_intent_at') is not None and self.binding is not None:
+            try:
+                if chef_binding(self.conn, latest['project_id']) != self.binding:
+                    raise Conflict('chef_binding_changed')
+            except ValueError as error:
+                raise Conflict('chef_binding_changed') from error
         update(self.conn, self.id, **fields)
         self.conn.commit()
         self.saved.update(fields)
