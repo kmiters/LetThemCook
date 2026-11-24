@@ -13,7 +13,7 @@ def setup(conn):
         chef TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
 
 
-def record(conn, previous, successor, old_launch, new_launch, chef, note):
+def record(conn, previous, successor, old_launch, new_launch, chef):
     conn.execute('''INSERT INTO cook_space_migrations
         (successor, predecessor, old_space, new_space, project_id, task_id, member_id,
          worktree, base, session, predecessor_delivery, successor_delivery,
@@ -22,7 +22,8 @@ def record(conn, previous, successor, old_launch, new_launch, chef, note):
         (successor['id'], previous['id'], previous['space'], successor['space'],
          previous['project_id'], previous['task_id'], previous['member_id'], previous['worktree'],
          previous['base'], previous['hc_session'], old_launch['delivery'], new_launch['delivery'],
-         old_launch['repository'], old_launch['git_admin'], old_launch['git_tree'], chef, note))
+         old_launch['repository'], old_launch['git_admin'], old_launch['git_tree'], chef,
+         'Resume after project Space reassignment'))
 
 
 def valid_edge(conn, previous, successor):

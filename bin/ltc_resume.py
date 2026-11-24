@@ -100,11 +100,8 @@ def main():
     parser.add_argument('--routing-note', help='Concrete justification for the profile change')
     parser.add_argument('--baseline-prompts', action='store_true',
                         help='Leave short-v1 and start a fresh conversation with baseline instructions')
-    parser.add_argument('--migration-note', help='Explicit reason for resuming in the currently registered Space')
     parser.add_argument('run_id', type=int, help='Most recent recorded run for the worktree')
     args = parser.parse_args()
-    if args.migration_note is not None and not (0 < len(args.migration_note.strip()) <= 2048):
-        parser.error('--migration-note must contain 1 to 2048 non-whitespace characters')
     profile_rollback = args.baseline_prompts and args.profile is not None
     if args.profile:
         if not args.fresh or not args.escalation_reason or not (args.routing_note or '').strip():
@@ -145,9 +142,8 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
     migrating = run['space'] != run['current_space']
     if run['task_status'] in ('done', 'cancelled'):
         raise ValueError('Task is finished or cancelled')
-    if not migrating and args.migration_note:
-        raise ValueError('The project Space is unchanged; omit --migration-note')
-    migration_note = (args.migration_note or 'Resume after project Space reassignment').strip()
+    if migrating and args.native:
+        raise ValueError('Space migration requires a fresh conversation')
     if run['hc_session'] != (os.environ.get('HC_SESSION') or 'default'):
         raise ValueError('Chef is not in the recorded Herdr session')
     with conn:
@@ -157,6 +153,10 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         migration.setup(conn)
     try:
         binding = verify_callback(conn, run['project_id'], chef)
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if binding[2] != run['current_space'] or chef_binding(conn, run['project_id']) != binding:
+                raise ValueError('Chef binding or project Space changed during resume')
     except (OSError, ValueError, subprocess.SubprocessError):
         reject(conn, run['task_id'], 'chef_binding_unverified')
         raise
@@ -176,8 +176,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             raise ValueError('Successor scope does not match its predecessor')
         if migrating:
             if (latest['space'] != run['current_space'] or not migration.valid_edge(conn, run, latest)
-                    or conn.execute('SELECT note FROM cook_space_migrations WHERE successor=?',
-                                    (latest['id'],)).fetchone()[0] != migration_note):
+                    or (run.get('claude_session_id') and latest.get('claude_session_id') == run['claude_session_id'])):
                 raise ValueError('Migration receipt or retry does not match the successor')
         elif latest['space'] != run['space']:
             raise ValueError('Successor scope does not match its predecessor')
@@ -221,7 +220,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             raise ValueError('Native recovery requires a recorded Claude conversation UUID. Choose --fresh to start again.')
         if old_session is not None and harness != 'claude':
             raise ValueError('Recorded conversation does not match the harness')
-        native = old_session is not None and not args.fresh and previous_hash is None
+        native = old_session is not None and not args.fresh and previous_hash is None and not migrating
         session_id = None
         if native:
             confirm_transcript(old_session, worktree)
@@ -269,7 +268,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             conn.execute('BEGIN IMMEDIATE')
             if current(conn, run['task_id'])['id'] != run['id']:
                 raise ValueError('A newer run was reserved concurrently; retry the same command')
-            if chef_binding(conn, run['project_id']) != binding:
+            if binding[2] != run['current_space'] or chef_binding(conn, run['project_id']) != binding:
                 raise ValueError('Chef binding or project Space changed during resume')
             if migrating:
                 if lookup(conn, run['id']) != predecessor:
@@ -291,7 +290,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             update(conn, new_id, stage='git_ready', git_ready_at=time.time(), git_admin=admin, git_tree=tree)
             if migrating:
                 migration.record(conn, run, current(conn, run['task_id']), predecessor,
-                                 lookup(conn, new_id), chef, migration_note)
+                                 lookup(conn, new_id), chef)
         latest = current(conn, run['task_id'])
     return execute_resume(conn, fd, args, run, latest, lookup(conn, latest['id']), project, chef, member,
                           harness_cmd, retry=successor is not None, native=native)

@@ -257,7 +257,7 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
         self.pids.add(self.hc('get', chef)['pid'])
         self.fixture('chef2', 'mcp', 'bind', {})
         successor = self.fixture('chef2', 'mcp', 'resume',
-                                 {'run_id': old, 'migration_note': 'Fixture reopened in new Space'})
+                                 {'run_id': old})
         new_terminal = successor['herdr']['address']
         self.addresses['new_cook'] = new_terminal
         self.await_value(lambda: self.hc('get', new_terminal)['state'] == 'finished')
