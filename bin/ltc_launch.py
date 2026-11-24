@@ -366,22 +366,33 @@ class Launch:
                 try:
                     require_review(self.conn, self.migration_predecessor, self.binding)
                 except (OSError, sqlite3.Error, ValueError) as error:
-                    self.conn.rollback()
-                    self.save(stage='git_ready', terminal_intent_at=None)
                     raise Conflict('migration_review_changed') from error
+        except (OSError, sqlite3.Error, ValueError):
+            self.clear_unsubmitted_intent()
+            raise
+        try:
             terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
             if self.binding is not None:
                 self.conn.commit()
         except FileNotFoundError:
-            self.conn.rollback()
-            # exec did not start. A later attempt may safely call Herdr.
-            self.save(stage='git_ready', terminal_intent_at=None)
+            self.clear_unsubmitted_intent()
             raise
         if not isinstance(terminal, dict) or not isinstance(terminal.get('address'), str) or not terminal['address']:
             raise ValueError('missing_terminal_address')
         if 'labels' in terminal and not matches(terminal, self.run, self.saved, self.token):
             raise Conflict('terminal_identity_conflict')
         return terminal
+
+    def clear_unsubmitted_intent(self):
+        self.conn.rollback()
+        _, saved = checked_write(self.conn, self.run, self.saved)
+        if (saved['terminal_intent_at'] != self.saved['terminal_intent_at']
+                or saved['terminal_at'] or saved['ack_at']):
+            self.conn.rollback()
+            raise Conflict('launch_generation_changed')
+        update(self.conn, self.id, stage='git_ready', terminal_intent_at=None)
+        self.conn.commit()
+        self.saved = lookup(self.conn, self.id)
 
     def result(self, terminal=None, *, error=None):
         self.saved = lookup(self.conn, self.id)

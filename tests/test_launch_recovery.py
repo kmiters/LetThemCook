@@ -1,8 +1,9 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, redirect_stdout, redirect_stderr
 from datetime import datetime, timedelta, timezone
 import json
+import io
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,7 @@ from ltc_cook_control import get_run
 from ltc_finalization import managed_identity, terminal_run
 from ltc_space_migration import report_ancestors
 import ltc_resume
+import ltc_launch
 import ltc_finalization
 import ltc_services
 from types import SimpleNamespace
@@ -556,6 +558,64 @@ else:
         self.assertTrue((self.root / 'binding-locked').exists())
         self.assertTrue((self.root / 'mail-locked').exists())
         self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
+
+    def test_pre_request_failures_clear_intent(self):
+        for failure in ('binding', 'scope', 'lock'):
+            with self.subTest(failure=failure):
+                if failure != 'binding':
+                    self.tearDown()
+                    self.doCleanups()
+                    self.setUp()
+                self.prepare_space_migration()
+                save = ltc_launch.Launch.save
+
+                class LockedOnce:
+                    def __init__(self, conn):
+                        self.conn = conn
+                        self.failed = False
+
+                    def execute(self, sql, *args):
+                        if sql == 'BEGIN IMMEDIATE' and not self.failed:
+                            self.failed = True
+                            raise sqlite3.OperationalError('database is locked')
+                        return self.conn.execute(sql, *args)
+
+                    def __getattr__(self, name):
+                        return getattr(self.conn, name)
+
+                def inject(launch, **fields):
+                    save(launch, **fields)
+                    if fields.get('stage') == 'terminal_requested':
+                        if failure == 'lock':
+                            launch.conn = LockedOnce(launch.conn)
+                        else:
+                            with sqlite3.connect(self.db) as conn:
+                                if failure == 'binding':
+                                    conn.execute("UPDATE watch_targets SET chef='other'")
+                                else:
+                                    conn.execute("UPDATE tasks SET status='done' WHERE id=1")
+
+                with patch.dict(os.environ, self.env, clear=True), \
+                        patch.object(sys, 'argv', ['ltc-resume', '1']), \
+                        patch.object(ltc_launch.Launch, 'save', inject), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(ltc_resume.main(), 1)
+                self.assertEqual(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE run_id=2'), [(None,)])
+                self.assertFalse((self.root / '2.called').exists())
+                with sqlite3.connect(self.db) as conn:
+                    conn.execute("UPDATE watch_targets SET chef='chef'")
+                    conn.execute("UPDATE tasks SET status='todo' WHERE id=1")
+                    conn.execute("UPDATE cook_launches SET blocked=0,next_attempt=NULL WHERE run_id=2")
+                retry = self.command('ltc-resume', '1')
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertTrue((self.root / '2.called').exists())
+
+    def test_resume_uncertain_request_keeps_intent(self):
+        self.prepare_space_migration()
+        result = self.command('ltc-resume', '1', env=self.env | {'HC_FAULT': 'lost'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNotNone(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE run_id=2')[0][0])
+        self.assertTrue((self.root / '2.called').exists())
 
     def test_resume_rejects_chef_rebinding_at_terminal_request(self):
         self.prepare_space_migration()
