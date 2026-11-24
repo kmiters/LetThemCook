@@ -220,8 +220,11 @@ else:
     sys.exit(1)
 path = Path('work.txt')
 with path.open('a') as out: out.write('resumed\\n' if '# Resumed task' in prompt else 'original\\n')
+subprocess.run(['git', 'add', 'work.txt'], check=True)
+tree = subprocess.check_output(['git', 'write-tree'], text=True).strip()
 report = str(Path(ack[0]).with_name('ltc-report'))
-subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--validation', 'file preserved'], check=True)
+subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--validation', 'file preserved',
+                '--source-tree', tree], check=True)
 ''')
         codex.chmod(0o755)
         added = self.fixture('chef', 'mcp', 'task_add', {'title': 'Recovery fixture'})
@@ -267,6 +270,25 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
         updates = self.fixture('chef3', 'mcp', 'wait', {'check': True})
         report_runs = {item['run_id'] for item in updates['updates'] if item['ref'].startswith('report:')}
         self.assertTrue({old, successor['run_id'], third['run_id']} <= report_runs)
+        latest = self.fixture('chef3', 'mcp', 'task_show', {'task_id': task})
+        report = next(item for item in latest['reports'] if item['run_id'] == third['run_id'])
+        target = self.command('git', '-C', self.project, 'symbolic-ref', 'HEAD').strip()
+        before = self.command('git', '-C', self.project, 'rev-parse', 'HEAD').strip()
+        authorized = self.fixture('chef3', 'mcp', 'cook_authorize', {
+            'run_id': third['run_id'], 'report_id': report['id'], 'approval': 'Fixture acceptance',
+            'source_tree': report['source_tree'], 'target': target, 'target_before': before})
+        self.assertEqual(authorized['state'], 'authorized')
+        self.command('git', '-C', tree, 'commit', '-qm', 'accepted fixture')
+        commit = self.command('git', '-C', tree, 'rev-parse', 'HEAD').strip()
+        self.command('git', '-C', self.project, 'merge', '--ff-only', commit)
+        self.fixture('chef3', 'mcp', 'task_update', {'task_id': task, 'status': 'done'})
+        finalized = self.fixture('chef3', 'mcp', 'cook_finalize',
+                                 {'run_id': third['run_id'], 'source_commit': commit, 'target_after': commit})
+        self.assertEqual(finalized['state'], 'completed')
+        self.assertEqual((self.project / 'work.txt').read_text(), 'base\noriginal\nresumed\nresumed\n')
+        self.assertFalse(tree.exists())
+        for name in ('old_cook', 'new_cook', 'third_cook'):
+            self.addresses.pop(name)
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute('SELECT old_space,new_space FROM cook_space_migrations ORDER BY successor').fetchall(),
                              [('test-space', 'new-space'), ('new-space', 'third-space')])
