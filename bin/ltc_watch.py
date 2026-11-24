@@ -206,6 +206,7 @@ def watch(conn, db, project_id, token, args):
     storage = storage_path(db)
     next_observation = time.monotonic()
     broker = None
+    wake_outcomes = {}
     with mail_signal(storage) as wake:
         while True:
             if time.monotonic() >= next_observation:
@@ -220,7 +221,11 @@ def watch(conn, db, project_id, token, args):
                 if broker is None and storage.is_dir():
                     broker = broker_for(db)
                 if broker is not None:
-                    deliver(conn, broker, project_id, token, call_hc)
+                    outcomes = deliver(conn, broker, project_id, token, call_hc)
+                    for address, reason in outcomes.items():
+                        if wake_outcomes.get(address) != reason:
+                            print(f'ltc-watch: mail wake {address} {reason}', file=sys.stderr, flush=True)
+                    wake_outcomes = outcomes
             except (OSError, ValueError, sqlite3.Error):
                 broker = None
                 print('ltc-watch: mail wake unavailable', file=sys.stderr, flush=True)

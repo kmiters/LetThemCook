@@ -1,14 +1,19 @@
 """Deliver content-free mailbox notices from the bound project watcher."""
+import json
 from pathlib import Path
+import shlex
 import subprocess
 import time
 
 from ltc_endpoint import chef_binding, verify_live_binding
+from ltc_mail_done import COOK_NOTICE, HARNESS_APPS, notify_cook
 from ltc_message_binding import INSTALLATION, cook_endpoint
+from ltc_watch_core import CoreError
 
 
-COOK_NOTICE = 'LetThemCook: masz pocztę. Odbierz i potwierdź wszystkie dostępne wiadomości przez ltc-mailbox z przypisanym rejestrem.'
-CHEF_NOTICE = 'LetThemCook: masz pocztę. Odbierz i potwierdź wszystkie dostępne wiadomości przez mail_receive i mail_acknowledge.'
+CHEF_NOTICE = ': ' + shlex.quote(
+    'LetThemCook: masz pocztę. Odbierz i potwierdź wszystkie dostępne wiadomości przez mail_receive i mail_acknowledge.'
+)
 
 
 def target(conn, project_id, token, address):
@@ -41,22 +46,62 @@ def target(conn, project_id, token, address):
     return binding[1], terminal, CHEF_NOTICE
 
 
-def deliver(conn, broker, project_id, token, call_hc, *, clock=time.time):
-    for batch in broker.wake_batches(project_id, token, int(clock())):
+def wake_failure(error):
+    """Distinguish a documented pre-input refusal from an uncertain outcome."""
+    if isinstance(error, CoreError) and error.kind == 'status_mismatch':
+        return 'guard_refused'
+    if isinstance(error, subprocess.CalledProcessError):
         try:
-            recipient = target(conn, project_id, token, batch['address'])
+            if json.loads(error.stderr or '').get('error', {}).get('kind') == 'status_mismatch':
+                return 'guard_refused'
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            pass
+    return 'send_uncertain'
+
+
+def attempt_notice(conn, address, recipient, call_hc, claim):
+    session, terminal, prompt = recipient
+    status = terminal.get('status')
+    state = status.get('state') if isinstance(status, dict) else None
+    app = status.get('app') if isinstance(status, dict) else None
+    if address.startswith('cook:') and (state == 'done' or (state == 'idle' and app in HARNESS_APPS.values())):
+        return notify_cook(conn, address, session, terminal, claim)
+    if state == 'done':
+        return 'done_guard_unavailable'
+    if state == 'working':
+        return None
+    if state != 'idle':
+        return 'not_idle_or_unverified'
+    if claim():
+        try:
+            call_hc(session, 'send', '--if', 'idle', terminal['address'], prompt, timeout=10)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return wake_failure(error)
+    return None
+
+
+def deliver(conn, broker, project_id, token, call_hc, *, clock=time.time):
+    outcomes = {}
+    for batch in broker.wake_batches(project_id, token, int(clock())):
+        address = batch['address']
+        try:
+            recipient = target(conn, project_id, token, address)
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-            continue
+            recipient = None
         if recipient is None:
+            outcomes[address] = 'endpoint_unverified'
             continue
-        session, terminal, prompt = recipient
-        status = terminal.get('status')
-        if not isinstance(status, dict) or status.get('state') != 'idle':
-            continue
-        if broker.claim_wake(project_id, token, batch, int(clock())):
-            try:
-                # Herdr rechecks idle under its input gate after the draft wait.
-                call_hc(session, 'send', '--if', 'idle', terminal['address'], prompt, timeout=10)
-            except (OSError, subprocess.SubprocessError):
-                # A timeout can follow delivery. Keep the persisted backoff and retry unread mail.
-                continue
+        reservation = None
+
+        def claim():
+            nonlocal reservation
+            reservation = broker.claim_wake(project_id, token, batch, int(clock()))
+            return bool(reservation)
+
+        reason = attempt_notice(conn, address, recipient, call_hc, claim)
+        if reason:
+            outcomes[address] = reason
+        # The #124 broker returns a reservation tuple for compare-and-set backoff.
+        if reason == 'guard_refused' and isinstance(reservation, tuple):
+            broker.retry_refused_wake(reservation, int(clock()))
+    return outcomes

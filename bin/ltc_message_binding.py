@@ -143,7 +143,7 @@ def bind_cook(broker, registry, run_id, *, expected_generation=None):
     return bind_mailbox(broker, registry, lambda: verified(read), expected_generation)
 
 
-def cook_endpoint(conn, run_id, *, context=None):
+def cook_endpoint(conn, run_id, *, context=None, get_terminal=None):
     """Verify a live Cook in the assigned registry, independently of the caller."""
     run = get_run(conn, run_id)
     if context is not None and context != (run['terminal'], run['hc_session']):
@@ -156,7 +156,7 @@ def cook_endpoint(conn, run_id, *, context=None):
             or run['launch_state'] != 'started' or is_closed(conn, run_id)):
         raise ValueError('Cook binding changed')
     member_for_run(conn, run)
-    status, terminal = checked_terminal(run, run['token'], with_terminal=True)
+    status, terminal = checked_terminal(run, run['token'], with_terminal=True, get_terminal=get_terminal)
     if status['state'] != 'live':
         raise ValueError('Cook terminal is unavailable')
     return run, terminal

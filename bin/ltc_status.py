@@ -69,7 +69,7 @@ def launch_evidence(conn, run_id):
     return dict(zip((column[0] for column in with_fields.description), row)) if row else None
 
 
-def inspect_terminal(run, token, *, verify_absent=False):
+def inspect_terminal(run, token, *, verify_absent=False, get_terminal=None):
     """Return status and terminal metadata only when the terminal identity matches."""
     if run.get('_member_mismatch'):
         return {'state': 'unknown', 'reason': 'task_member_mismatch'}, None
@@ -81,9 +81,16 @@ def inspect_terminal(run, token, *, verify_absent=False):
     if not token:
         return {'state': 'unknown', 'reason': 'no_registry_identity'}, None
     try:
-        output = subprocess.run(['hc', 'get', run['terminal']], text=True, capture_output=True,
-                                env=terminal_env(run), check=True, timeout=5)
-        terminal = json.loads(output.stdout)
+        if get_terminal is None:
+            output = subprocess.run(['hc', 'get', run['terminal']], text=True, capture_output=True,
+                                    env=terminal_env(run), check=True, timeout=5)
+            terminal = json.loads(output.stdout)
+        else:
+            terminal = get_terminal(run['hc_session'], run['terminal'])
+            if terminal is None:
+                if verify_absent:
+                    return {'state': 'absent'}, None
+                return {'state': 'unknown', 'reason': 'herdr_unavailable_or_terminal_missing'}, None
         labels = terminal.get('labels') or {}
         expected = {'ltc.registry': token, 'ltc.run': str(run['id']),
                     'ltc.task': str(run['task_id']), 'ltc.project': str(run['project_id']),

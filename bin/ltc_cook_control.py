@@ -54,8 +54,8 @@ def get_run(conn, run_id):
     return run
 
 
-def checked_terminal(run, token, *, verify_absent=False, with_terminal=False):
-    status, terminal = inspect_terminal(run, token, verify_absent=verify_absent)
+def checked_terminal(run, token, *, verify_absent=False, with_terminal=False, get_terminal=None):
+    status, terminal = inspect_terminal(run, token, verify_absent=verify_absent, get_terminal=get_terminal)
     if status['state'] == 'absent':
         return (status, terminal) if with_terminal else status
     if not terminal:
