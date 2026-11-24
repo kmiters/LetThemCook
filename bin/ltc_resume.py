@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 from ltc_claude_session import confirm_transcript
-from ltc_endpoint import verify_callback
+from ltc_endpoint import chef_binding, verify_callback
 from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run,
                         matches, reject, reserve, routed, setup, task_lock, update)
 from ltc_harness import CookRoute, resolve_route
@@ -19,6 +19,7 @@ from ltc_prompt import cook_instructions, previous_short_brief, record_short_bri
 from ltc_routing import ESCALATION_REASONS, RoutingDecision
 from ltc_worktree import directory_identity, git_dir, project_identity, verify_resume_origin
 from ltc_workspace import member_for_run, member_label_matches, member_prompt
+import ltc_space_migration as migration
 from ltc_registry import cook_reporting_context, ensure_runs, format_task, get_brief, start_run, terminal_name
 import sqlite3
 import subprocess
@@ -28,10 +29,10 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def verify_handoff(conn, run, member, launch, successor_id=None):
+def verify_handoff(conn, run, member, launch, successor_id=None, *, migrate_space=False):
     if run['task_status'] in ('done', 'cancelled'):
         raise ValueError('A finished or cancelled task cannot be resumed')
-    if run['space'] != run['current_space']:
+    if run['space'] != run['current_space'] and not migrate_space:
         raise ValueError('Project Space changed; inspect before resuming')
     if (os.environ.get('HC_SESSION') or 'default') != run['hc_session']:
         raise ValueError('Chef is not in the recorded Herdr session')
@@ -57,6 +58,8 @@ def verify_handoff(conn, run, member, launch, successor_id=None):
         raise ValueError('Previous terminal conversation identity does not match the run')
     if launch and not matches(previous, run, launch, run['token']):
         raise ValueError('Previous terminal launch generation does not match the run')
+    if migrate_space and previous.get('cwd') != run['worktree']:
+        raise ValueError('Previous terminal worktree is unverified for Space migration')
     if previous.get('state') != 'finished':
         status = previous.get('status')
         if previous.get('state') == 'live' and isinstance(status, dict) and status.get('state') == 'done':
@@ -97,8 +100,11 @@ def main():
     parser.add_argument('--routing-note', help='Concrete justification for the profile change')
     parser.add_argument('--baseline-prompts', action='store_true',
                         help='Leave short-v1 and start a fresh conversation with baseline instructions')
+    parser.add_argument('--migration-note', help='Explicit reason for resuming in the currently registered Space')
     parser.add_argument('run_id', type=int, help='Most recent recorded run for the worktree')
     args = parser.parse_args()
+    if args.migration_note is not None and not (0 < len(args.migration_note.strip()) <= 2048):
+        parser.error('--migration-note must contain 1 to 2048 non-whitespace characters')
     profile_rollback = args.baseline_prompts and args.profile is not None
     if args.profile:
         if not args.fresh or not args.escalation_reason or not (args.routing_note or '').strip():
@@ -136,16 +142,21 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
     role = run.get('role', 'generic')
     member = member_for_run(conn, run)
     project = Path(member['path'] if member else run['project_path']).resolve(strict=True)
-    if run['task_status'] in ('done', 'cancelled') or run['space'] != run['current_space']:
-        raise ValueError('Task is finished or its Space changed')
+    migrating = run['space'] != run['current_space']
+    if run['task_status'] in ('done', 'cancelled'):
+        raise ValueError('Task is finished or cancelled')
+    if not migrating and args.migration_note:
+        raise ValueError('The project Space is unchanged; omit --migration-note')
+    migration_note = (args.migration_note or 'Resume after project Space reassignment').strip()
     if run['hc_session'] != (os.environ.get('HC_SESSION') or 'default'):
         raise ValueError('Chef is not in the recorded Herdr session')
     with conn:
         conn.execute('BEGIN IMMEDIATE')
         ensure_runs(conn)
         setup(conn)
+        migration.setup(conn)
     try:
-        verify_callback(conn, run['project_id'], chef)
+        binding = verify_callback(conn, run['project_id'], chef)
     except (OSError, ValueError, subprocess.SubprocessError):
         reject(conn, run['task_id'], 'chef_binding_unverified')
         raise
@@ -156,14 +167,26 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         raise ValueError('A newer run exists for this task; inspect it instead')
     if args.recovery_note and not successor:
         raise ValueError('--recovery-note requires an existing successor')
+    if migrating:
+        migration.no_pending_reviews(conn, run['id'])
     if successor:
         member_for_run(conn, dict(latest, project_path=run['project_path']))
-        if any(latest[key] != run[key] for key in ('worktree', 'project_id', 'space', 'hc_session')):
+        if any(latest[key] != run[key] for key in ('worktree', 'project_id', 'hc_session')):
+            raise ValueError('Successor scope does not match its predecessor')
+        if migrating:
+            if (latest['space'] != run['current_space'] or not migration.valid_edge(conn, run, latest)
+                    or conn.execute('SELECT note FROM cook_space_migrations WHERE successor=?',
+                                    (latest['id'],)).fetchone()[0] != migration_note):
+                raise ValueError('Migration receipt or retry does not match the successor')
+        elif latest['space'] != run['space']:
             raise ValueError('Successor scope does not match its predecessor')
         if successor['terminal_intent_at'] or successor['ack_at']:
             return execute_resume(conn, fd, args, run, latest, successor, project, chef, member)
     else:
         verify_legacy_siblings(conn, run)
+        if migrating:
+            if not predecessor or not predecessor['ack_at'] or predecessor['blocked']:
+                raise ValueError('Space migration requires an acknowledged, unblocked predecessor launch')
     config_path = Path(args.config).resolve()
     config = json.loads(config_path.read_text())
     name = terminal_name(run['title'])
@@ -180,10 +203,11 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             route = CookRoute(run['profile'], harness, run['model'], run['reasoning_effort'])
         route, decision = routed(args, route, decision)
         failure = 'handoff_unverified'
-        worktree, old_session = verify_handoff(conn, run, member, predecessor, latest['id'] if successor else None)
+        worktree, old_session = verify_handoff(conn, run, member, predecessor, latest['id'] if successor else None,
+                                               migrate_space=migrating)
         if args.profile == run['profile']:
             raise ValueError('The profile is unchanged; omit the escalation options to resume')
-        origin_verified = verify_resume_origin(conn, run, worktree, required=bool(args.profile))
+        origin_verified = verify_resume_origin(conn, run, worktree, required=bool(args.profile) or migrating)
         decision = replace(decision, previous_run_id=run['id'], worktree_origin_verified=origin_verified)
         failure = 'conversation_preparation'
         previous_hash = previous_short_brief(conn, run['id'])
@@ -220,6 +244,10 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
                     if recovery_brief is not None else '')
         context = ('Continue the recorded Claude conversation.' if native else
                    'This is a fresh session continuing the same task in the existing worktree.')
+        if migrating:
+            context += (' The previous run belonged to another Space. Previous run mail remains in its original '
+                        'mailbox and is not automatically delivered here. Previous approvals apply only to their '
+                        'specific report, tree and target; request a new authorization for any changed result.')
         prompt = (prompt_base + '\n\n# Resumed task\n' + task_brief
                   + '\n\n' + context + ' Inspect existing changes and prior context before editing; preserve the work. Do not assume the task is complete.'
                   + '\nPrevious run ID: ' + str(run['id']) + evidence + '\nYour worktree: ' + str(worktree)
@@ -240,7 +268,13 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             conn.execute('BEGIN IMMEDIATE')
             if current(conn, run['task_id'])['id'] != run['id']:
                 raise ValueError('A newer run was reserved concurrently; retry the same command')
-            new_id = start_run(conn, run['task_id'], run['project_id'], run['space'], worktree,
+            if chef_binding(conn, run['project_id']) != binding:
+                raise ValueError('Chef binding or project Space changed during resume')
+            if migrating:
+                if lookup(conn, run['id']) != predecessor:
+                    raise ValueError('Predecessor launch changed during Space migration')
+                migration.no_pending_reviews(conn, run['id'])
+            new_id = start_run(conn, run['task_id'], run['project_id'], run['current_space'], worktree,
                                run['base'], run['hc_session'], name, route, session_id, role=role)
             decision.record(conn, run['task_id'], route, run_id=new_id)
             if short:
@@ -253,6 +287,9 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             reserve(conn, new_id, delivery, name, repository, harness_cmd,
                     predecessor['generation'] + 1 if predecessor else len(ancestor_ids(conn, run)) + 1, args.route_note, chef)
             update(conn, new_id, stage='git_ready', git_ready_at=time.time(), git_admin=admin, git_tree=tree)
+            if migrating:
+                migration.record(conn, run, current(conn, run['task_id']), predecessor,
+                                 lookup(conn, new_id), chef, migration_note)
         latest = current(conn, run['task_id'])
     return execute_resume(conn, fd, args, run, latest, lookup(conn, latest['id']), project, chef, member,
                           harness_cmd, retry=successor is not None, native=native)

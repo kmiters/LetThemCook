@@ -43,7 +43,7 @@ COMMANDS = {
                   'model', 'reasoning_effort', 'route_note', 'recovery_note')),
     'resume': ('ltc-resume', ('run_id',),
                ('native', 'fresh', 'profile', 'escalation_reason', 'routing_note', 'baseline_prompts',
-                'model', 'reasoning_effort', 'route_note', 'recovery_note')),
+                'model', 'reasoning_effort', 'route_note', 'recovery_note', 'migration_note')),
     'check': ('ltc-cook-control check', ('run_id',), ('target',)),
     'cook_authorize': ('ltc-cook-control authorize', ('run_id',),
                        ('report_id', 'approval', 'source_tree', 'target', 'target_before', 'supersedes')),
@@ -106,6 +106,8 @@ def definition(name):
         properties['routing_reason']['enum'] = list(POLICY_PROFILES)
     if name == 'resume':
         properties['escalation_reason']['enum'] = list(ESCALATION_REASONS)
+        properties['migration_note']['description'] = ('Reason to recover this finished Cook in the current project Space; '
+                                                       'old mail and approvals do not transfer automatically.')
     if name == 'whatsup':
         description = ('Full Whatsup Markdown with open tasks, status and service links. Set language on the first call. '
                        'Read remaining pages with the returned cursor.')

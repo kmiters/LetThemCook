@@ -11,6 +11,7 @@ from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_c
                               open_registry, pending_legacy_close, receipt_close, refusal_reason,
                               remove_worktree, removal_boundary, run_identity, select_checkout, verify_close)
 from ltc_launch import lookup, task_lock
+from ltc_space_migration import valid_edge
 from ltc_managed_cache import location, manage, read_cache, verify
 from ltc_review_records import check_acceptance
 from ltc_services import deploy_integrated_branch, preview_withdrawn
@@ -152,11 +153,14 @@ def managed_identity(conn, run, project):
         previous = original['resumed_from']
         if previous in visited or previous not in by_id:
             raise ValueError('Managed worktree lineage cannot be verified')
+        if original['space'] != by_id[previous]['space'] and not valid_edge(conn, by_id[previous], original):
+            raise ValueError('Cook Space migration receipt cannot be verified')
         visited.add(previous)
         original = by_id[previous]
     terminals = []
     for row in runs:
-        if any(row.get(key) != run.get(key) for key in ('project_id', 'member_id', 'space', 'worktree', 'base')):
+        if (any(row.get(key) != run.get(key) for key in ('project_id', 'member_id', 'worktree', 'base'))
+                or (row['space'] != run['space'] and row['id'] not in visited)):
             raise ValueError('Worktree run ownership or base is inconsistent')
         row_launch = lookup(conn, row['id'])
         if not row['terminal']:
@@ -286,17 +290,19 @@ def update(conn, saved, clause, *values):
     return receipt(conn, saved['run_id'])
 
 
-def terminal_run(conn, entry):
+def terminal_run(conn, entry, owner):
     run = get_run(conn, entry['run']['id'])
     launch = run.get('launch', {})
-    if (run_identity(run, select_checkout(conn, run)) != entry['run']
+    project = select_checkout(conn, owner)
+    if (entry not in managed_identity(conn, owner, project)['terminals']
+            or run_identity(run, project) != entry['run']
             or launch.get('generation') != entry['generation'] or launch.get('delivery') != entry['delivery']):
         raise ValueError(f"Terminal identity changed for run {run['id']}")
     return run
 
 
 def finish_terminals(conn, run, project, identity, saved):
-    terminals = [terminal_run(conn, entry) | {'_operation_fd': run['_operation_fd']}
+    terminals = [terminal_run(conn, entry, run) | {'_operation_fd': run['_operation_fd']}
                  for entry in identity['terminals']]
     if not saved['terminal_intent_at']:
         for terminal in terminals:
@@ -319,8 +325,9 @@ def finish_terminals(conn, run, project, identity, saved):
 
 
 def verify_terminal_absence(conn, identity):
+    owner = get_run(conn, identity['run']['id'])
     for entry in identity['terminals']:
-        run = terminal_run(conn, entry)
+        run = terminal_run(conn, entry, owner)
         if not is_closed(conn, run['id']) or checked_terminal(run, run['token'], verify_absent=True)['state'] != 'absent':
             raise ValueError(f"Terminal absence is unverified for run {run['id']}")
 

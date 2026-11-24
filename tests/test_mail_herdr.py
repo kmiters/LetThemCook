@@ -105,7 +105,8 @@ class HerdrMailTest(unittest.TestCase):
         self.db = self.root / 'registry.sqlite'
         self.env = {key: value for key, value in os.environ.items() if not key.startswith('HC_')}
         self.env.update(HC_SESSION='ltc-mail-' + uuid4().hex[:10], XDG_STATE_HOME=tmp.name,
-                        XDG_RUNTIME_DIR=tmp.name, XDG_CONFIG_HOME=tmp.name)
+                        XDG_RUNTIME_DIR=tmp.name, XDG_CONFIG_HOME=tmp.name,
+                        PATH=tmp.name + os.pathsep + os.environ['PATH'])
         self.addresses = {}
         self.pids = set()
         self.addCleanup(self.stop_test_runtime)
@@ -194,6 +195,81 @@ class HerdrMailTest(unittest.TestCase):
             for pid in self.pids:
                 self.await_value(lambda: subprocess.run(
                     ['/bin/ps', '-p', str(pid), '-o', 'pid='], stdout=subprocess.DEVNULL).returncode == 1)
+
+    def test_reopen_in_new_space_binds_new_chef_and_completes_successor(self):
+        # Both the Core and the project are disposable. The Cook is a deterministic
+        # harness substitute; the launch, ACK, report, watcher and MCP are real.
+        self.command('git', '-C', self.project, 'config', 'user.name', 'Fixture')
+        self.command('git', '-C', self.project, 'config', 'user.email', 'fixture@example.invalid')
+        (self.project / 'work.txt').write_text('base\n')
+        self.command('git', '-C', self.project, 'add', 'work.txt')
+        self.command('git', '-C', self.project, 'commit', '-qm', 'base')
+        codex = self.root / 'codex'
+        codex.write_text('''#!/usr/bin/env python3
+import os, shlex, subprocess, sys, time
+from pathlib import Path
+prompt = sys.argv[-1]
+ack = next(shlex.split(line) for line in prompt.splitlines() if '/ltc-launch-ack --db ' in line)
+for attempt in range(100):
+    result = subprocess.run(ack, capture_output=True, text=True)
+    if result.returncode == 0:
+        break
+    time.sleep(.05)
+else:
+    print(result.stderr, file=sys.stderr)
+    sys.exit(1)
+path = Path('work.txt')
+with path.open('a') as out: out.write('resumed\\n' if '# Resumed task' in prompt else 'original\\n')
+report = str(Path(ack[0]).with_name('ltc-report'))
+subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--validation', 'file preserved'], check=True)
+''')
+        codex.chmod(0o755)
+        added = self.fixture('chef', 'mcp', 'task_add', {'title': 'Recovery fixture'})
+        task = added['id']
+        first = self.fixture('chef', 'mcp', 'dispatch', {'task_id': task, 'profile': 'simple'})
+        old = first['run_id']
+        old_terminal = first['herdr']['address']
+        self.addresses['old_cook'] = old_terminal
+        self.await_value(lambda: self.hc('get', old_terminal)['state'] == 'finished')
+        tree = Path(first['worktree'])
+        self.assertEqual((tree / 'work.txt').read_text(), 'base\noriginal\n')
+        self.command(BIN / 'ltc-db', '--db', self.db, 'project', 'update', 'app', '--space', 'new-space')
+        agent = self.root / 'agent.py'
+        chef = self.hc('run', '--bg', '--no-parent', '--no-notify', '--cwd', self.project,
+                       '--label', 'herdr.space=new-space', '--', sys.executable, agent,
+                       BIN, self.db, self.root, 'chef2')['address']
+        self.addresses['chef2'] = chef
+        self.pids.add(self.hc('get', chef)['pid'])
+        self.fixture('chef2', 'mcp', 'bind', {})
+        successor = self.fixture('chef2', 'mcp', 'resume',
+                                 {'run_id': old, 'migration_note': 'Fixture reopened in new Space'})
+        new_terminal = successor['herdr']['address']
+        self.addresses['new_cook'] = new_terminal
+        self.await_value(lambda: self.hc('get', new_terminal)['state'] == 'finished')
+        self.assertEqual((tree / 'work.txt').read_text(), 'base\noriginal\nresumed\n')
+        task_view = self.fixture('chef2', 'mcp', 'task_show', {'task_id': task})
+        self.assertEqual({report['run_id'] for report in task_view['reports']}, {old, successor['run_id']})
+        updates = self.fixture('chef2', 'mcp', 'wait', {'check': True})
+        report_runs = {item['run_id'] for item in updates['updates'] if item['ref'].startswith('report:')}
+        self.assertTrue({old, successor['run_id']} <= report_runs)
+        self.command(BIN / 'ltc-db', '--db', self.db, 'project', 'update', 'app', '--space', 'third-space')
+        third_chef = self.hc('run', '--bg', '--no-parent', '--no-notify', '--cwd', self.project,
+                             '--label', 'herdr.space=third-space', '--', sys.executable, agent,
+                             BIN, self.db, self.root, 'chef3')['address']
+        self.addresses['chef3'] = third_chef
+        self.pids.add(self.hc('get', third_chef)['pid'])
+        self.fixture('chef3', 'mcp', 'bind', {})
+        third = self.fixture('chef3', 'mcp', 'resume', {'run_id': successor['run_id']})
+        third_terminal = third['herdr']['address']
+        self.addresses['third_cook'] = third_terminal
+        self.await_value(lambda: self.hc('get', third_terminal)['state'] == 'finished')
+        self.assertEqual((tree / 'work.txt').read_text(), 'base\noriginal\nresumed\nresumed\n')
+        updates = self.fixture('chef3', 'mcp', 'wait', {'check': True})
+        report_runs = {item['run_id'] for item in updates['updates'] if item['ref'].startswith('report:')}
+        self.assertTrue({old, successor['run_id'], third['run_id']} <= report_runs)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute('SELECT old_space,new_space FROM cook_space_migrations ORDER BY successor').fetchall(),
+                             [('test-space', 'new-space'), ('new-space', 'third-space')])
 
     def test_active_wait_and_idle_wake_after_watcher_restart(self):
         self.trigger('chef', 'wait')

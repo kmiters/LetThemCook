@@ -23,6 +23,9 @@ sys.path.insert(0, str(BIN))
 from ltc_cook_bridge import CookBridge, serve_one
 from ltc_message_binding import bind_chef as bind_mail_chef
 from ltc_message_broker import Broker, BrokerError
+from ltc_cook_control import get_run
+from ltc_finalization import managed_identity, terminal_run
+from ltc_space_migration import report_ancestors
 
 USAGE_BIN = Path(os.environ.get('LTC_TEST_USAGE_BIN', BIN)).resolve()
 HAS_USAGE = (USAGE_BIN / 'ltc_usage_attribution.py').is_file()
@@ -285,6 +288,103 @@ else:
         self.assertEqual(self.sql('SELECT resumed_from FROM cook_runs ORDER BY id'), [(None,), (1,)])
         self.assertEqual(uncommitted.read_text(), 'preserve during resume')
         self.assertTrue((self.root / '2.called').exists())
+
+    def prepare_space_migration(self):
+        launched = self.cook()[1]
+        result = self.command('ltc-launch-ack', '--db', str(self.db), launched['launch']['delivery'],
+                              cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.root / 't1.terminal'
+        terminal = json.loads(path.read_text())
+        terminal.update(state='finished', cwd=str(self.tree()))
+        path.write_text(json.dumps(terminal))
+        self.assertEqual(self.command('ltc-db', 'project', 'update', 'app', '--space', 'sp-new').returncode, 0)
+        bind_chef(self.env, 'sp-new')
+        return launched, path
+
+    def test_space_migration_preserves_predecessor_and_reconciles_retry(self):
+        launched, terminal = self.prepare_space_migration()
+        (self.tree() / 'uncommitted').write_text('keep')
+        result = self.command('ltc-resume', '1', '--migration-note', 'Recover after reopening')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resumed = json.loads(result.stdout)
+        self.assertEqual((resumed['run_id'], resumed['previous_run_id']), (2, 1))
+        self.assertEqual(self.sql('SELECT id,space,resumed_from FROM cook_runs ORDER BY id'),
+                         [(1, 'sp', None), (2, 'sp-new', 1)])
+        self.assertEqual(self.sql('SELECT predecessor,successor,old_space,new_space FROM cook_space_migrations'),
+                         [(1, 2, 'sp', 'sp-new')])
+        self.assertEqual((self.tree() / 'uncommitted').read_text(), 'keep')
+        self.assertEqual(json.loads(terminal.read_text())['labels']['herdr.space'], 'sp')
+        args = json.loads((self.root / 'launch-argv').read_text())
+        self.assertIn('Previous run mail remains in its original mailbox', args[-1])
+        self.assertEqual(len(list(self.root.glob('*.called'))), 2)
+        retry = self.command('ltc-resume', '1', '--migration-note', 'Different request')
+        self.assertIn('Migration receipt or retry', retry.stderr)
+        self.assertEqual(len(list(self.root.glob('*.called'))), 2)
+
+    def test_space_migration_requires_matching_finished_terminal_and_ack(self):
+        launched, path = self.prepare_space_migration()
+        terminal = json.loads(path.read_text())
+        for change in ({'state': 'live'}, {'cwd': '/different'},
+                       {'labels': terminal['labels'] | {'ltc.delivery': 'different'}}):
+            path.write_text(json.dumps(terminal | change))
+            result = self.command('ltc-resume', '1', '--migration-note', 'Recover')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        path.write_text(json.dumps(terminal))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET ack_at=NULL WHERE run_id=1')
+        result = self.command('ltc-resume', '1', '--migration-note', 'Recover')
+        self.assertIn('acknowledged', result.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+
+    def test_space_migration_reconciles_interruption_without_duplicate(self):
+        self.prepare_space_migration()
+        args = ('ltc-resume', '1', '--migration-note', 'Recover after reopening')
+        result = self.command(*args, env=self.env | {'GIT_FAULT': 'resume-crash'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.sql('SELECT successor FROM cook_space_migrations'), [(2,)])
+        self.assertFalse((self.root / '2.called').exists())
+        retry = self.command(*args)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)['run_id'], 2)
+        self.assertEqual(len(list(self.root.glob('*.called'))), 2)
+
+    def test_space_migration_refuses_unfinished_review_or_feedback(self):
+        self.prepare_space_migration()
+        with sqlite3.connect(self.db) as conn:
+            conn.executescript('''CREATE TABLE lavish_reviews(id TEXT PRIMARY KEY, phase TEXT);
+                CREATE TABLE lavish_owners(review TEXT, run_id INTEGER);
+                CREATE TABLE lavish_batches(review TEXT, ack_at TEXT);
+                INSERT INTO lavish_reviews VALUES ('review', 'open');
+                INSERT INTO lavish_owners VALUES ('review', 1);''')
+        args = ('ltc-resume', '1', '--migration-note', 'Recover')
+        self.assertIn('unfinished managed review', self.command(*args).stderr)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE lavish_reviews SET phase='ended'")
+            conn.execute("INSERT INTO lavish_batches VALUES ('review', NULL)")
+        self.assertIn('unacknowledged review feedback', self.command(*args).stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+
+    def test_migrated_lineage_is_verified_for_reports_and_finalization(self):
+        self.prepare_space_migration()
+        result = self.command('ltc-resume', '1', '--migration-note', 'Recover')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        delivery = json.loads(result.stdout)['launch']['delivery']
+        ack = self.command('ltc-launch-ack', '--db', str(self.db), delivery, cwd=self.tree(),
+                           env=self.env | {'HC_TERMINAL_ID': 't2'})
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+        with sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            owner = get_run(conn, 2)
+            self.assertEqual(report_ancestors(conn, 1), {1})
+            identity = managed_identity(conn, owner, str(self.project))
+            self.assertEqual([e['run']['id'] for e in identity['terminals']], [1, 2])
+            self.assertEqual(terminal_run(conn, identity['terminals'][0], owner)['id'], 1)
+            conn.execute("UPDATE cook_space_migrations SET old_space='forged'")
+            self.assertEqual(report_ancestors(conn, 1), set())
+            with self.assertRaisesRegex(ValueError, 'migration receipt'):
+                managed_identity(conn, owner, str(self.project))
 
     def usage_env(self):
         return dict(PYTHONPATH=str(USAGE_BIN),

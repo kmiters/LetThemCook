@@ -15,6 +15,7 @@ import ltc_mail_client as mail
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_mail_signal import mail_signal
 from ltc_registry import cleanup_report_condition, has_reports
+from ltc_space_migration import report_ancestors
 
 try:
     import ltc_lavish_inbox as lavish
@@ -40,6 +41,13 @@ def has_table(conn, name):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
 
 
+def report_scope(conn, project):
+    # IDs are read from the registry and converted to integers, never from input.
+    ancestors = report_ancestors(conn, project)
+    inherited = ','.join(str(int(run)) for run in sorted(ancestors)) or 'NULL'
+    return f'(r.space=p.space OR r.id IN ({inherited}) OR {cleanup_report_condition(conn)})'
+
+
 def acknowledge(conn, project, refs):
     if any(kind == 'live' for kind, _ in refs):
         conn.execute('''CREATE TABLE IF NOT EXISTS wait_live_acks (
@@ -47,7 +55,7 @@ def acknowledge(conn, project, refs):
     for kind, item_id in refs:
         table, flag = SOURCES.get(kind, SOURCES['event'])
         scope = REPORT_RUNS if kind == 'report' else PROJECT_RUNS
-        condition = (f' AND (r.space=p.space OR {cleanup_report_condition(conn)})' if kind == 'report'
+        condition = (f' AND {report_scope(conn, project)}' if kind == 'report'
                      else ' AND item.project_id=p.id')
         row = conn.execute(f'''SELECT item.id {scope} JOIN {table} item ON item.run_id=r.id
             WHERE p.id=? AND item.id=?''' + condition,
@@ -66,7 +74,7 @@ def snapshot(conn, project, binding):
         {CURRENT} AND item.delivered=0 ORDER BY item.id LIMIT ?''', (project, LIMIT))
     reports = conn.execute(f'''SELECT item.id, r.id AS run_id, r.task_id
         {REPORT_RUNS} JOIN cook_reports item ON item.run_id=r.id
-        WHERE p.id=? AND (r.space=p.space OR {cleanup_report_condition(conn)})
+        WHERE p.id=? AND {report_scope(conn, project)}
         AND item.notified=0 ORDER BY item.id LIMIT ?''',
                            (project, LIMIT)) if has_reports(conn) else ()
     # An older watcher already records the current observation. Use its last
