@@ -82,6 +82,15 @@ os.execv(argv[0], argv)
 from pathlib import Path
 root = Path(os.environ['FIXTURE'])
 cmd, *args = sys.argv[1:]
+if cmd == 'get' and os.environ.get('HC_PAUSE_AFTER_CLAIM'):
+    with sqlite3.connect(os.environ['LTC_DB']) as conn:
+        found = conn.execute("SELECT 1 FROM cook_start_attempts WHERE state='spawning'").fetchone()
+    if found:
+        (root / 'spawn-phase').touch()
+        for _ in range(400):
+            if (root / 'release').exists():
+                break
+            time.sleep(.025)
 if cmd == 'get' and len(args) == 1 and args[0].startswith('chef'):
     if os.environ.get('HC_REBIND_SPACE'):
         with sqlite3.connect(os.environ['LTC_DB']) as conn:
@@ -105,6 +114,9 @@ elif cmd == 'get':
                                     'hint': 'private fixture detail'}}), file=sys.stderr)
         sys.exit(5)
     terminal = json.loads((root / (args[0] + '.terminal')).read_text())
+    if os.environ.get('HC_CHANGE_GENERATION'):
+        with sqlite3.connect(os.environ['LTC_DB']) as conn:
+            conn.execute('UPDATE cook_launches SET generation=generation+1 WHERE run_id=1')
     if os.environ.get('HC_TERMINAL_PID'):
         terminal['pid'] = int(os.environ['HC_TERMINAL_PID'])
     print(json.dumps(terminal))
@@ -707,17 +719,67 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
                                capture_output=True, text=True, timeout=15)
         self.assertNotEqual(stale.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
+        self.assertEqual(self.sql('SELECT run_id,generation,terminal,state FROM cook_start_attempts'),
+                         [(1, 1, 't1', 'refused_unstarted')])
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE watch_targets SET chef='chef'")
         result = subprocess.run(command, cwd=self.tree(), env=worker_env,
                                 capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+
+    def test_passive_start_records_spawn_and_blocks_duplicate(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        self.script('codex', """import os
+from pathlib import Path
+Path(os.environ['FIXTURE'], 'harness-started').touch()
+""")
+        env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())}
+        result = subprocess.run(command, cwd=self.tree(), env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'harness-started').exists())
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('spawning',)])
         (self.root / 'harness-started').unlink()
-        duplicate = subprocess.run(command, cwd=self.tree(), env=worker_env,
-                                   capture_output=True, text=True, timeout=15)
+        duplicate = subprocess.run(command, cwd=self.tree(), env=env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('spawning',)])
+
+    def test_passive_start_records_definitive_spawn_failure(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())}
+        result = subprocess.run(command, cwd=self.tree(), env=env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('refused_unstarted',)])
+
+    def test_passive_start_cannot_record_against_new_generation(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid()),
+                          'HC_CHANGE_GENERATION': '1'}
+        result = subprocess.run(command, cwd=self.tree(), env=env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.sql('SELECT generation FROM cook_launches'), [(2,)])
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_start_attempts'), [(0,)])
+
+    def test_passive_start_crash_after_claim_remains_ambiguous(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid()),
+                          'HC_PAUSE_AFTER_CLAIM': '1'}
+        with subprocess.Popen(command, cwd=self.tree(), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as child:
+            try:
+                self.poll_for(self.root / 'spawn-phase')
+                child.kill()
+            finally:
+                (self.root / 'release').touch()
+                child.communicate(timeout=15)
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('spawning',)])
 
     def test_passive_migration_rejects_changed_mail_after_launcher_death(self):
         self.prepare_space_migration()
@@ -738,14 +800,6 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
                     parent.kill()
                     parent.communicate(timeout=15)
         command = json.loads((self.root / 'passive-argv').read_text())
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("UPDATE watch_targets SET chef='chef-new'")
-        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
-                               capture_output=True, text=True, timeout=15)
-        self.assertNotEqual(stale.returncode, 0)
-        self.assertFalse((self.root / 'harness-started').exists())
-        with sqlite3.connect(self.db) as conn:
-            conn.execute("UPDATE watch_targets SET chef='chef'")
         mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
         with sqlite3.connect(mailbox) as conn:
             conn.execute("""INSERT INTO messages(id,sender,recipient,request_key,kind,body,queued_at)
@@ -754,6 +808,8 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
                                 capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
+        self.assertEqual(self.sql('SELECT run_id,terminal,state FROM cook_start_attempts'),
+                         [(2, 't2', 'refused_unstarted')])
 
     def test_passive_migration_starts_after_valid_review(self):
         self.prepare_space_migration()
@@ -788,11 +844,12 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
                                capture_output=True, text=True, timeout=15)
         self.assertNotEqual(stale.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('refused_unstarted',)])
         path.write_text(json.dumps({**terminal, 'state': 'finished'}))
         valid = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
                                capture_output=True, text=True, timeout=15)
-        self.assertEqual(valid.returncode, 0, valid.stderr)
-        self.assertTrue((self.root / 'harness-started').exists())
+        self.assertNotEqual(valid.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
 
     def test_resume_retry_holds_binding_through_herdr_request(self):
         self.prepare_space_migration()

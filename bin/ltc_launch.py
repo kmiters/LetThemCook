@@ -52,6 +52,10 @@ def setup(conn):
     )""")
     conn.execute('CREATE TABLE IF NOT EXISTS cook_start_claims (run_id INTEGER PRIMARY KEY, delivery TEXT NOT NULL)')
     conn.execute('CREATE TABLE IF NOT EXISTS cook_start_bindings (run_id INTEGER PRIMARY KEY, binding TEXT NOT NULL)')
+    conn.execute("""CREATE TABLE IF NOT EXISTS cook_start_attempts (
+        run_id INTEGER NOT NULL, generation INTEGER NOT NULL, delivery TEXT NOT NULL,
+        terminal TEXT NOT NULL, state TEXT NOT NULL,
+        PRIMARY KEY (run_id, generation))""")
 
 
 @contextmanager
