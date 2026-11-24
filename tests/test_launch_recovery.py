@@ -23,6 +23,7 @@ sys.path.insert(0, str(BIN))
 from ltc_cook_bridge import CookBridge, serve_one
 from ltc_message_binding import bind_chef as bind_mail_chef
 from ltc_message_broker import Broker, BrokerError
+from ltc_mail_client import broker_for
 from ltc_cook_control import get_run
 from ltc_finalization import managed_identity, terminal_run
 from ltc_space_migration import report_ancestors
@@ -113,6 +114,12 @@ else:
                 conn.execute("UPDATE watch_targets SET chef='chef-new'")
         except sqlite3.OperationalError:
             (root / 'binding-locked').touch()
+        mailbox = Path(os.environ['LTC_DB'] + '.mail') / 'messages.sqlite'
+        try:
+            with sqlite3.connect(mailbox, timeout=0) as conn:
+                conn.execute("UPDATE registry_binding SET identity_hash=identity_hash")
+        except sqlite3.OperationalError:
+            (root / 'mail-locked').touch()
     flags = args[:args.index('--')]
     (root / 'launch-argv').write_text(json.dumps(args[args.index('--') + 1:]))
     labels = dict(flags[i+1].split('=', 1) for i, value in enumerate(flags) if value == '--label')
@@ -309,7 +316,7 @@ else:
         self.assertEqual(uncommitted.read_text(), 'preserve during resume')
         self.assertTrue((self.root / '2.called').exists())
 
-    def prepare_space_migration(self, *args):
+    def prepare_space_migration(self, *args, review=True):
         launched = self.cook('1', *args)[1]
         result = self.command('ltc-launch-ack', '--db', str(self.db), launched['launch']['delivery'],
                               cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'})
@@ -320,7 +327,80 @@ else:
         path.write_text(json.dumps(terminal))
         self.assertEqual(self.command('ltc-db', 'project', 'update', 'app', '--space', 'sp-new').returncode, 0)
         bind_chef(self.env, 'sp-new')
+        broker_for(self.db).bind_registry(self.sql('SELECT token FROM registry_identity')[0][0])
+        if review:
+            page = self.command('ltc-resume', '--review-page', '0', '1')
+            self.assertEqual(page.returncode, 0, page.stderr)
+            data = json.loads(page.stdout)
+            while not data['complete']:
+                page = self.command('ltc-resume', '--review-page', str(data['next_offset']), '1')
+                self.assertEqual(page.returncode, 0, page.stderr)
+                data = json.loads(page.stdout)
+            confirmation = self.command('ltc-resume', '--confirm-review', data['fingerprint'], '1')
+            self.assertEqual(confirmation.returncode, 0, confirmation.stderr)
         return launched, path
+
+    def test_space_migration_requires_explicit_complete_review(self):
+        self.prepare_space_migration(review=False)
+        refused = self.command('ltc-resume', '1')
+        self.assertIn('review is absent', refused.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+        digest = json.loads(page.stdout)['fingerprint']
+        confirmed = self.command('ltc-resume', '--confirm-review', digest, '1')
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        result = self.command('ltc-resume', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_space_migration_refuses_unavailable_mailbox(self):
+        self.prepare_space_migration()
+        mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
+        mailbox.rename(mailbox.with_name('unavailable.sqlite'))
+        result = self.command('ltc-resume', '1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+
+    def test_space_migration_retry_requires_current_review(self):
+        self.prepare_space_migration()
+        self.command('ltc-resume', '1', env=self.env | {'GIT_FAULT': 'resume-crash'})
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE managed_cache_uses(run_id INTEGER, approval TEXT)')
+            conn.execute("INSERT INTO managed_cache_uses VALUES (1, 'changed')")
+        result = self.command('ltc-resume', '1')
+        self.assertIn('review is absent or changed', result.stderr)
+        self.assertFalse((self.root / '2.called').exists())
+
+    def test_space_migration_rejects_changed_authorization(self):
+        self.prepare_space_migration()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE managed_cache_uses(run_id INTEGER, approval TEXT)')
+            conn.execute("INSERT INTO managed_cache_uses VALUES (1, 'new authorization')")
+        refused = self.command('ltc-resume', '1')
+        self.assertIn('review is absent or changed', refused.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+
+    def test_space_migration_review_pages_and_mail_changes(self):
+        self.prepare_space_migration(review=False)
+        mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
+        with sqlite3.connect(mailbox) as conn:
+            conn.execute("INSERT OR IGNORE INTO principals(address,project_id,task_id,generation) VALUES ('cook:1',1,1,1)")
+            conn.execute("INSERT OR IGNORE INTO principals(address,project_id,task_id,generation) VALUES ('chef:1',1,NULL,1)")
+            for i in range(21):
+                conn.execute("INSERT INTO messages(id,sender,recipient,request_key,kind,body,queued_at) VALUES (?, 'chef:1','cook:1',?,'information',?,1)", (str(i), str(i), 'message ' + str(i)))
+        first = json.loads(self.command('ltc-resume', '--review-page', '0', '1').stdout)
+        self.assertEqual((len(first['entries']), first['complete']), (1, False))
+        premature = self.command('ltc-resume', '--confirm-review', first['fingerprint'], '1')
+        self.assertIn('incomplete or changed', premature.stderr)
+        last = first
+        while not last['complete']:
+            last = json.loads(self.command('ltc-resume', '--review-page', str(last['next_offset']), '1').stdout)
+        self.assertEqual(self.command('ltc-resume', '--confirm-review', last['fingerprint'], '1').returncode, 0)
+        with sqlite3.connect(mailbox) as conn:
+            conn.execute("UPDATE messages SET acknowledged_at=2 WHERE id='0'")
+        refused = self.command('ltc-resume', '1')
+        self.assertIn('review is absent or changed', refused.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
 
     def test_space_migration_preserves_predecessor_and_reconciles_retry(self):
         launched, terminal = self.prepare_space_migration()
@@ -465,6 +545,7 @@ else:
         result = self.command('ltc-resume', '1', env=self.env | {'HC_CHECK_BIND_LOCK': '1'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'binding-locked').exists())
+        self.assertTrue((self.root / 'mail-locked').exists())
         self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
 
     def test_resume_retry_holds_binding_through_herdr_request(self):
@@ -473,6 +554,7 @@ else:
         result = self.command('ltc-resume', '1', env=self.env | {'HC_CHECK_BIND_LOCK': '1'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'binding-locked').exists())
+        self.assertTrue((self.root / 'mail-locked').exists())
         self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
 
     def test_resume_rejects_chef_rebinding_at_terminal_request(self):

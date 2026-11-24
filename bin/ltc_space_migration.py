@@ -118,3 +118,118 @@ def no_pending_reviews(conn, run_id):
         JOIN lavish_listeners l ON l.review=o.review WHERE o.run_id IN (SELECT id FROM lineage)
         AND l.state NOT IN ('finished','failed') LIMIT 1''', (run_id,)).fetchone():
         raise ValueError('An earlier managed review receiver is still active or unverified')
+
+
+def attach_mail(conn, db):
+    import stat
+    from ltc_mail_client import storage_path
+    from ltc_message_broker import APPLICATION_ID, VERSION, digest, private
+
+    directory = storage_path(db)
+    path = directory / 'messages.sqlite'
+    private(directory, stat.S_ISDIR, 0o077)
+    private(path, stat.S_ISREG, 0o077)
+    if path.lstat().st_nlink != 1:
+        raise ValueError('Mailbox storage is unsafe')
+    conn.execute('ATTACH DATABASE ? AS migration_mail', (path.as_uri() + '?mode=rw',))
+    if (conn.execute('PRAGMA migration_mail.application_id').fetchone()[0],
+            conn.execute('PRAGMA migration_mail.user_version').fetchone()[0]) != (APPLICATION_ID, VERSION):
+        raise ValueError('Mailbox schema is unavailable')
+    token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
+    row = conn.execute('SELECT identity_hash FROM migration_mail.registry_binding WHERE id=1').fetchone()
+    if not row or row[0] != digest(token):
+        raise ValueError('Mailbox registry identity is unavailable')
+
+
+def review_setup(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS migration_reviews (
+        predecessor INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL, chef TEXT NOT NULL,
+        session TEXT NOT NULL, space TEXT NOT NULL, next_offset INTEGER NOT NULL,
+        total INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0)''')
+
+
+def review_snapshot(conn, run):
+    import hashlib
+    import json
+
+    ids = []
+    current = run['id']
+    child = None
+    while current is not None:
+        if current in ids:
+            raise ValueError('Invalid predecessor lineage')
+        row = conn.execute('SELECT * FROM cook_runs WHERE id=?', (current,)).fetchone()
+        if not row or any(row[k] != run[k] for k in ('project_id', 'task_id', 'worktree')):
+            raise ValueError('Invalid predecessor lineage')
+        previous = dict(row)
+        if child is not None and previous['space'] != child['space'] and not valid_edge(conn, previous, child):
+            raise ValueError('Predecessor Space migration is unverified')
+        ids.append(current)
+        child = previous
+        current = row['resumed_from']
+    addresses = ['cook:' + str(i) for i in ids]
+    placeholders = ','.join('?' for _ in addresses)
+    entries = []
+    for table, columns in (
+            ('messages', 'sequence,id,sender,recipient,request_key,kind,body,approval_id,queued_at,attempts,lease_hash,lease_generation,lease_until,acknowledged_at'),
+            ('approvals', 'id,sender,recipient,request_key,payload_hash,expires,used')):
+        rows = conn.execute(f'SELECT {columns} FROM migration_mail.{table} WHERE sender IN ({placeholders}) OR recipient IN ({placeholders}) ORDER BY 1', addresses * 2)
+        entries.extend({'type': table, 'record': dict(row)} for row in rows)
+    marks = ','.join('?' for _ in ids)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for table in ('cook_finalizations', 'finalization_acceptance_history', 'managed_cache_uses'):
+        if table in tables:
+            rows = conn.execute(f'SELECT * FROM {table} WHERE run_id IN ({marks}) ORDER BY run_id', ids)
+            entries.extend({'type': table, 'record': dict(row)} for row in rows)
+    data = json.dumps({'lineage': ids, 'entries': entries}, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    fingerprint = hashlib.sha256(data.encode()).hexdigest()
+    for entry in entries:
+        record = entry['record']
+        if entry['type'] == 'messages':
+            record.pop('lease_hash', None)
+        elif entry['type'] == 'cook_finalizations':
+            record.pop('identity', None)
+        elif entry['type'] == 'finalization_acceptance_history':
+            evidence = json.loads(record['evidence'])
+            if not isinstance(evidence, dict):
+                raise ValueError('Authorization evidence is malformed')
+            evidence.pop('identity', None)
+            record['evidence'] = evidence
+    return fingerprint, entries
+
+
+def review_page(conn, run, binding, offset):
+    import json
+    fingerprint, entries = review_snapshot(conn, run)
+    saved = conn.execute('SELECT * FROM migration_reviews WHERE predecessor=?', (run['id'],)).fetchone()
+    if offset == 0:
+        conn.execute('''INSERT OR REPLACE INTO migration_reviews VALUES (?,?,?,?,?,?,?,0)''',
+                     (run['id'], fingerprint, binding[0], binding[1], binding[2], 0, len(entries)))
+    elif (not saved or saved['fingerprint'] != fingerprint or saved['next_offset'] != offset
+          or (saved['chef'], saved['session'], saved['space']) != binding[:3]):
+        raise ValueError('Review snapshot changed; restart inspection')
+    next_offset = min(offset + 1, len(entries))
+    if len(json.dumps(entries[offset:next_offset], ensure_ascii=False)) > 60000:
+        raise ValueError('Review evidence exceeds the page limit')
+    conn.execute('UPDATE migration_reviews SET next_offset=? WHERE predecessor=?', (next_offset, run['id']))
+    return {'fingerprint': fingerprint, 'entries': entries[offset:next_offset], 'next_offset': next_offset,
+            'total': len(entries), 'complete': next_offset == len(entries)}
+
+
+def confirm_review(conn, run, binding, fingerprint):
+    current, entries = review_snapshot(conn, run)
+    saved = conn.execute('SELECT * FROM migration_reviews WHERE predecessor=?', (run['id'],)).fetchone()
+    if (not saved or fingerprint != current or saved['fingerprint'] != current
+            or saved['next_offset'] != len(entries) or saved['total'] != len(entries)
+            or (saved['chef'], saved['session'], saved['space']) != binding[:3]):
+        raise ValueError('Review is incomplete or changed; restart inspection')
+    conn.execute('UPDATE migration_reviews SET confirmed=1 WHERE predecessor=?', (run['id'],))
+
+
+def require_review(conn, run, binding):
+    fingerprint, entries = review_snapshot(conn, run)
+    saved = conn.execute('SELECT * FROM migration_reviews WHERE predecessor=?', (run['id'],)).fetchone()
+    if (not saved or not saved['confirmed'] or saved['fingerprint'] != fingerprint
+            or saved['total'] != len(entries)
+            or (saved['chef'], saved['session'], saved['space']) != binding[:3]):
+        raise ValueError('Migration review is absent or changed; inspect and confirm again')

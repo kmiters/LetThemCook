@@ -100,8 +100,12 @@ def main():
     parser.add_argument('--routing-note', help='Concrete justification for the profile change')
     parser.add_argument('--baseline-prompts', action='store_true',
                         help='Leave short-v1 and start a fresh conversation with baseline instructions')
+    parser.add_argument('--review-page', type=int)
+    parser.add_argument('--confirm-review')
     parser.add_argument('run_id', type=int, help='Most recent recorded run for the worktree')
     args = parser.parse_args()
+    if (args.review_page is not None and (args.review_page < 0 or args.confirm_review)):
+        parser.error('Choose a nonnegative review page or confirmation')
     profile_rollback = args.baseline_prompts and args.profile is not None
     if args.profile:
         if not args.fresh or not args.escalation_reason or not (args.routing_note or '').strip():
@@ -151,6 +155,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         ensure_runs(conn)
         setup(conn)
         migration.setup(conn)
+        migration.review_setup(conn)
     try:
         binding = verify_callback(conn, run['project_id'], chef)
         with conn:
@@ -160,6 +165,23 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
     except (OSError, ValueError, subprocess.SubprocessError):
         reject(conn, run['task_id'], 'chef_binding_unverified')
         raise
+    if args.review_page is not None or args.confirm_review or migrating:
+        if not migrating:
+            raise ValueError('Review is only available for a Space migration')
+        migration.attach_mail(conn, db)
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if chef_binding(conn, run['project_id']) != binding or binding[2] != run['current_space']:
+                raise ValueError('Chef binding or project Space changed during resume')
+            if args.review_page is not None:
+                result = migration.review_page(conn, run, binding, args.review_page)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+            if args.confirm_review:
+                migration.confirm_review(conn, run, binding, args.confirm_review)
+                print(json.dumps({'confirmed': True}))
+                return 0
+            migration.require_review(conn, run, binding)
     latest = current(conn, run['task_id'])
     predecessor = lookup(conn, run['id'])
     successor = lookup(conn, latest['id']) if latest.get('resumed_from') == run['id'] else None
@@ -275,6 +297,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
                     raise ValueError('Predecessor launch changed during Space migration')
                 migration.no_pending_reviews(conn, run['id'])
                 migration.no_pending_removal(conn, run['id'])
+                migration.require_review(conn, run, binding)
             new_id = start_run(conn, run['task_id'], run['project_id'], run['current_space'], worktree,
                                run['base'], run['hc_session'], name, route, session_id, role=role)
             decision.record(conn, run['task_id'], route, run_id=new_id)
@@ -316,7 +339,7 @@ def verify_legacy_siblings(conn, run):
 def execute_resume(conn, fd, args, previous, run, launch, project, chef, member,
                    command=None, *, retry=True, native=None, binding=None):
     result, code = Launch(conn, fd, run, launch, project, previous['token'], chef,
-                          measured_run(conn, run['id']), binding=binding).execute(command, retry=retry, note=args.recovery_note)
+                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note)
     if native is None:
         native = bool(run['claude_session_id'] and run['claude_session_id'] == previous.get('claude_session_id'))
     result.update(previous_run_id=previous['id'], member=member['name'] if member else None,

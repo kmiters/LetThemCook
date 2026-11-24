@@ -256,8 +256,13 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
         self.addresses['chef2'] = chef
         self.pids.add(self.hc('get', chef)['pid'])
         self.fixture('chef2', 'mcp', 'bind', {})
-        successor = self.fixture('chef2', 'mcp', 'resume',
-                                 {'run_id': old})
+        page = self.fixture('chef2', 'mcp', 'migration_inspect', {'run_id': old, 'review_page': 0})
+        while not page['complete']:
+            page = self.fixture('chef2', 'mcp', 'migration_inspect',
+                                {'run_id': old, 'review_page': page['next_offset']})
+        self.fixture('chef2', 'mcp', 'migration_confirm',
+                     {'run_id': old, 'confirm_review': page['fingerprint']})
+        successor = self.fixture('chef2', 'mcp', 'resume', {'run_id': old})
         new_terminal = successor['herdr']['address']
         self.addresses['new_cook'] = new_terminal
         self.await_value(lambda: self.hc('get', new_terminal)['state'] == 'finished')
@@ -274,6 +279,12 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
         self.addresses['chef3'] = third_chef
         self.pids.add(self.hc('get', third_chef)['pid'])
         self.fixture('chef3', 'mcp', 'bind', {})
+        page = self.fixture('chef3', 'mcp', 'migration_inspect', {'run_id': successor['run_id'], 'review_page': 0})
+        while not page['complete']:
+            page = self.fixture('chef3', 'mcp', 'migration_inspect',
+                                {'run_id': successor['run_id'], 'review_page': page['next_offset']})
+        self.fixture('chef3', 'mcp', 'migration_confirm',
+                     {'run_id': successor['run_id'], 'confirm_review': page['fingerprint']})
         third = self.fixture('chef3', 'mcp', 'resume', {'run_id': successor['run_id']})
         third_terminal = third['herdr']['address']
         self.addresses['third_cook'] = third_terminal
@@ -377,6 +388,12 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'boss fixture complete',
         self.command(BIN / 'ltc-db', '--db', self.db, 'project', 'update', 'installation', '--space', 'boss-new')
         start_boss('boss-new', 'boss-new')
         self.fixture('boss-new', 'mcp', 'mail_peers', {})
+        page = self.fixture('boss-new', 'mcp', 'migration_inspect', {'run_id': first['run_id'], 'review_page': 0})
+        while not page['complete']:
+            page = self.fixture('boss-new', 'mcp', 'migration_inspect',
+                                {'run_id': first['run_id'], 'review_page': page['next_offset']})
+        self.fixture('boss-new', 'mcp', 'migration_confirm',
+                     {'run_id': first['run_id'], 'confirm_review': page['fingerprint']})
         resumed = self.fixture('boss-new', 'mcp', 'resume', {'run_id': first['run_id']})
         self.addresses['boss-new-cook'] = resumed['herdr']['address']
         self.await_value(lambda: self.hc('get', self.addresses['boss-new-cook'])['state'] == 'finished')

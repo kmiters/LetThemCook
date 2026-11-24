@@ -205,12 +205,13 @@ def busy(conn, task):
 
 
 class Launch:
-    def __init__(self, conn, fd, run, saved, project, token, chef, measured, *, binding=None):
+    def __init__(self, conn, fd, run, saved, project, token, chef, measured, *, binding=None, migration_predecessor=None):
         self.conn, self.fd, self.run, self.saved = conn, fd, run, saved
         self.project, self.token, self.chef, self.measured = project, token, chef, measured
         self.target = Path(run['worktree'])
         self.id = run['id']
         self.binding = binding
+        self.migration_predecessor = migration_predecessor
 
     def save(self, **fields):
         latest, self.saved = checked_write(self.conn, self.run, self.saved)
@@ -360,6 +361,14 @@ class Launch:
                         raise Conflict('chef_binding_changed')
                 except ValueError as error:
                     raise Conflict('chef_binding_changed') from error
+            if self.migration_predecessor is not None:
+                from ltc_space_migration import require_review
+                try:
+                    require_review(self.conn, self.migration_predecessor, self.binding)
+                except (OSError, sqlite3.Error, ValueError) as error:
+                    self.conn.rollback()
+                    self.save(stage='git_ready', terminal_intent_at=None)
+                    raise Conflict('migration_review_changed') from error
             terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
             if self.binding is not None:
                 self.conn.commit()

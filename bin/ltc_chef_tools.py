@@ -44,6 +44,8 @@ COMMANDS = {
     'resume': ('ltc-resume', ('run_id',),
                ('native', 'fresh', 'profile', 'escalation_reason', 'routing_note', 'baseline_prompts',
                 'model', 'reasoning_effort', 'route_note', 'recovery_note')),
+    'migration_inspect': ('ltc-resume', ('run_id',), ('review_page',)),
+    'migration_confirm': ('ltc-resume', ('run_id',), ('confirm_review',)),
     'check': ('ltc-cook-control check', ('run_id',), ('target',)),
     'cook_authorize': ('ltc-cook-control authorize', ('run_id',),
                        ('report_id', 'approval', 'source_tree', 'target', 'target_before', 'supersedes')),
@@ -75,7 +77,7 @@ READS = {
     'diff': ('Read changes against HEAD or a registered Cook run base. Select a workspace member '
              'with member, and optionally narrow output with a literal path.', (), ('run_id', 'member', 'path')),
 }
-INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset', 'supersedes'}
+INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset', 'supersedes', 'review_page'}
 FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts', 'confirm_init',
          'status_only', 'retry'}
 FINALIZATION = {
@@ -121,6 +123,10 @@ def definition(name):
     if name == 'board':
         properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
     required = [k for k in positional if k != '@project']
+    if name == 'migration_inspect':
+        required.append('review_page')
+    if name == 'migration_confirm':
+        required.append('confirm_review')
     if name in FINALIZATION:
         description = FINALIZATION[name][0]
         required.extend(field for field in options if field != 'supersedes')
@@ -154,7 +160,7 @@ def validate(name, arguments):
         raise ValueError('Unexpected or missing Chef tool fields')
     for field, value in arguments.items():
         if field in INTEGERS:
-            minimum = 0 if field == 'offset' else 1
+            minimum = 0 if field in ('offset', 'review_page') else 1
             if type(value) is not int or not minimum <= value < 2**63:
                 raise ValueError('Invalid numeric field: ' + field)
         elif field in FLAGS:
