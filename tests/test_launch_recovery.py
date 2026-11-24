@@ -663,6 +663,25 @@ else:
         self.assertTrue((self.root / 'mail-locked').exists())
         self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
 
+    def test_terminal_receipt_rejects_an_old_generation(self):
+        self.cook()
+        terminal = json.loads((self.root / 't1.terminal').read_text())
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            run = dict(conn.execute('SELECT * FROM cook_runs WHERE id=1').fetchone())
+            launch = ltc_launch.lookup(conn, 1)
+            token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
+            conn.execute('UPDATE cook_launches SET generation=generation+1 WHERE run_id=1')
+            conn.commit()
+            before = dict(conn.execute('SELECT * FROM cook_launches WHERE run_id=1').fetchone())
+            with self.assertRaisesRegex(ltc_launch.Conflict, 'launch_generation_changed'):
+                ltc_launch.terminal_receipt(conn, run, launch, terminal, token, ack=True)
+            self.assertEqual(dict(conn.execute('SELECT * FROM cook_launches WHERE run_id=1').fetchone()), before)
+            self.assertFalse(conn.in_transaction)
+            current = ltc_launch.lookup(conn, 1)
+            ltc_launch.terminal_receipt(conn, run, current, terminal, token, ack=True)
+            self.assertIsNotNone(ltc_launch.lookup(conn, 1)['ack_at'])
+
     def test_passive_start_rechecks_binding_and_runs_once(self):
         self.cook()
         command = json.loads((self.root / 'passive-argv').read_text())

@@ -223,6 +223,7 @@ def checked_write(conn, run, launch):
     saved = lookup(conn, run['id'])
     bound = ('id', 'project_id', 'member_id', 'task_id', 'space', 'worktree', 'base', 'hc_session', 'claude_session_id')
     if (not latest or not saved or saved['delivery'] != launch['delivery']
+            or saved['generation'] != launch['generation']
             or any(latest.get(key) != run.get(key) for key in bound)):
         conn.rollback()
         raise Conflict('launch_generation_changed')
