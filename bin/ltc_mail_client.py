@@ -10,6 +10,10 @@ from ltc_message_broker import Broker, BrokerError, OPERATIONS
 from ltc_mail_signal import mail_signal
 
 
+MAIL_WAIT_LIMIT = 30
+COOK_WAIT_LIMIT = 240
+
+
 def storage_path(db):
     return db.with_name(db.name + '.mail')
 
@@ -40,8 +44,8 @@ def cook_mailbox(db, run_id=None):
     return bind_cook(broker_for(db), db, run_id)
 
 
-def wait(handler, seconds, *, db=None):
-    if type(seconds) is not int or not 0 <= seconds <= 30:
+def wait(handler, seconds, *, db=None, limit=MAIL_WAIT_LIMIT):
+    if type(seconds) is not int or not 0 <= seconds <= limit:
         raise BrokerError('invalid_request')
     deadline = time.monotonic() + seconds
     signal = mail_signal(storage_path(db)) if db is not None and seconds else nullcontext(time.sleep)
@@ -69,7 +73,7 @@ def definition(name):
         'acknowledge': 'Acknowledge a message using the receipt from receive.',
         'status': 'Read the delivery status of a sent message.',
         'peers': 'List known eligible mailbox addresses.',
-        'wait': 'Wait up to 30 seconds for an unread message, without claiming or displaying it.',
+        'wait': f'Wait up to {MAIL_WAIT_LIMIT} seconds for an unread message, without claiming or displaying it.',
     }
     return {'name': name, 'description': descriptions[operation], 'inputSchema': {
         'type': 'object', 'properties': properties, 'required': list(required), 'additionalProperties': False,
@@ -83,5 +87,5 @@ def tool_call(handler, name, args, *, db=None):
         raise BrokerError('invalid_request')
     operation = MAIL_TOOLS[name]
     if operation == 'wait':
-        return wait(handler, args.get('seconds', 30), db=db)
+        return wait(handler, args.get('seconds', MAIL_WAIT_LIMIT), db=db)
     return handler({'operation': operation, **args})

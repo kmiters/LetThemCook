@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from ltc_mail_client import BrokerError, cook_mailbox, wait
+from ltc_mail_client import BrokerError, COOK_WAIT_LIMIT, MAIL_WAIT_LIMIT, cook_mailbox, wait
 from ltc_message_broker import MAX_BODY_BYTES
 
 
@@ -25,13 +25,14 @@ def main():
     acknowledge = operations.add_parser('acknowledge')
     acknowledge.add_argument('message_id')
     acknowledge.add_argument('receipt')
-    operations.add_parser('wait').add_argument('--seconds', type=int, default=30)
+    operations.add_parser('wait').add_argument(
+        '--seconds', type=int, default=MAIL_WAIT_LIMIT, help=f'Wait 0 to {COOK_WAIT_LIMIT} seconds')
     args = vars(parser.parse_args())
     db = args.pop('db').resolve()
     try:
         mailbox = cook_mailbox(db)
         if args['operation'] == 'wait':
-            result = wait(mailbox, args['seconds'], db=db)
+            result = wait(mailbox, args['seconds'], db=db, limit=COOK_WAIT_LIMIT)
         else:
             if args['operation'] == 'send':
                 body = sys.stdin.buffer.read(MAX_BODY_BYTES + 1)
