@@ -160,12 +160,17 @@ def inspect(project_path, worktree_path, base, *, target=None):
     if base_ancestry.returncode not in (0, 1):
         raise ValueError('Could not verify worktree base')
     same = changed_paths_match(project, base, head, main_head)
-    return {'project': str(project), 'worktree': str(worktree), 'branch': branch,
-            'main_commit': main_head, 'worktree_commit': head, 'base_commit': base,
-            'dirty': bool(dirty), 'dirty_entries': paths[:30], 'dirty_entries_truncated': len(paths) > 30,
-            'commit_on_main': ancestry.returncode == 0, 'base_in_history': base_ancestry.returncode == 0,
-            'changed_paths_match_main': same,
-            'safe_to_remove': not dirty and ancestry.returncode == 0 and base_ancestry.returncode == 0 and same}
+    result = {
+        'project': str(project), 'worktree': str(worktree), 'branch': branch,
+        'main_commit': main_head, 'worktree_commit': head, 'base_commit': base,
+        'dirty': bool(dirty), 'dirty_entries': paths[:30], 'dirty_entries_truncated': len(paths) > 30,
+        'commit_on_main': ancestry.returncode == 0, 'base_in_history': base_ancestry.returncode == 0,
+        'changed_paths_match_main': same,
+        'safe_to_remove': not dirty and ancestry.returncode == 0 and base_ancestry.returncode == 0 and same,
+    }
+    if target is not None:
+        result['worktree_head_tree'] = git(project, 'rev-parse', '--verify', head + '^{tree}').stdout.decode().strip()
+    return result
 
 
 def default_branch(project):

@@ -415,7 +415,7 @@ def run_command(db, args):
             try:
                 project = select_checkout(conn, run)
                 if args.command == 'finalize' and not saved:
-                    raise ValueError('Record explicit acceptance before finalization')
+                    raise ValueError('Record explicit acceptance with cook_authorize before finalization')
                 if saved and saved['completed_at'] and args.command == 'finalize':
                     if (args.source_commit, args.target_after) != (saved['source_commit'], saved['target_after']):
                         raise ValueError('This Cook run was finalized for a different integration')

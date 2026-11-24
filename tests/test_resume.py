@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,43 @@ else: print(json.dumps({'address':'t-new', 'first_message':{'sent':True}}))
         with sqlite3.connect(self.db) as conn:
             conn.execute('UPDATE cook_runs SET worktree=? WHERE id=1', (str(self.project),))
         self.assertNotEqual(self.call().returncode, 0)
+
+    def test_live_done_diagnosis_requires_identity_and_preserves_work_until_exit(self):
+        (self.worktree / 'local').write_text('untracked work')
+        self.info.update(state='live', status={'state': 'done'})
+        self.info['labels']['ltc.task'] = 'other'
+        self.write_info()
+        mismatched = self.call()
+        self.assertIn('identity does not match', mismatched.stderr)
+        self.assertNotIn('mail_send', mismatched.stderr)
+
+        self.info['labels']['ltc.task'] = '1'
+        self.write_info()
+        live_done = self.call()
+        self.assertNotEqual(live_done.returncode, 0)
+        self.assertIn('still live (agent done)', live_done.stderr)
+        self.assertIn('mail_send', live_done.stderr)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM cook_runs').fetchone()[0], 1)
+        calls = [json.loads(line)[0] for line in (self.root / 'log').read_text().splitlines()]
+        self.assertEqual(calls, ['get', 'get'])
+
+        self.info['state'] = 'finished'
+        self.write_info()
+        # Simulate another CLI invocation holding the same per-task lock.
+        lock_path = self.db.with_name(self.db.name + '.launch-locks') / '1'
+        with lock_path.open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            concurrent = self.call()
+            self.assertNotEqual(concurrent.returncode, 0)
+            self.assertEqual(json.loads(concurrent.stderr)['error'], 'launch_in_progress')
+
+        resumed = self.call()
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual((self.worktree / 'file').read_text(), 'unfinished work')
+        self.assertEqual((self.worktree / 'local').read_text(), 'untracked work')
+        calls = [json.loads(line)[0] for line in (self.root / 'log').read_text().splitlines()]
+        self.assertEqual(calls, ['get', 'get', 'get', 'run'])
 
     def test_resume_compacts_repeated_sections_without_losing_text(self):
         shared = 'A long identical requirement that must remain recoverable in both sections.'

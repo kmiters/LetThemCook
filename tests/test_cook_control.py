@@ -766,6 +766,24 @@ runpy.run_path(path, run_name='__main__')
         self.assertEqual(batch['batch_id'], 1)
         self.assertTrue(batch['results'][0]['reconciled'])
 
+    def test_existing_head_requires_acceptance_and_finalizes_without_structured_report_tree(self):
+        self.managed()
+        target = 'refs/heads/main'
+        check = self.managed_command('check', '--target=' + target)
+        head = check['worktree_commit']
+        tree = check['worktree_head_tree']
+        self.assertEqual(tree, self.git('rev-parse', 'HEAD^{tree}', checkout=self.worktree))
+        self.assertEqual(check['target_commit'], head)
+        refusal = self.finalize(head, ok=False)
+        self.assertIn('cook_authorize', refusal['reason'])
+        self.assertTrue(self.worktree.exists())
+        self.assertEqual([c['args'][0] for c in self.commands()], ['get'])
+
+        self.assertEqual(self.authorize(tree)['state'], 'authorized')
+        self.done()
+        self.assertEqual(self.finalize(head)['state'], 'completed')
+        self.assertEqual(self.git('rev-parse', target), head)
+
     def test_confirmed_release_closes_cook_and_removes_only_managed_resources(self):
         source, target = self.prepare_integration()
         self.assertNotEqual(self.git('rev-parse', 'refs/heads/main'), source)
@@ -1221,7 +1239,10 @@ runpy.run_path(path, run_name='__main__')
             return json.loads(output)['report_id']
 
         report_id = report('Reviewed', 'tests passed, source tree ' + source_tree)
-        self.assertEqual(invoke('check', run_id=1, target=target)['target_commit'], target_before)
+        staged_check = invoke('check', run_id=1, target=target)
+        self.assertEqual(staged_check['target_commit'], target_before)
+        self.assertEqual(staged_check['worktree_head_tree'], self.git('rev-parse', target_before + '^{tree}'))
+        self.assertNotEqual(staged_check['worktree_head_tree'], source_tree)
         authority = dict(run_id=1, report_id=report_id, approval='fixture-acceptance', source_tree=source_tree,
                          target=target, target_before=target_before)
         with sqlite3.connect(self.db) as conn:

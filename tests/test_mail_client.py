@@ -193,3 +193,23 @@ class MailClientTest(unittest.TestCase):
             finally:
                 foreign.terminate()
                 foreign.wait(timeout=3)
+
+    def test_core_lock_permission_error_has_safe_retry_hint(self):
+        hc = self.root / 'hc'
+        original = hc.read_text()
+        for message, expected in (
+            ('cannot open core lock: Operation not permitted (os error 1)', 'herdr_core_lock_access_denied'),
+            ('another core failure', 'endpoint_unavailable'),
+        ):
+            with self.subTest(message=message):
+                diagnostic = json.dumps({'error': {'kind': 'unavailable', 'message': message,
+                                                   'hint': 'private state directory'}})
+                hc.write_text(f'#!{sys.executable}\nimport sys\nprint({diagnostic!r}, file=sys.stderr)\nsys.exit(5)\n')
+                result = self.cook(1, 'wait', '--seconds', '0')
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout), {'error': expected})
+                self.assertNotIn('private state directory', result.stdout + result.stderr)
+                self.assertEqual('harness approval flow' in result.stderr,
+                                 expected == 'herdr_core_lock_access_denied')
+        hc.write_text(original)
+        self.assertEqual(self.cook_ok(1, 'wait', '--seconds', '0'), {'mail_pending': False})

@@ -94,7 +94,7 @@ The board card shows the latest outcome. The ticket and `ltc-db task show` inclu
 
 For a project with independent review enabled, the Cook stages the reviewed changes in its managed worktree and includes `--source-tree TREE` in the report ready for acceptance. Use the full ID from `git write-tree`. LTC checks the acknowledged launch and Git worktree identity and requires the index and tracked checkout to match. Untracked and ignored content is excluded. Continue using ordinary reports for questions, blockers and legacy launches. If resubmitting changed work, use a new report that describes the revised change and checks.
 
-When the Chef reads a ready report in an enabled project, it calls `review_result` with the report ID. Equivalent commands from the bound Chef terminal are:
+In both `advisory` and `required` mode, the Chef calls `review_result` with the report ID before presenting the result. If the report lacks a submitted tree, request a versioned report from the Cook first. Advisory mode allows the Chef to present the result with a diagnosed review limitation after the attempt. Required mode requires a completed review of that exact report and tree before the Chef requests acceptance. Equivalent commands from the bound Chef terminal are:
 
 ```sh
 bin/ltc-review my-app 8
@@ -160,6 +160,8 @@ The snapshot uses the same run scoping as `ltc-status`. It verifies each termina
 For opt-in P0 routing, recorded decisions and verified profile changes, see the [routing pilot protocol](routing-pilot.md).
 
 If the Cook has stopped and the task still needs work, update the brief with what the next session needs. From the verified Chef terminal, in the same registry and recorded Herdr session, run `bin/ltc-resume RUN_ID` using the latest run for that worktree. Keep the previous terminal record available. Resume verifies labels, worktree ownership and a `finished` state before recording a new run in the same worktree. It refuses an unknown or missing predecessor terminal and an `HC_SOCKET` override. Repeating a resume from the same predecessor reconciles its already-reserved successor. Use the newest run as the predecessor for a new generation. Check any intentionally detached processes separately.
+
+For a live terminal with agent state `done`, send the changed requirement to the same `cook:RUN_ID` using `mail_send`. Check delivery with `mail_status`. Herdr Core 0.1.21 can automatically wake the Cook after it reports `idle`. If it stays `done`, ask the user to bring up the verified Cook terminal and ask the Cook in its existing conversation to read and acknowledge its assigned mailbox. Keep the follow-up in the mailbox and preserve the worktree while waiting. If the user instead chooses to end the conversation, have the Cook save its work and report, check for detached processes, then exit normally. Once Herdr reports that same terminal as `finished`, update the task brief with any pending follow-up and use guarded resume. Mail queued for the previous run stays in its mailbox. Automated recovery from `done` requires a Herdr operation that checks the state when delivering input.
 
 Newer runs reuse the recorded role, harness, profile, model and effort even if the profile changes. Runs predating roles resume as generic. Null settings use the CLI defaults. Historical Codex-only runs resolve their saved profile against the selected config. Supply the original `--config PATH` if the mapping changed. Every resumed Cook gets the current task brief.
 
@@ -240,7 +242,11 @@ bin/ltc-cook-control cache-seal --recipe='How to reconstruct these files from pi
 
 ### Chef MCP connection for managed finalization
 
-Use `check` with the exact target before recording acceptance and again after the Cook integrates the approved commit. The targeted result includes `target_commit` and `worktree_commit`. Its `safe_to_remove` field uses the legacy current-tip check. The managed receipt and its phase timestamps are available through `cook_finalization_status`. Call `cook_authorize` after the user accepts the identified report, tree and target, then relay the scoped authorization to the Cook. After verifying the integrated result, recording the outcome and marking the task done, call `cook_finalize` with the verified commit IDs. The project-bound tools verify the active Chef, project, Space, task and member using the configured registry. They run fixed commands and reject extra fields.
+Use `check` with the exact target before recording acceptance and again after the Cook integrates the approved commit. The targeted result includes `target_commit`, `worktree_commit` and `worktree_head_tree`. For an already committed result, review the HEAD tree against the report and target. For a staged result, use the reviewed index tree supplied by the Cook. The `safe_to_remove` field uses the legacy current-tip check.
+
+The `cook_authorize` tool always requires a `source_tree` argument and checks it against any tree submitted with the report. Its database gate requires a submitted tree and completed review in `required` mode. The Chef follows the versioned report and review procedure in both `advisory` and `required` mode before presenting the result. [Independent Cook review](#independent-cook-review)
+
+Call `cook_authorize` after the user accepts the identified report, tree and target, then relay the scoped authorization to the Cook. After verifying the integrated result, recording the outcome and marking the task done, call `cook_finalize` with the verified commit IDs. The managed receipt and its phase timestamps are available through `cook_finalization_status`. The project-bound tools verify the active Chef, project, Space, task and member using the configured registry. They run fixed commands and reject extra fields.
 
 | MCP tool | Fields | Fixed CLI route |
 | --- | --- | --- |
