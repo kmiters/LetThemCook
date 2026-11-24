@@ -17,7 +17,6 @@ import time
 from ltc_endpoint import chef_binding
 from ltc_pilot_evidence import record_acknowledgment
 from ltc_status import terminal_env
-from ltc_usage_provenance import cook_command, enabled as usage_provenance_enabled
 from ltc_workspace import member_for_task, member_label_matches
 from ltc_worktree import (ORIGIN_MARKER, directory_identity, exclude_runtime, git, git_dir, path_is_absent,
                           project_identity, record_creation, registered_worktrees)
@@ -51,6 +50,8 @@ def setup(conn):
         id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
         code TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
+    conn.execute('CREATE TABLE IF NOT EXISTS cook_start_claims (run_id INTEGER PRIMARY KEY, delivery TEXT NOT NULL)')
+    conn.execute('CREATE TABLE IF NOT EXISTS cook_start_bindings (run_id INTEGER PRIMARY KEY, binding TEXT NOT NULL)')
 
 
 @contextmanager
@@ -299,6 +300,9 @@ class Launch:
                     raise Conflict('chef_binding_changed')
             except ValueError as error:
                 raise Conflict('chef_binding_changed') from error
+        if fields.get('terminal_intent_at') is not None:
+            self.conn.execute('INSERT OR REPLACE INTO cook_start_bindings(run_id, binding) VALUES (?,?)',
+                              (self.id, json.dumps(self.binding)))
         update(self.conn, self.id, **fields)
         self.conn.commit()
         self.saved.update(fields)
@@ -424,9 +428,6 @@ class Launch:
             self.conn.execute("""UPDATE pilot_launch_receipts SET dispatch_requested_at=
                 strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE run_id=?""", (self.id,))
             self.conn.commit()
-        if usage_provenance_enabled(self.run['harness']):
-            db = self.conn.execute('PRAGMA database_list').fetchone()[2]
-            command = cook_command(db, self.run['harness'], command)
         receipt = prepare_request_receipt(self.conn, self.saved)
         self.save(stage='terminal_requested', terminal_intent_at=time.time(), request_receipt=receipt)
         try:
@@ -458,7 +459,11 @@ class Launch:
                 os.fsync(receipt_fd)
             finally:
                 os.close(receipt_fd)
-            terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
+            db = self.conn.execute('PRAGMA database_list').fetchone()[2]
+            wrapper = Path(__file__).resolve().with_name('ltc_passive_start.py')
+            terminal = json.loads(self.call([*cmd, '--', sys.executable, str(wrapper), db, str(self.id),
+                                             self.saved['delivery'], json.dumps(self.binding), *command],
+                                            env=terminal_env(self.run)))
             if self.binding is not None:
                 self.conn.commit()
         except FileNotFoundError:

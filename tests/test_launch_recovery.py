@@ -82,7 +82,7 @@ os.execv(argv[0], argv)
 from pathlib import Path
 root = Path(os.environ['FIXTURE'])
 cmd, *args = sys.argv[1:]
-if cmd == 'get' and args == [os.environ.get('HC_TERMINAL_ID')] and args[0].startswith('chef'):
+if cmd == 'get' and len(args) == 1 and args[0].startswith('chef'):
     if os.environ.get('HC_REBIND_SPACE'):
         with sqlite3.connect(os.environ['LTC_DB']) as conn:
             conn.execute('UPDATE projects SET space=?', (os.environ['HC_REBIND_SPACE'],))
@@ -126,7 +126,11 @@ else:
         except sqlite3.OperationalError:
             (root / 'mail-locked').touch()
     flags = args[:args.index('--')]
-    (root / 'launch-argv').write_text(json.dumps(args[args.index('--') + 1:]))
+    command = args[args.index('--') + 1:]
+    if len(command) > 1 and command[1].endswith('ltc_passive_start.py'):
+        (root / 'passive-argv').write_text(json.dumps(command))
+        command = command[6:]
+    (root / 'launch-argv').write_text(json.dumps(command))
     labels = dict(flags[i+1].split('=', 1) for i, value in enumerate(flags) if value == '--label')
     run = labels['ltc.run']
     (root / (run + '.called')).touch(exist_ok=False)
@@ -596,6 +600,108 @@ else:
         self.assertTrue((self.root / 'binding-locked').exists())
         self.assertTrue((self.root / 'mail-locked').exists())
         self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
+
+    def test_passive_start_rechecks_binding_and_runs_once(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        self.assertEqual(command[1], str(BIN / 'ltc_passive_start.py'))
+        (self.root / 'codex').unlink()
+        self.script('codex', """import os
+from pathlib import Path
+Path(os.environ['FIXTURE'], 'harness-started').touch()
+""")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE watch_targets SET chef='chef-new'")
+        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+                               capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE watch_targets SET chef='chef'")
+        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'harness-started').exists())
+        (self.root / 'harness-started').unlink()
+        duplicate = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+                                   capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+
+    def test_passive_migration_rejects_changed_mail_after_launcher_death(self):
+        self.prepare_space_migration()
+        (self.root / 'codex').unlink()
+        self.script('codex', """import os
+from pathlib import Path
+Path(os.environ['FIXTURE'], 'harness-started').touch()
+""")
+        with subprocess.Popen([BIN / 'ltc-resume', '1'], env=self.env | {'HC_FAULT': 'pause'},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as parent:
+            try:
+                self.poll_for(self.root / 't2.terminal')
+                parent.kill()
+                (self.root / 'release').touch()
+                parent.communicate(timeout=15)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.communicate(timeout=15)
+        command = json.loads((self.root / 'passive-argv').read_text())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE watch_targets SET chef='chef-new'")
+        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+                               capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE watch_targets SET chef='chef'")
+        mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
+        with sqlite3.connect(mailbox) as conn:
+            conn.execute("""INSERT INTO messages(id,sender,recipient,request_key,kind,body,queued_at)
+                VALUES ('new-message','cook:1','chef:1','after-review','information','changed',1)""")
+        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+
+    def test_passive_migration_starts_after_valid_review(self):
+        self.prepare_space_migration()
+        resumed = self.command('ltc-resume', '1')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        self.script('codex', """import os
+from pathlib import Path
+Path(os.environ['FIXTURE'], 'harness-started').touch()
+""")
+        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'harness-started').exists())
+
+    def test_passive_resume_rechecks_previous_terminal(self):
+        self.cook()
+        path = self.root / 't1.terminal'
+        terminal = json.loads(path.read_text())
+        path.write_text(json.dumps({**terminal, 'state': 'finished'}))
+        resumed = self.command('ltc-resume', '1')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        self.script('codex', """import os
+from pathlib import Path
+Path(os.environ['FIXTURE'], 'harness-started').touch()
+""")
+        path.write_text(json.dumps({**terminal, 'state': 'live'}))
+        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+                               capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+        path.write_text(json.dumps({**terminal, 'state': 'finished'}))
+        valid = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertTrue((self.root / 'harness-started').exists())
 
     def test_resume_retry_holds_binding_through_herdr_request(self):
         self.prepare_space_migration()
