@@ -368,6 +368,44 @@ else:
         result = self.command('ltc-resume', '1')
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_migration_requires_chef_process_origin_for_cli_and_tool(self):
+        self.prepare_space_migration(review=False)
+        mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
+        with sqlite3.connect(mailbox) as conn:
+            conn.execute("""INSERT INTO messages(id,sender,recipient,request_key,kind,body,queued_at)
+                VALUES ('private-message','cook:1','chef:1','request','information','private-review-body',1)""")
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+        fingerprint = json.loads(page.stdout)['fingerprint']
+        self.assertIn('private-review-body', page.stdout)
+        chef = json.loads(self.env['TEST_CHEF'])
+        for pid in (None, 99999999):
+            invalid = dict(chef)
+            if pid is None:
+                invalid.pop('pid')
+            else:
+                invalid['pid'] = pid
+            env = self.env | {'TEST_CHEF': json.dumps(invalid)}
+            for args in (('--review-page', '0'), ('--confirm-review', fingerprint), ()):
+                result = self.command('ltc-resume', *args, '1', env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('private-review-body', result.stdout + result.stderr)
+            for name, fields in (('migration_inspect', {'run_id': 1, 'review_page': 0}),
+                                 ('migration_confirm', {'run_id': 1, 'confirm_review': fingerprint}),
+                                 ('resume', {'run_id': 1})):
+                request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                           'params': {'name': name, 'arguments': fields}}
+                result = subprocess.run([sys.executable, '-I', str(BIN / 'ltc_chef_tools.py'),
+                                         'codex', str(self.db), 'app', str(self.project)],
+                                        input=json.dumps(request) + '\n', env=env, text=True,
+                                        capture_output=True, timeout=15, check=True)
+                self.assertTrue(json.loads(result.stdout)['result']['isError'])
+                self.assertNotIn('private-review-body', result.stdout + result.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        self.assertEqual(self.sql('SELECT confirmed FROM migration_reviews'), [(0,)])
+        self.assertEqual(self.command('ltc-resume', '--confirm-review', fingerprint, '1').returncode, 0)
+        self.assertEqual(self.command('ltc-resume', '1').returncode, 0)
+
     def test_migration_blocks_uninspectable_active_approval(self):
         self.prepare_space_migration(review=False)
         page = self.command('ltc-resume', '--review-page', '0', '1')
@@ -525,11 +563,11 @@ else:
         chef = json.loads(self.env['TEST_CHEF'])
         chef['labels']['herdr.space'] = 'sp-third'
 
-        def rebind(conn, project_id, address):
+        def rebind(conn, project_id, address, **kwargs):
             with conn:
                 conn.execute("UPDATE projects SET space='sp-third' WHERE id=?", (project_id,))
                 conn.execute("UPDATE watch_targets SET space='sp-third' WHERE project_id=?", (project_id,))
-            return original(conn, project_id, address)
+            return original(conn, project_id, address, **kwargs)
 
         with patch.dict(os.environ, self.env | {'TEST_CHEF': json.dumps(chef)}, clear=True), \
                 patch.object(sys, 'argv', ['ltc-resume', '1']), \

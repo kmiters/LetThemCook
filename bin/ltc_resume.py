@@ -12,6 +12,7 @@ from ltc_claude_session import confirm_transcript
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run,
                         matches, recover_prepared_request, reject, reserve, routed, setup, task_lock, update)
+from ltc_message_binding import verify_process_origin
 from ltc_harness import CookRoute, resolve_route
 from ltc_pilot_evidence import (record_inputs,
                                 verify_profile_rollback, verify_short_assignment)
@@ -157,7 +158,13 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         migration.setup(conn)
         migration.review_setup(conn)
     try:
-        binding = verify_callback(conn, run['project_id'], chef)
+        if migrating or args.review_page is not None or args.confirm_review:
+            binding, terminal = verify_callback(conn, run['project_id'], chef, with_terminal=True)
+            if type(terminal.get('pid')) is not int or terminal['pid'] <= 1:
+                raise ValueError('Chef terminal process identity is unavailable')
+            verify_process_origin(terminal)
+        else:
+            binding = verify_callback(conn, run['project_id'], chef)
         with conn:
             conn.execute('BEGIN IMMEDIATE')
             if binding[2] != run['current_space'] or chef_binding(conn, run['project_id']) != binding:

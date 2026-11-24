@@ -11,7 +11,7 @@ def bind_chef(env, space):
         chef = env['HC_TERMINAL_ID']
         conn.execute('INSERT OR REPLACE INTO watch_targets VALUES (?,?,?,?)',
                      (project, chef, env.get('HC_SESSION') or 'default', space))
-    env['TEST_CHEF'] = json.dumps({'address': chef, 'state': 'live', 'labels': {
+    env['TEST_CHEF'] = json.dumps({'address': chef, 'state': 'live', 'pid': os.getpid(), 'labels': {
         'ltc.chef.registry': token, 'ltc.chef.project': str(project), 'herdr.space': space}})
 
 
