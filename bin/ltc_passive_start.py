@@ -45,6 +45,8 @@ def main():
         if (terminal.get('address') != address or terminal.get('state') != 'live'
                 or not matches(terminal, run, saved, token)):
             raise ValueError('Terminal identity changed')
+        if type(terminal.get('pid')) is not int or terminal['pid'] <= 1:
+            raise ValueError('Terminal process identity is unavailable')
         verify_process_origin(terminal)
         project, _ = verify_scope(conn, run)
         launcher = Launch(conn, None, run, saved, project, token, binding[0] if binding else None,

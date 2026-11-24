@@ -104,7 +104,10 @@ elif cmd == 'get':
         print(json.dumps({'error': {'kind': 'unavailable', 'message': message,
                                     'hint': 'private fixture detail'}}), file=sys.stderr)
         sys.exit(5)
-    print((root / (args[0] + '.terminal')).read_text())
+    terminal = json.loads((root / (args[0] + '.terminal')).read_text())
+    if os.environ.get('HC_TERMINAL_PID'):
+        terminal['pid'] = int(os.environ['HC_TERMINAL_PID'])
+    print(json.dumps(terminal))
 elif cmd == 'ls':
     filters = dict(args[i+1].split('=', 1) for i, flag in enumerate(args) if flag == '--label')
     terminals = [json.loads(path.read_text()) for path in root.glob('*.terminal')]
@@ -365,6 +368,27 @@ else:
         result = self.command('ltc-resume', '1')
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_migration_blocks_uninspectable_active_approval(self):
+        self.prepare_space_migration(review=False)
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+        fingerprint = json.loads(page.stdout)['fingerprint']
+        mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
+        with sqlite3.connect(mailbox) as conn:
+            conn.execute("""INSERT INTO approvals(id,sender,recipient,request_key,payload_hash,expires,used)
+                VALUES ('approval','chef:1','cook:1','request','private-hash',?,0)""",
+                         (int(time.time()) + 3600,))
+        for args in (('--review-page', '0'), ('--confirm-review', fingerprint), ()):
+            result = self.command('ltc-resume', *args, '1')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('uninspectable active approval', result.stderr)
+            self.assertNotIn('private-hash', result.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        with sqlite3.connect(mailbox) as conn:
+            conn.execute('UPDATE approvals SET expires=0')
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+
     def test_space_migration_refuses_unavailable_mailbox(self):
         self.prepare_space_migration()
         mailbox = self.db.with_name(self.db.name + '.mail') / 'messages.sqlite'
@@ -610,20 +634,30 @@ else:
 from pathlib import Path
 Path(os.environ['FIXTURE'], 'harness-started').touch()
 """)
+        no_pid = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(no_pid.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
+        worker_env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())}
+        foreign = subprocess.run(command, cwd=self.tree(),
+                                 env=worker_env | {'HC_TERMINAL_PID': '99999999'},
+                                 capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(foreign.returncode, 0)
+        self.assertFalse((self.root / 'harness-started').exists())
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE watch_targets SET chef='chef-new'")
-        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+        stale = subprocess.run(command, cwd=self.tree(), env=worker_env,
                                capture_output=True, text=True, timeout=15)
         self.assertNotEqual(stale.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE watch_targets SET chef='chef'")
-        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+        result = subprocess.run(command, cwd=self.tree(), env=worker_env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'harness-started').exists())
         (self.root / 'harness-started').unlink()
-        duplicate = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1'},
+        duplicate = subprocess.run(command, cwd=self.tree(), env=worker_env,
                                    capture_output=True, text=True, timeout=15)
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
@@ -649,7 +683,7 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         command = json.loads((self.root / 'passive-argv').read_text())
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE watch_targets SET chef='chef-new'")
-        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
                                capture_output=True, text=True, timeout=15)
         self.assertNotEqual(stale.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
@@ -659,7 +693,7 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         with sqlite3.connect(mailbox) as conn:
             conn.execute("""INSERT INTO messages(id,sender,recipient,request_key,kind,body,queued_at)
                 VALUES ('new-message','cook:1','chef:1','after-review','information','changed',1)""")
-        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
                                 capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
@@ -674,7 +708,7 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
 from pathlib import Path
 Path(os.environ['FIXTURE'], 'harness-started').touch()
 """)
-        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+        result = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'harness-started').exists())
@@ -693,12 +727,12 @@ from pathlib import Path
 Path(os.environ['FIXTURE'], 'harness-started').touch()
 """)
         path.write_text(json.dumps({**terminal, 'state': 'live'}))
-        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+        stale = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
                                capture_output=True, text=True, timeout=15)
         self.assertNotEqual(stale.returncode, 0)
         self.assertFalse((self.root / 'harness-started').exists())
         path.write_text(json.dumps({**terminal, 'state': 'finished'}))
-        valid = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2'},
+        valid = subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
                                capture_output=True, text=True, timeout=15)
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertTrue((self.root / 'harness-started').exists())
@@ -943,7 +977,26 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
                     CODEX_HOME=str(self.root / 'codex-data'),
                     CLAUDE_CONFIG_DIR=str(self.root / 'claude-data'))
 
-    def usage_hooks(self, harness):
+    def usage_hooks(self, harness, *, disabled=False):
+        passive = self.root / 'passive-argv'
+        if passive.exists():
+            command = json.loads(passive.read_text())
+            run_id = int(command[3])
+            worktree, address = self.sql('SELECT worktree,terminal FROM cook_runs WHERE id=?', run_id)[0]
+            executable = self.root / harness
+            executable.unlink()
+            self.script(harness, """import json, os, sys
+from pathlib import Path
+Path(os.environ['FIXTURE'], 'launch-argv').write_text(json.dumps(sys.argv))
+""")
+            env = self.env | self.usage_env() | {'HC_TERMINAL_ID': address,
+                                                  'HC_TERMINAL_PID': str(os.getpid())}
+            if disabled:
+                env['LTC_USAGE_PROVENANCE'] = '0'
+            result = subprocess.run(command, cwd=worktree, env=env, text=True,
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            passive.unlink()
         argv = json.loads((self.root / 'launch-argv').read_text())
         if harness == 'claude':
             hooks = json.loads(argv[argv.index('--settings') + 1])['hooks']
@@ -1143,7 +1196,7 @@ print(json.dumps(UsageIndex(ttl=0, attribution_db=sys.argv[1]).snapshot()))
     def test_usage_can_be_disabled_for_a_new_cook(self):
         code, run = self.cook('1', **(self.usage_env() | {'LTC_USAGE_PROVENANCE': '0'}))
         self.assertEqual(code, 0, run)
-        self.assertEqual(self.usage_hooks('codex'), {})
+        self.assertEqual(self.usage_hooks('codex', disabled=True), {})
         self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name LIKE 'usage_%'"), [])
 
     @unittest.skipUnless(HAS_USAGE, 'requires the #97 adapter and UsageIndex')

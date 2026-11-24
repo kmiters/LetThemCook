@@ -151,6 +151,7 @@ def review_setup(conn):
 def review_snapshot(conn, run):
     import hashlib
     import json
+    import time
 
     ids = []
     current = run['id']
@@ -169,6 +170,10 @@ def review_snapshot(conn, run):
         current = row['resumed_from']
     addresses = ['cook:' + str(i) for i in ids]
     placeholders = ','.join('?' for _ in addresses)
+    if conn.execute(f'''SELECT 1 FROM migration_mail.approvals
+        WHERE (sender IN ({placeholders}) OR recipient IN ({placeholders}))
+        AND used=0 AND expires>? LIMIT 1''', (*addresses, *addresses, int(time.time()))).fetchone():
+        raise ValueError('An uninspectable active approval must be resolved before migration review')
     entries = []
     for table, columns in (
             ('messages', 'sequence,id,sender,recipient,request_key,kind,body,approval_id,queued_at,attempts,lease_hash,lease_generation,lease_until,acknowledged_at'),
