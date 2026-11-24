@@ -143,10 +143,6 @@ else:
             if (root / 'release').exists():
                 break
             time.sleep(.025)
-    if mode == 'db':
-        with sqlite3.connect(os.environ['LTC_DB']) as conn:
-            conn.execute('''CREATE TRIGGER reject_receipt BEFORE UPDATE OF terminal ON cook_runs
-                BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END''')
     print('malformed JSON' if mode == 'lost' else json.dumps(terminal))
 """)
         self.command('ltc-db', 'project', 'add', 'app', str(self.project), '--space', 'sp')
@@ -279,10 +275,17 @@ else:
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
             try:
                 self.poll_for(self.root / 't1.terminal')
-                self.assertEqual(self.cook('2')[0], 0)
-                code, duplicate = self.cook('1', 'alternate')
-                self.assertEqual((code, duplicate['error'], duplicate['run_id']), (1, 'launch_in_progress', 1))
-                self.assertFalse(self.tree('alternate').exists())
+                with subprocess.Popen([BIN / 'ltc-cook', 'app', '2'], env=self.env, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second:
+                    try:
+                        code, duplicate = self.cook('1', 'alternate')
+                        self.assertEqual((code, duplicate['error'], duplicate['run_id']), (1, 'launch_in_progress', 1))
+                        self.assertFalse(self.tree('alternate').exists())
+                    finally:
+                        (self.root / 'release').touch()
+                        second_stdout, second_stderr = second.communicate(timeout=15)
+                    self.assertEqual(second.returncode, 0, second_stderr)
+                    self.assertEqual(json.loads(second_stdout)['run_id'], 2)
             finally:
                 (self.root / 'release').touch()
                 stdout, stderr = first.communicate(timeout=10)
@@ -790,11 +793,20 @@ else:
         self.assertTrue(self.tree().exists())
 
     def test_space_migration_refuses_unfinished_finalization_intent(self):
-        self.prepare_space_migration()
+        self.prepare_space_migration(review=False)
         with sqlite3.connect(self.db) as conn:
             conn.execute('''CREATE TABLE cook_finalizations(run_id INTEGER, terminal_intent_at TEXT,
                             removal_intent_at TEXT, cache_intent_at TEXT)''')
             conn.execute("INSERT INTO cook_finalizations VALUES (1, NULL, 'prepared', NULL)")
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+        data = json.loads(page.stdout)
+        while not data['complete']:
+            page = self.command('ltc-resume', '--review-page', str(data['next_offset']), '1')
+            self.assertEqual(page.returncode, 0, page.stderr)
+            data = json.loads(page.stdout)
+        confirmation = self.command('ltc-resume', '--confirm-review', data['fingerprint'], '1')
+        self.assertEqual(confirmation.returncode, 0, confirmation.stderr)
         result = self.command('ltc-resume', '1')
         self.assertIn('finalization is closing resources', result.stderr)
         self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
@@ -1147,7 +1159,10 @@ else:
         self.assertEqual(len(list(self.root.glob('*.called'))), 1)
 
     def test_failed_sqlite_receipt_can_be_recovered_without_replaying_terminal(self):
-        code, failed = self.cook(HC_FAULT='db')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('''CREATE TRIGGER reject_receipt BEFORE UPDATE OF terminal ON cook_runs
+                BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END''')
+        code, failed = self.cook()
         self.assertEqual((code, failed['error']), (1, 'registry_update_failed'))
         self.assertEqual(self.sql('SELECT stage FROM cook_launches'), [('terminal_requested',)])
         self.sql('DROP TRIGGER reject_receipt')
