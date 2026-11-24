@@ -11,7 +11,7 @@ from pathlib import Path
 from ltc_claude_session import confirm_transcript
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run,
-                        matches, recover_prepared_request, reject, reserve, routed, setup, task_lock, update)
+                        matches, recover_prepared_request, recover_refused_attempt, reject, reserve, routed, setup, task_lock, update)
 from ltc_message_binding import verify_process_origin
 from ltc_harness import CookRoute, resolve_route
 from ltc_pilot_evidence import (record_inputs,
@@ -210,6 +210,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         elif latest['space'] != run['space']:
             raise ValueError('Successor scope does not match its predecessor')
         successor = recover_prepared_request(conn, latest, successor)
+        successor = recover_refused_attempt(conn, latest, successor, run['token'], binding)
         if successor['terminal_intent_at'] or successor['ack_at']:
             return execute_resume(conn, fd, args, run, latest, successor, project, chef, member, binding=binding)
     else:

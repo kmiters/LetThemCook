@@ -172,6 +172,62 @@ def recover_prepared_request(conn, run, launch):
     return lookup(conn, run['id'])
 
 
+def recover_refused_attempt(conn, run, launch, token, binding):
+    """Replace only a finished, identity-verified attempt that never spawned."""
+    if not launch or not launch['terminal_intent_at'] or launch['ack_at']:
+        return launch
+    attempt = conn.execute('''SELECT * FROM cook_start_attempts
+        WHERE run_id=? AND generation=? AND delivery=? AND state='refused_unstarted' ''',
+        (run['id'], launch['generation'], launch['delivery'])).fetchone()
+    if not attempt:
+        return launch
+    attempt = dict(attempt)
+    address = attempt['terminal']
+    try:
+        terminal = json.loads(subprocess.run(['hc', 'get', address], env=terminal_env(run),
+            capture_output=True, text=True, check=True, timeout=10).stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Conflict('refused_terminal_unverified') from error
+    if (terminal.get('address') != address or terminal.get('state') != 'finished'
+            or not matches(terminal, run, launch, token)):
+        raise Conflict('refused_terminal_unverified')
+    latest, saved = checked_write(conn, run, launch)
+    try:
+        _, status = verify_scope(conn, latest)
+        if (status in ('done', 'cancelled') or latest['terminal'] not in (None, address)
+                or saved['ack_at'] or saved['blocked']):
+            raise Conflict('refused_attempt_changed')
+        if conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0] != token:
+            raise Conflict('registry_identity_changed')
+        old_binding = conn.execute('SELECT binding FROM cook_start_bindings WHERE run_id=?', (run['id'],)).fetchone()
+        if not old_binding or (json.loads(old_binding[0]) is not None and binding is None):
+            raise Conflict('chef_binding_unverified')
+        if binding is not None and chef_binding(conn, run['project_id']) != binding:
+            raise Conflict('chef_binding_changed')
+        row = conn.execute('''SELECT state,delivery,terminal FROM cook_start_attempts
+            WHERE run_id=? AND generation=?''', (run['id'], saved['generation'])).fetchone()
+        if not row or tuple(row) != ('refused_unstarted', saved['delivery'], address):
+            raise Conflict('refused_attempt_changed')
+        terminal = json.loads(subprocess.run(['hc', 'get', address], env=terminal_env(run),
+            capture_output=True, text=True, check=True, timeout=10).stdout)
+        if (terminal.get('address') != address or terminal.get('state') != 'finished'
+                or not matches(terminal, latest, saved, token)):
+            raise Conflict('refused_terminal_unverified')
+        # A late ACK or terminal receipt is fenced by checked_write's generation check.
+        conn.execute('DELETE FROM cook_start_claims WHERE run_id=? AND delivery=?',
+                     (run['id'], saved['delivery']))
+        conn.execute("""UPDATE cook_runs SET terminal=NULL, launch_state='starting', detail=NULL,
+            updated_at=CURRENT_TIMESTAMP WHERE id=?""", (run['id'],))
+        update(conn, run['id'], generation=saved['generation'] + 1, stage='git_ready',
+               terminal_intent_at=None, terminal_at=None, harness_at=None, delivery_at=None,
+               request_receipt=None, problem=None, blocked=0, next_attempt=None)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return lookup(conn, run['id'])
+
+
 def ack_prompt(root, db, delivery):
     command = shlex.join([str(root / 'bin/ltc-launch-ack'), '--db', str(db), delivery])
     instructions = ('\n\nBefore editing, acknowledge that you received this brief by running this command '
@@ -410,18 +466,29 @@ class Launch:
             raise ValueError('invalid_terminal_listing')
         if not terminals:
             return None
-        if len(terminals) != 1:
+        active = []
+        for candidate in terminals:
+            address = candidate.get('address') if isinstance(candidate, dict) else None
+            if not isinstance(address, str) or not address:
+                raise ValueError('invalid_terminal_listing')
+            terminal = json.loads(self.call(['hc', 'get', address], timeout=10, env=terminal_env(self.run)))
+            if terminal.get('address') != address or terminal.get('state') not in ('live', 'finished'):
+                raise Conflict('terminal_identity_conflict')
+            if matches(terminal, self.run, self.saved, self.token):
+                active.append(terminal)
+                continue
+            historical = self.conn.execute('''SELECT generation, delivery, state FROM cook_start_attempts
+                WHERE run_id=? AND terminal=? AND generation<?''',
+                (self.id, address, self.saved['generation'])).fetchone()
+            if not historical:
+                raise Conflict('terminal_identity_conflict')
+            prior = dict(self.saved, generation=historical[0], delivery=historical[1])
+            if (historical[2] != 'refused_unstarted' or terminal['state'] != 'finished'
+                    or not matches(terminal, self.run, prior, self.token)):
+                raise Conflict('terminal_identity_conflict')
+        if len(active) > 1:
             raise Conflict('terminal_identity_conflict')
-        candidate = terminals[0]
-        address = candidate.get('address') if isinstance(candidate, dict) else None
-        if not isinstance(address, str) or not address:
-            raise ValueError('invalid_terminal_listing')
-        terminal = json.loads(self.call(['hc', 'get', address], timeout=10, env=terminal_env(self.run)))
-        if not matches(terminal, self.run, self.saved, self.token) or terminal.get('address') != address:
-            raise Conflict('terminal_identity_conflict')
-        if terminal.get('state') not in ('live', 'finished'):
-            raise ValueError('invalid_terminal_state')
-        return terminal
+        return active[0] if active else None
 
     def start_terminal(self, command):
         labels = labels_for(self.run, self.saved, self.token)

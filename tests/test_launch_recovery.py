@@ -148,14 +148,17 @@ else:
     (root / 'launch-argv').write_text(json.dumps(command))
     labels = dict(flags[i+1].split('=', 1) for i, value in enumerate(flags) if value == '--label')
     run = labels['ltc.run']
-    (root / (run + '.called')).touch(exist_ok=False)
+    generation = labels['ltc.generation']
+    base = root / (run + '.called')
+    suffix = '' if not base.exists() else 'g' + generation
+    (root / (run + suffix + '.called')).touch(exist_ok=False)
     mode = os.environ.get('HC_FAULT')
     if mode == 'absent':
         sys.exit(22)
-    terminal = {'address': 't' + run, 'state': 'live', 'labels': labels, 'status': {'state': 'idle'}}
+    terminal = {'address': 't' + run + suffix, 'state': 'live', 'labels': labels, 'status': {'state': 'idle'}}
     if mode == 'sent':
         terminal['first_message'] = {'sent': True}
-    path = root / ('t' + run + '.terminal')
+    path = root / (terminal['address'] + '.terminal')
     path.write_text(json.dumps(terminal))
     if mode == 'pause':
         for _ in range(200):
@@ -756,6 +759,58 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('refused_unstarted',)])
 
+    def test_verified_unstarted_attempt_retries_without_removing_history(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())}
+        refused = subprocess.run(command, cwd=self.tree(), env=env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('refused_unstarted',)])
+        terminal_path = self.root / 't1.terminal'
+        terminal = json.loads(terminal_path.read_text())
+        terminal['state'] = 'finished'
+        terminal_path.write_text(json.dumps(terminal))
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        retried = self.command('ltc-cook', 'app', '1')
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        result = json.loads(retried.stdout)
+        self.assertEqual(result['herdr']['address'], 't1g2')
+        self.assertEqual(result['launch']['generation'], 2)
+        self.assertTrue(terminal_path.exists())
+        self.assertTrue(self.tree().exists())
+        self.assertEqual(self.sql('SELECT generation,terminal,state FROM cook_start_attempts'),
+                         [(1, 't1', 'refused_unstarted')])
+
+    def test_unstarted_retry_refuses_live_missing_or_changed_terminal(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())}
+        subprocess.run(command, cwd=self.tree(), env=env, capture_output=True, text=True, timeout=15)
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        path = self.root / 't1.terminal'
+        original = json.loads(path.read_text())
+        for change in ('live', 'changed', 'missing'):
+            terminal = json.loads(json.dumps(original))
+            terminal['state'] = 'finished' if change != 'live' else 'live'
+            if change == 'changed':
+                terminal['labels']['ltc.delivery'] = 'wrong'
+            if change == 'missing':
+                path.unlink()
+            else:
+                path.write_text(json.dumps(terminal))
+            rejected = self.command('ltc-cook', 'app', '1')
+            self.assertNotEqual(rejected.returncode, 0, change)
+            self.assertEqual(self.sql('SELECT generation FROM cook_launches'), [(1,)])
+            self.assertFalse((self.root / 't1g2.terminal').exists())
+        path.write_text(json.dumps(original | {'state': 'finished'}))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_launches SET blocked=1, problem='manual_inspection'")
+        rejected = self.command('ltc-cook', 'app', '1')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(self.sql('SELECT generation FROM cook_launches'), [(1,)])
+
     def test_passive_start_cannot_record_against_new_generation(self):
         self.cook()
         command = json.loads((self.root / 'passive-argv').read_text())
@@ -780,6 +835,14 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
                 (self.root / 'release').touch()
                 child.communicate(timeout=15)
         self.assertEqual(self.sql('SELECT state FROM cook_start_attempts'), [('spawning',)])
+        terminal_path = self.root / 't1.terminal'
+        terminal = json.loads(terminal_path.read_text())
+        terminal['state'] = 'finished'
+        terminal_path.write_text(json.dumps(terminal))
+        retried = self.command('ltc-cook', 'app', '1')
+        self.assertNotEqual(retried.returncode, 0)
+        self.assertFalse((self.root / 't1g2.terminal').exists())
+        self.assertEqual(self.sql('SELECT generation FROM cook_launches'), [(1,)])
 
     def test_passive_migration_rejects_changed_mail_after_launcher_death(self):
         self.prepare_space_migration()
@@ -810,6 +873,34 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         self.assertFalse((self.root / 'harness-started').exists())
         self.assertEqual(self.sql('SELECT run_id,terminal,state FROM cook_start_attempts'),
                          [(2, 't2', 'refused_unstarted')])
+        old = self.root / 't2.terminal'
+        terminal = json.loads(old.read_text())
+        terminal['state'] = 'finished'
+        old.write_text(json.dumps(terminal))
+        stale = self.command('ltc-resume', '1')
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertEqual(self.sql('SELECT generation FROM cook_launches WHERE run_id=2'), [(2,)])
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+        data = json.loads(page.stdout)
+        while not data['complete']:
+            page = self.command('ltc-resume', '--review-page', str(data['next_offset']), '1')
+            self.assertEqual(page.returncode, 0, page.stderr)
+            data = json.loads(page.stdout)
+        confirmed = self.command('ltc-resume', '--confirm-review', data['fingerprint'], '1')
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        resumed = self.command('ltc-resume', '1')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(json.loads(resumed.stdout)['herdr']['address'], 't2g3')
+        self.assertTrue(old.exists())
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(2,)])
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_space_migrations'), [(1,)])
+        replacement = json.loads((self.root / 'passive-argv').read_text())
+        started = subprocess.run(replacement, cwd=self.tree(),
+                                 env=self.env | {'HC_TERMINAL_ID': 't2g3', 'HC_TERMINAL_PID': str(os.getpid())},
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertTrue((self.root / 'harness-started').exists())
 
     def test_passive_migration_starts_after_valid_review(self):
         self.prepare_space_migration()
