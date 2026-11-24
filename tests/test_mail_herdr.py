@@ -236,6 +236,18 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
         self.await_value(lambda: self.hc('get', old_terminal)['state'] == 'finished')
         tree = Path(first['worktree'])
         self.assertEqual((tree / 'work.txt').read_text(), 'base\noriginal\n')
+        original_terminal = self.hc('get', old_terminal)
+        self.hc('server', 'restart')
+        self.pids.add(self.hc('server', 'status')['pid'])
+        recovered_terminal = self.hc('get', old_terminal)
+        self.assertEqual(recovered_terminal['state'], 'finished')
+        self.assertEqual(recovered_terminal['labels'], original_terminal['labels'])
+        self.hc('server', 'stop')
+        self.hc('server', 'start')
+        self.pids.add(self.hc('server', 'status')['pid'])
+        recovered_terminal = self.hc('get', old_terminal)
+        self.assertEqual(recovered_terminal['state'], 'finished')
+        self.assertEqual(recovered_terminal['labels'], original_terminal['labels'])
         self.command(BIN / 'ltc-db', '--db', self.db, 'project', 'update', 'app', '--space', 'new-space')
         agent = self.root / 'agent.py'
         chef = self.hc('run', '--bg', '--no-parent', '--no-notify', '--cwd', self.project,
@@ -311,6 +323,66 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
             edges = conn.execute('SELECT old_space,new_space FROM cook_space_migrations ORDER BY successor')
             self.assertEqual([tuple(row) for row in edges],
                              [('test-space', 'new-space'), ('new-space', 'third-space')])
+
+    def test_new_boss_recovers_cook_after_installation_space_changes(self):
+        installation = self.root / 'installation'
+        installation.mkdir()
+        shutil.copytree(BIN, installation / 'bin', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        shutil.copytree(ROOT / 'prompts', installation / 'prompts')
+        shutil.copy2(ROOT / 'config.json', installation / 'config.json')
+        self.command('git', 'init', '-q', installation)
+        self.command('git', '-C', installation, 'config', 'user.name', 'Fixture')
+        self.command('git', '-C', installation, 'config', 'user.email', 'fixture@example.invalid')
+        (installation / 'result.txt').write_text('base\n')
+        self.command('git', '-C', installation, 'add', '.')
+        self.command('git', '-C', installation, 'commit', '-qm', 'base')
+        self.command(BIN / 'ltc-db', '--db', self.db, 'project', 'add', 'installation', installation,
+                     '--space', 'boss-old')
+        agent = self.root / 'boss-agent.py'
+        agent.write_text(AGENT.replace("db, 'app', Path.cwd()", "db, 'installation', Path.cwd()"))
+        codex = self.root / 'codex'
+        codex.write_text('''#!/usr/bin/env python3
+import shlex, subprocess, sys, time
+from pathlib import Path
+prompt = sys.argv[-1]
+ack = next(shlex.split(line) for line in prompt.splitlines() if '/ltc-launch-ack --db ' in line)
+for attempt in range(100):
+    result = subprocess.run(ack, capture_output=True, text=True)
+    if result.returncode == 0: break
+    time.sleep(.05)
+else: sys.exit(1)
+with Path('result.txt').open('a') as out:
+    out.write('resumed\\n' if '# Resumed task' in prompt else 'original\\n')
+report = str(Path(ack[0]).with_name('ltc-report'))
+subprocess.run([report, '--db', ack[2], '--outcome', 'boss fixture complete',
+                '--validation', 'result preserved'], check=True)
+''')
+        codex.chmod(0o755)
+        def start_boss(role, space):
+            address = self.hc('run', '--bg', '--no-parent', '--no-notify', '--cwd', installation,
+                              '--label', 'herdr.space=' + space, '--', sys.executable, agent,
+                              installation / 'bin', self.db, self.root, role)['address']
+            self.addresses[role] = address
+            self.pids.add(self.hc('get', address)['pid'])
+            bound = self.fixture(role, 'mcp', 'bind', {})
+            if bound['status'] == 'started':
+                self.addresses[role + '-watcher'] = bound['watcher']['address']
+            return address
+
+        start_boss('boss-old', 'boss-old')
+        task = self.fixture('boss-old', 'mcp', 'task_add', {'title': 'Boss recovery'})['id']
+        first = self.fixture('boss-old', 'mcp', 'dispatch', {'task_id': task, 'profile': 'simple'})
+        self.addresses['boss-old-cook'] = first['herdr']['address']
+        self.await_value(lambda: self.hc('get', self.addresses['boss-old-cook'])['state'] == 'finished')
+        self.command(BIN / 'ltc-db', '--db', self.db, 'project', 'update', 'installation', '--space', 'boss-new')
+        start_boss('boss-new', 'boss-new')
+        self.fixture('boss-new', 'mcp', 'mail_peers', {})
+        resumed = self.fixture('boss-new', 'mcp', 'resume', {'run_id': first['run_id']})
+        self.addresses['boss-new-cook'] = resumed['herdr']['address']
+        self.await_value(lambda: self.hc('get', self.addresses['boss-new-cook'])['state'] == 'finished')
+        self.assertEqual((Path(first['worktree']) / 'result.txt').read_text(), 'base\noriginal\nresumed\n')
+        task_view = self.fixture('boss-new', 'mcp', 'task_show', {'task_id': task})
+        self.assertEqual({row['run_id'] for row in task_view['reports']}, {first['run_id'], resumed['run_id']})
 
     def test_active_wait_and_idle_wake_after_watcher_restart(self):
         self.trigger('chef', 'wait')
