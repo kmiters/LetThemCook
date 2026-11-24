@@ -352,8 +352,19 @@ class Launch:
             command = cook_command(db, self.run['harness'], command)
         self.save(stage='terminal_requested', terminal_intent_at=time.time())
         try:
+            if self.binding is not None:
+                self.conn.execute('BEGIN IMMEDIATE')
+                self.verify_effect_scope(self.run)
+                try:
+                    if chef_binding(self.conn, self.run['project_id']) != self.binding:
+                        raise Conflict('chef_binding_changed')
+                except ValueError as error:
+                    raise Conflict('chef_binding_changed') from error
             terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
+            if self.binding is not None:
+                self.conn.commit()
         except FileNotFoundError:
+            self.conn.rollback()
             # exec did not start. A later attempt may safely call Herdr.
             self.save(stage='git_ready', terminal_intent_at=None)
             raise

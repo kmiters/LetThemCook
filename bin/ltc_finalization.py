@@ -370,13 +370,14 @@ def finish(conn, db, run, identity, saved, args):
             raise ValueError('Task or Cook identity changed before retained finalization')
         confirm_integration(saved, run, identity, args.source_commit, args.target_after, absent=False)
     deploy_integrated_branch(conn, db, run, saved['target'], args.target_after, tip)
+    if not absent:
+        preview_withdrawn(db, run['project_id'], run['task_id'], request=True)
     if retain:
         with conn:
             conn.execute('''UPDATE cook_finalizations SET retained_at=CURRENT_TIMESTAMP,
                 completed_at=CURRENT_TIMESTAMP, problem=NULL, problem_at=NULL WHERE run_id=?''', (run['id'],))
         return
     if not absent:
-        preview_withdrawn(db, run['project_id'], run['task_id'], request=True)
         retained = verify_clean_tree(project, worktree, identity, tip, args.source_commit)
     verify(cache, path, pending=bool(saved['cache_intent_at']))
     if not saved['terminal_closed_at']:

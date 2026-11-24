@@ -1,6 +1,6 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -27,6 +27,9 @@ from ltc_cook_control import get_run
 from ltc_finalization import managed_identity, terminal_run
 from ltc_space_migration import report_ancestors
 import ltc_resume
+import ltc_finalization
+import ltc_services
+from types import SimpleNamespace
 
 USAGE_BIN = Path(os.environ.get('LTC_TEST_USAGE_BIN', BIN)).resolve()
 HAS_USAGE = (USAGE_BIN / 'ltc_usage_attribution.py').is_file()
@@ -104,6 +107,12 @@ elif cmd == 'ls':
                                     if filters.items() <= t['labels'].items()]}))
 else:
     assert cmd == 'run', args
+    if os.environ.get('HC_CHECK_BIND_LOCK'):
+        try:
+            with sqlite3.connect(os.environ['LTC_DB'], timeout=0) as conn:
+                conn.execute("UPDATE watch_targets SET chef='chef-new'")
+        except sqlite3.OperationalError:
+            (root / 'binding-locked').touch()
     flags = args[:args.index('--')]
     (root / 'launch-argv').write_text(json.dumps(args[args.index('--') + 1:]))
     labels = dict(flags[i+1].split('=', 1) for i, value in enumerate(flags) if value == '--label')
@@ -419,6 +428,52 @@ else:
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(json.loads(retry.stdout)['run_id'], 2)
         self.assertEqual(len(list(self.root.glob('*.called'))), 2)
+
+    def test_retained_finalization_waits_for_owned_preview_withdrawal(self):
+        identity = {'run': {'checkout': str(self.project)}, 'admin': [str(self.root)],
+                    'origin_run_id': 1, 'terminals': []}
+        run = {'id': 1, 'task_id': 1, 'project_id': 1, 'task_status': 'done',
+               'worktree': str(self.tree())}
+        saved = {'identity': json.dumps(identity), 'integrated_at': 'yes', 'source_commit': 'commit',
+                 'target_after': 'commit', 'target': 'refs/heads/main', 'terminal_intent_at': None,
+                 'removal_intent_at': None, 'cache_intent_at': None}
+        args = SimpleNamespace(source_commit='commit', target_after='commit')
+        service_path = ltc_services.service_db(self.db)
+        with closing(ltc_services.registry(service_path)) as service:
+            ltc_services.initialize(service)
+            service.execute("INSERT INTO services(key,spec,generation,enabled) VALUES ('task:1:1','{}',1,1)")
+            service.commit()
+        with sqlite3.connect(self.db) as conn, ExitStack() as stack:
+            conn.execute('CREATE TABLE cook_finalizations (run_id INTEGER PRIMARY KEY, retained_at TEXT, completed_at TEXT, problem TEXT, problem_at TEXT)')
+            conn.execute('INSERT INTO cook_finalizations(run_id) VALUES (1)')
+            for name, value in {'read_cache': None, 'location': self.root, 'removal_verified': False,
+                                'confirm_integration': 'tip', 'retained_worktree': True,
+                                'no_pending_reviews': None, 'get_run': run, 'select_checkout': self.project,
+                                'managed_identity': identity, 'deploy_integrated_branch': None}.items():
+                stack.enter_context(patch.object(ltc_finalization, name, return_value=value))
+            with self.assertRaisesRegex(ValueError, 'withdrawal is pending'):
+                ltc_finalization.finish(conn, self.db, run, identity, saved, args)
+            self.assertIsNone(conn.execute('SELECT completed_at FROM cook_finalizations').fetchone()[0])
+            with sqlite3.connect(service_path) as service:
+                self.assertEqual(service.execute('SELECT enabled,generation FROM services').fetchone(), (0, 2))
+                service.execute('UPDATE services SET observation=?', (json.dumps({'generation': 2, 'state': 'stopped'}),))
+            ltc_finalization.finish(conn, self.db, run, identity, saved, args)
+            self.assertIsNotNone(conn.execute('SELECT completed_at FROM cook_finalizations').fetchone()[0])
+
+    def test_resume_holds_binding_through_herdr_request(self):
+        self.prepare_space_migration()
+        result = self.command('ltc-resume', '1', env=self.env | {'HC_CHECK_BIND_LOCK': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'binding-locked').exists())
+        self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
+
+    def test_resume_retry_holds_binding_through_herdr_request(self):
+        self.prepare_space_migration()
+        self.command('ltc-resume', '1', env=self.env | {'GIT_FAULT': 'resume-crash'})
+        result = self.command('ltc-resume', '1', env=self.env | {'HC_CHECK_BIND_LOCK': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'binding-locked').exists())
+        self.assertEqual(self.sql('SELECT chef FROM watch_targets'), [('chef',)])
 
     def test_resume_rejects_chef_rebinding_at_terminal_request(self):
         self.prepare_space_migration()
