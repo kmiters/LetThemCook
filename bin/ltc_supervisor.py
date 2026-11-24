@@ -5,6 +5,7 @@ INSTALLATION = Path(__file__).resolve().parents[1]
 INSTALLATION_NAME = 'Let Them Cook'
 CHEF_PREFIXES = ('Chef @ ', '👨‍🍳 Chef @ ')
 BOSS_PREFIX = 'Boss @ '
+LEGACY_BOSS_PREFIX = '🙆 ' + BOSS_PREFIX
 
 
 def supervisor_role(checkout):
@@ -29,9 +30,12 @@ def supervisor_tab(role, project):
 
 def supervisor_tab_names(role, project):
     labels = (project, INSTALLATION_NAME) if role == 'Boss' else (project,)
-    return {prefix + label for prefix in CHEF_PREFIXES for label in labels} | {
-        supervisor_tab(role, project)}
+    names = {prefix + label for prefix in CHEF_PREFIXES for label in labels}
+    names.add(supervisor_tab(role, project))
+    if role == 'Boss':
+        names.add(LEGACY_BOSS_PREFIX + INSTALLATION_NAME)
+    return names
 
 
 def is_supervisor_tab(tab):
-    return (tab.get('name') or '').startswith((*CHEF_PREFIXES, BOSS_PREFIX))
+    return (tab.get('name') or '').startswith((*CHEF_PREFIXES, BOSS_PREFIX, LEGACY_BOSS_PREFIX))

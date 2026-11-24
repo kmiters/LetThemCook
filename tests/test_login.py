@@ -1,4 +1,5 @@
 """Exercise login jobs and native resume without changing the real GUI domain."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -171,12 +172,12 @@ class ChefResumeTest(unittest.TestCase):
                 self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0'), NATIVE)
                 with self.assertRaisesRegex(ValueError, 'attempted this boot'):
                     ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0')
-                for name in ('Chef @ other', 'Boss @ Let Them Cook'):
+                for name in ('Chef @ other', 'Boss @ Let Them Cook', '🙆 Boss @ other'):
                     with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Another Boss or Chef tab'):
                         ltc_login.resume_at_login(self.db, self.scope, dict(self.space, tabs=[{'name': name}]), '2.0')
                 self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '2.0'), NATIVE)
 
-    def test_launcher_resumes_exact_native_id_through_existing_policy(self):
+    def launcher_fixture(self):
         desktop = self.root / 'herdr-app'
         desktop.write_text('#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n'
                            'if sys.argv[1] == "ls": print(os.environ["FIXTURE_SPACE"])\n'
@@ -185,13 +186,20 @@ class ChefResumeTest(unittest.TestCase):
                            ' print("{}")\n')
         desktop.chmod(0o700)
         hc = self.root / 'hc'
-        hc.write_text('#!/bin/sh\nexit 3\n')
+        hc.write_text('#!/bin/sh\n'
+                      'if [ -z "$FIXTURE_TERMINAL" ]; then exit 3; fi\n'
+                      'printf "%s\\n" "$FIXTURE_TERMINAL"\n')
         hc.chmod(0o700)
         args = self.root / 'tab-args.json'
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'], HC_SESSION='default',
                    FIXTURE_ARGS=str(args),
                    FIXTURE_SPACE=json.dumps({'spaces': [dict(self.space, folder=str(self.root))]}))
-        env.pop('HC_SOCKET', None)
+        for key in ('HC_SOCKET', 'FIXTURE_TERMINAL'):
+            env.pop(key, None)
+        return env, args
+
+    def test_launcher_resumes_exact_native_id_through_existing_policy(self):
+        env, args = self.launcher_fixture()
         cmd = [ROOT / 'bin/ltc-chef', '--db', self.db, '--login-recovery', '5.0']
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute('UPDATE chef_policy_receipts SET version=?', (ltc_login.PRE_USER_RULES_VERSION,))
@@ -222,6 +230,60 @@ class ChefResumeTest(unittest.TestCase):
         self.assertEqual(existing['tabs'], ['existing'])
         self.assertEqual(existing['warnings'], result['warnings'])
         self.assertFalse(args.exists())
+
+    def test_launcher_preserves_existing_boss_tabs_and_checks_identity(self):
+        env, args = self.launcher_fixture()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('UPDATE projects SET name=?,path=? WHERE id=1', ('LetThemCook', str(ROOT)))
+            conn.execute('UPDATE chef_policy_receipts SET root=? WHERE project_id=1', (str(ROOT),))
+            conn.execute('UPDATE chef_login_sessions SET checkout=? WHERE project=1', (str(ROOT),))
+        cmd = [ROOT / 'bin/ltc-boss', '--db', self.db, '--login-recovery', '5.0']
+        terminal = {'address': 'old-chef', 'state': 'live', 'cwd': str(ROOT), 'created_ms': 42}
+        tab = {'id': 'boss-tab', 'terminals': [{'terminal': 'old-chef'}]}
+        canonical = dict(tab, name='Boss @ Let Them Cook')
+        decorated = dict(tab, name='🙆 Boss @ Let Them Cook')
+        reused_terminal = dict(terminal, created_ms=43)
+        duplicate = dict(canonical, id='another-boss-tab', terminals=[{'terminal': 'another-chef'}])
+        cases = (
+            ([canonical], terminal, 'already_present', 0),
+            ([decorated], terminal, 'already_present', 0),
+            ([decorated], reused_terminal, 'migration_required', 0),
+            ([decorated, duplicate], terminal, 'migration_required', 0),
+            ([dict(decorated, name='🙆 Boss @ other')], terminal, 'error', 1),
+        )
+        for tabs, reported_terminal, status, exit_code in cases:
+            with self.subTest(tabs=tabs, birth=reported_terminal['created_ms']):
+                fixture = dict(self.space, folder=str(ROOT), tabs=tabs)
+                result = subprocess.run(cmd, text=True, capture_output=True, timeout=10, env=dict(
+                    env, FIXTURE_SPACE=json.dumps({'spaces': [fixture]}),
+                    FIXTURE_TERMINAL=json.dumps(reported_terminal)))
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                report, = json.loads(result.stdout)
+                self.assertEqual(report['status'], status)
+                if exit_code:
+                    self.assertIn('Another Boss or Chef tab', report['error'])
+                else:
+                    self.assertEqual(report['tabs'], [item['id'] for item in tabs])
+                self.assertFalse(args.exists())
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute('SELECT state FROM chef_login_attempts').fetchall(), [('observed',)])
+
+    def test_concurrent_launchers_request_recovery_once(self):
+        env, args = self.launcher_fixture()
+        cmd = [ROOT / 'bin/ltc-chef', '--db', self.db, '--login-recovery', '5.0']
+
+        def launch():
+            return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=10)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            attempts = [executor.submit(launch) for _ in range(2)]
+            outcomes = [attempt.result() for attempt in attempts]
+        self.assertCountEqual([result.returncode for result in outcomes], [0, 1])
+        reports = [json.loads(result.stdout)[0] for result in outcomes]
+        self.assertCountEqual([report['status'] for report in reports], ['started', 'error'])
+        rejected = next(report for report in reports if report['status'] == 'error')
+        self.assertIn('attempted this boot', rejected['error'])
+        self.assertEqual(json.loads(args.read_text())[:2], ['do', 'tab.new'])
 
     def test_mismatched_folder_does_not_relax_recovery_evidence(self):
         space = dict(self.space, folder=str(self.root))
