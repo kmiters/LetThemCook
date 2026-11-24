@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -39,6 +41,8 @@ def setup(conn):
         recoveries INTEGER NOT NULL DEFAULT 0, deadline REAL NOT NULL, next_attempt REAL,
         problem TEXT, blocked INTEGER NOT NULL DEFAULT 0, route_note TEXT, owner TEXT
     )""")
+    if 'request_receipt' not in {row[1] for row in conn.execute('PRAGMA table_info(cook_launches)')}:
+        conn.execute('ALTER TABLE cook_launches ADD COLUMN request_receipt TEXT')
     conn.execute("""CREATE TABLE IF NOT EXISTS cook_launch_decisions (
         id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES cook_launches(run_id),
         note TEXT NOT NULL, chef TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -89,6 +93,78 @@ def reserve(conn, run_id, delivery, name, repository, command, generation, route
         (run_id, delivery, display_name, repository, request_hash, generation, created_at, deadline, route_note, owner)
         VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (run_id, delivery, name, json.dumps(repository), fingerprint(command), generation, now, now + DEADLINE, route_note, owner))
+
+
+def receipt_path(conn, launch, nonce):
+    delivery = launch['delivery']
+    if not isinstance(delivery, str) or len(delivery) != 32 or any(c not in '0123456789abcdef' for c in delivery):
+        raise ValueError('Invalid launch delivery')
+    db = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+    directory = db.with_name(db.name + '.launch-locks')
+    info = directory.lstat()
+    if (directory.resolve() != directory or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise ValueError('Launch receipt directory is unsafe')
+    return directory / ('request-' + launch['delivery'] + '-' + nonce)
+
+
+def prepare_request_receipt(conn, launch):
+    nonce = secrets.token_hex(16)
+    path = receipt_path(conn, launch, nonce)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.write(fd, nonce.encode('ascii')) != len(nonce):
+            raise OSError('Could not persist launch receipt')
+        os.fsync(fd)
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return json.dumps([nonce, info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size])
+
+
+def prepared_request_fd(conn, launch):
+    try:
+        nonce, dev, inode, changed, size = json.loads(launch['request_receipt'])
+        if not isinstance(nonce, str) or len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce):
+            return None
+        path = receipt_path(conn, launch, nonce)
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                or info.st_nlink != 1 or (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size) != (dev, inode, changed, size)
+                or os.read(fd, 33) != nonce.encode('ascii')):
+            os.close(fd)
+            return None
+        return fd
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def recover_prepared_request(conn, run, launch):
+    if not launch or not launch['terminal_intent_at'] or not launch.get('request_receipt'):
+        return launch
+    fd = prepared_request_fd(conn, launch)
+    if fd is None:
+        return launch
+    os.close(fd)
+    _, saved = checked_write(conn, run, launch)
+    if (saved['request_receipt'] != launch['request_receipt'] or saved['terminal_intent_at'] != launch['terminal_intent_at']
+            or saved['terminal_at'] or saved['ack_at']):
+        conn.rollback()
+        raise Conflict('launch_generation_changed')
+    fd = prepared_request_fd(conn, saved)
+    if fd is None:
+        conn.rollback()
+        return launch
+    os.close(fd)
+    update(conn, run['id'], stage='git_ready', terminal_intent_at=None, request_receipt=None)
+    conn.commit()
+    return lookup(conn, run['id'])
 
 
 def ack_prompt(root, db, delivery):
@@ -351,7 +427,8 @@ class Launch:
         if usage_provenance_enabled(self.run['harness']):
             db = self.conn.execute('PRAGMA database_list').fetchone()[2]
             command = cook_command(db, self.run['harness'], command)
-        self.save(stage='terminal_requested', terminal_intent_at=time.time())
+        receipt = prepare_request_receipt(self.conn, self.saved)
+        self.save(stage='terminal_requested', terminal_intent_at=time.time(), request_receipt=receipt)
         try:
             if self.binding is not None:
                 self.conn.execute('BEGIN IMMEDIATE')
@@ -371,6 +448,16 @@ class Launch:
             self.clear_unsubmitted_intent()
             raise
         try:
+            receipt_fd = prepared_request_fd(self.conn, self.saved)
+            if receipt_fd is None:
+                raise Conflict('launch_request_receipt_unverified')
+            try:
+                os.lseek(receipt_fd, 0, os.SEEK_END)
+                if os.write(receipt_fd, b'\nsubmitted') != len(b'\nsubmitted'):
+                    raise OSError('Could not persist submission phase')
+                os.fsync(receipt_fd)
+            finally:
+                os.close(receipt_fd)
             terminal = json.loads(self.call([*cmd, '--', *command], env=terminal_env(self.run)))
             if self.binding is not None:
                 self.conn.commit()
@@ -390,7 +477,7 @@ class Launch:
                 or saved['terminal_at'] or saved['ack_at']):
             self.conn.rollback()
             raise Conflict('launch_generation_changed')
-        update(self.conn, self.id, stage='git_ready', terminal_intent_at=None)
+        update(self.conn, self.id, stage='git_ready', terminal_intent_at=None, request_receipt=None)
         self.conn.commit()
         self.saved = lookup(self.conn, self.id)
 

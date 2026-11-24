@@ -610,6 +610,91 @@ else:
                 self.assertEqual(retry.returncode, 0, retry.stderr)
                 self.assertTrue((self.root / '2.called').exists())
 
+    def test_crash_after_preparation_recovers_without_duplicate(self):
+        self.prepare_space_migration()
+        save = ltc_launch.Launch.save
+
+        def crash(launch, **fields):
+            save(launch, **fields)
+            if fields.get('stage') == 'terminal_requested':
+                raise SystemExit(91)
+
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(sys, 'argv', ['ltc-resume', '1']), \
+                patch.object(ltc_launch.Launch, 'save', crash):
+            with self.assertRaises(SystemExit):
+                ltc_resume.main()
+        self.assertIsNotNone(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE run_id=2')[0][0])
+        self.assertFalse((self.root / '2.called').exists())
+        retry = self.command('ltc-resume', '1')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue((self.root / '2.called').exists())
+
+    def test_lock_outlasts_guard_and_cleanup_but_retry_recovers(self):
+        self.prepare_space_migration()
+        save = ltc_launch.Launch.save
+
+        class LockedTwice:
+            def __init__(self, conn):
+                self.conn = conn
+                self.remaining = 2
+
+            def execute(self, sql, *args):
+                if sql == 'BEGIN IMMEDIATE' and self.remaining:
+                    self.remaining -= 1
+                    raise sqlite3.OperationalError('database is locked')
+                return self.conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        def lock_after_intent(launch, **fields):
+            save(launch, **fields)
+            if fields.get('stage') == 'terminal_requested':
+                launch.conn = LockedTwice(launch.conn)
+
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(sys, 'argv', ['ltc-resume', '1']), \
+                patch.object(ltc_launch.Launch, 'save', lock_after_intent), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(ltc_resume.main(), 1)
+        self.assertIsNotNone(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE run_id=2')[0][0])
+        self.assertFalse((self.root / '2.called').exists())
+        retry = self.command('ltc-resume', '1')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue((self.root / '2.called').exists())
+
+    def test_missing_or_altered_prepared_receipt_refuses_retry(self):
+        for damage in ('missing', 'altered'):
+            with self.subTest(damage=damage):
+                if damage == 'altered':
+                    self.tearDown()
+                    self.doCleanups()
+                    self.setUp()
+                self.prepare_space_migration()
+                save = ltc_launch.Launch.save
+
+                def crash(launch, **fields):
+                    save(launch, **fields)
+                    if fields.get('stage') == 'terminal_requested':
+                        raise SystemExit(91)
+
+                with patch.dict(os.environ, self.env, clear=True), \
+                        patch.object(sys, 'argv', ['ltc-resume', '1']), \
+                        patch.object(ltc_launch.Launch, 'save', crash):
+                    with self.assertRaises(SystemExit):
+                        ltc_resume.main()
+                nonce = json.loads(self.sql('SELECT request_receipt FROM cook_launches WHERE run_id=2')[0][0])[0]
+                delivery = self.sql('SELECT delivery FROM cook_launches WHERE run_id=2')[0][0]
+                receipt = self.db.with_name(self.db.name + '.launch-locks') / ('request-' + delivery + '-' + nonce)
+                if damage == 'missing':
+                    receipt.unlink()
+                else:
+                    receipt.write_text('altered')
+                retry = self.command('ltc-resume', '1')
+                self.assertIn('terminal_absent_without_request_receipt', retry.stderr)
+                self.assertFalse((self.root / '2.called').exists())
+
     def test_resume_uncertain_request_keeps_intent(self):
         self.prepare_space_migration()
         result = self.command('ltc-resume', '1', env=self.env | {'HC_FAULT': 'lost'})

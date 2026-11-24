@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ltc_endpoint import verify_callback
 from ltc_harness import EFFORTS, resolve_route
-from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run, reject, reserve,
+from ltc_launch import (Launch, ack_prompt, add_options, busy, current, lookup, measured_run, recover_prepared_request, reject, reserve,
                         routed, setup, task_lock)
 from ltc_pilot_evidence import record_inputs, verify_short_assignment
 from ltc_prompt import ROLES, cook_instructions, record_short_brief, short_brief
@@ -132,6 +132,8 @@ def registered(conn, fd, db, args, task, member, project):
 
     member_name = member['name'] if member else None
     token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
+    if launch:
+        launch = recover_prepared_request(conn, existing, launch)
     if launch and (launch['terminal_intent_at'] or launch['ack_at']):
         measured = measured_run(conn, existing['id'])
         result, code = Launch(conn, fd, existing, launch, project, token, args.chef, measured).execute(
