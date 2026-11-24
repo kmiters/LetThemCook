@@ -281,16 +281,35 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'fixture complete', '--vali
         self.command('git', '-C', tree, 'commit', '-qm', 'accepted fixture')
         commit = self.command('git', '-C', tree, 'rev-parse', 'HEAD').strip()
         self.command('git', '-C', self.project, 'merge', '--ff-only', commit)
+        (tree / 'untracked-result').write_text('keep this evidence')
+        (self.root / 'fixture-excludes').write_text('local-cache/\n')
+        self.command('git', '-C', self.project, 'config', 'core.excludesFile', self.root / 'fixture-excludes')
+        (tree / 'local-cache').mkdir()
+        (tree / 'local-cache' / 'evidence').write_text('keep this cache')
         self.fixture('chef3', 'mcp', 'task_update', {'task_id': task, 'status': 'done'})
         finalized = self.fixture('chef3', 'mcp', 'cook_finalize',
                                  {'run_id': third['run_id'], 'source_commit': commit, 'target_after': commit})
         self.assertEqual(finalized['state'], 'completed')
+        self.assertIsNotNone(finalized['retained_at'])
         self.assertEqual((self.project / 'work.txt').read_text(), 'base\noriginal\nresumed\nresumed\n')
-        self.assertFalse(tree.exists())
+        self.assertTrue(tree.exists())
+        self.assertEqual((tree / 'work.txt').read_text(), 'base\noriginal\nresumed\nresumed\n')
+        self.assertEqual((tree / 'untracked-result').read_text(), 'keep this evidence')
+        self.assertEqual((tree / 'local-cache' / 'evidence').read_text(), 'keep this cache')
         for name in ('old_cook', 'new_cook', 'third_cook'):
-            self.addresses.pop(name)
+            self.assertEqual(self.hc('get', self.addresses[name])['state'], 'finished')
+        cleanup = subprocess.run([BIN / 'ltc-cook-control', '--db', self.db, 'cleanup', str(third['run_id'])],
+                                 env=self.env, text=True, capture_output=True, timeout=12)
+        self.assertNotEqual(cleanup.returncode, 0)
+        self.assertEqual(json.loads(cleanup.stdout)['state'], 'refused')
+        self.assertTrue(tree.exists())
         with closing(sqlite3.connect(self.db)) as conn:
-            self.assertEqual(conn.execute('SELECT old_space,new_space FROM cook_space_migrations ORDER BY successor').fetchall(),
+            conn.row_factory = sqlite3.Row
+            from ltc_cook_control import get_run, verify_cleanup
+            with self.assertRaisesRegex(ValueError, 'Migrated worktree is retained'):
+                verify_cleanup(conn, get_run(conn, third['run_id']), str(self.project), discard=False)
+            edges = conn.execute('SELECT old_space,new_space FROM cook_space_migrations ORDER BY successor')
+            self.assertEqual([tuple(row) for row in edges],
                              [('test-space', 'new-space'), ('new-space', 'third-space')])
 
     def test_active_wait_and_idle_wake_after_watcher_restart(self):

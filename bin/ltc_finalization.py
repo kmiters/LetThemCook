@@ -11,7 +11,7 @@ from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_c
                               open_registry, pending_legacy_close, receipt_close, refusal_reason,
                               remove_worktree, removal_boundary, run_identity, select_checkout, verify_close)
 from ltc_launch import lookup, task_lock
-from ltc_space_migration import valid_edge
+from ltc_space_migration import no_pending_reviews, retained_worktree, valid_edge
 from ltc_managed_cache import location, manage, read_cache, verify
 from ltc_review_records import check_acceptance
 from ltc_services import deploy_integrated_branch, preview_withdrawn
@@ -41,6 +41,9 @@ def migrate(conn):
             terminal_intent_at TEXT, terminal_closed_at TEXT,
             removal_intent_at TEXT, worktree_removed_at TEXT, cache_intent_at TEXT, cache_removed_at TEXT,
             completed_at TEXT, problem TEXT, problem_at TEXT)""")
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(cook_finalizations)')}
+        if 'retained_at' not in columns:
+            conn.execute('ALTER TABLE cook_finalizations ADD COLUMN retained_at TEXT')
         conn.execute("""CREATE TABLE IF NOT EXISTS managed_caches (
             run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), identity TEXT NOT NULL,
             manifest TEXT, recipe TEXT, sealed_at TEXT)""")
@@ -353,7 +356,25 @@ def finish(conn, db, run, identity, saved, args):
     if not saved['integrated_at']:
         saved = update(conn, saved, 'source_commit=?,target_after=?,integrated_at=CURRENT_TIMESTAMP',
                        args.source_commit, args.target_after)
+    retain = retained_worktree(conn, worktree)
+    if retain:
+        if absent or saved['terminal_intent_at'] or saved['removal_intent_at'] or saved['cache_intent_at']:
+            raise ValueError('Retained worktree has an earlier removal or closure in progress')
+        no_pending_reviews(conn, run['id'])
+        for entry in identity['terminals']:
+            terminal = terminal_run(conn, entry, run)
+            if not is_closed(conn, terminal['id']):
+                verify_close(conn, terminal, project)
+        current = get_run(conn, run['id'])
+        if current['task_status'] != 'done' or managed_identity(conn, current, select_checkout(conn, current)) != identity:
+            raise ValueError('Task or Cook identity changed before retained finalization')
+        confirm_integration(saved, run, identity, args.source_commit, args.target_after, absent=False)
     deploy_integrated_branch(conn, db, run, saved['target'], args.target_after, tip)
+    if retain:
+        with conn:
+            conn.execute('''UPDATE cook_finalizations SET retained_at=CURRENT_TIMESTAMP,
+                completed_at=CURRENT_TIMESTAMP, problem=NULL, problem_at=NULL WHERE run_id=?''', (run['id'],))
+        return
     if not absent:
         preview_withdrawn(db, run['project_id'], run['task_id'], request=True)
         retained = verify_clean_tree(project, worktree, identity, tip, args.source_commit)

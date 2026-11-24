@@ -14,6 +14,7 @@ from ltc_registry import cleanup_report_condition, ensure_reports, has_reports
 from ltc_launch import task_lock
 from ltc_lavish_inbox import verify_cook_close
 from ltc_services import preview_withdrawn
+from ltc_space_migration import retained_worktree
 from ltc_status import inspect_terminal, launch_evidence, terminal_env
 from ltc_worktree import inspect, removal_evidence, removal_verified, verify_retention
 from ltc_workspace import member_for_run
@@ -204,6 +205,8 @@ def finish_close(conn, run, checkout, expected):
 
 def verify_cleanup(conn, run, checkout, *, discard):
     worktree = run['worktree']
+    if retained_worktree(conn, worktree):
+        raise ValueError('Migrated worktree is retained; a separately reviewed release is required before cleanup')
     boundary = removal_boundary(conn, worktree)
     if pending_legacy_close(conn, worktree):
         raise ValueError('An earlier cleanup removed the worktree; finish its legacy terminal close')

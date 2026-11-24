@@ -1,4 +1,6 @@
 """Evidence for an explicitly verified Cook successor in another Space."""
+
+
 def setup(conn):
     conn.execute('''CREATE TABLE IF NOT EXISTS cook_space_migrations (
         successor INTEGER PRIMARY KEY REFERENCES cook_runs(id),
@@ -70,6 +72,29 @@ def report_ancestors(conn, project):
             seen.add(previous['id'])
             child = previous
     return reachable
+
+
+def retained_worktree(conn, worktree):
+    """A migration preserves the worktree until a future explicit release exists."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cook_space_migrations'").fetchone():
+        return False
+    return conn.execute('SELECT 1 FROM cook_space_migrations WHERE worktree=? LIMIT 1', (worktree,)).fetchone() is not None
+
+
+def no_pending_removal(conn, run_id):
+    """Never create a successor while an older destructive operation is unresolved."""
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    lineage = '''WITH RECURSIVE lineage(id) AS (
+        SELECT ? UNION SELECT r.resumed_from FROM cook_runs r JOIN lineage l ON r.id=l.id
+        WHERE r.resumed_from IS NOT NULL) '''
+    if 'cleanup_intents' in tables and conn.execute(lineage + '''SELECT 1 FROM cleanup_intents
+        WHERE run_id IN (SELECT id FROM lineage) LIMIT 1''', (run_id,)).fetchone():
+        raise ValueError('An earlier cleanup or close is unresolved; inspect it before migration')
+    if 'cook_finalizations' in tables and conn.execute(lineage + '''SELECT 1 FROM cook_finalizations
+        WHERE run_id IN (SELECT id FROM lineage) AND
+        (terminal_intent_at IS NOT NULL OR removal_intent_at IS NOT NULL OR cache_intent_at IS NOT NULL)
+        LIMIT 1''', (run_id,)).fetchone():
+        raise ValueError('An earlier finalization is closing resources; inspect it before migration')
 
 
 def no_pending_reviews(conn, run_id):

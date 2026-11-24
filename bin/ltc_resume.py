@@ -169,6 +169,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         raise ValueError('--recovery-note requires an existing successor')
     if migrating:
         migration.no_pending_reviews(conn, run['id'])
+        migration.no_pending_removal(conn, run['id'])
     if successor:
         member_for_run(conn, dict(latest, project_path=run['project_path']))
         if any(latest[key] != run[key] for key in ('worktree', 'project_id', 'hc_session')):
@@ -274,6 +275,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
                 if lookup(conn, run['id']) != predecessor:
                     raise ValueError('Predecessor launch changed during Space migration')
                 migration.no_pending_reviews(conn, run['id'])
+                migration.no_pending_removal(conn, run['id'])
             new_id = start_run(conn, run['task_id'], run['project_id'], run['current_space'], worktree,
                                run['base'], run['hc_session'], name, route, session_id, role=role)
             decision.record(conn, run['task_id'], route, run_id=new_id)

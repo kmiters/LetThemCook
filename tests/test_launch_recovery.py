@@ -338,6 +338,16 @@ else:
         self.assertIn('acknowledged', result.stderr)
         self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
 
+    def test_space_migration_rejects_changed_worktree_origin(self):
+        self.prepare_space_migration()
+        admin = subprocess.check_output(['git', '-C', self.tree(), 'rev-parse', '--absolute-git-dir'],
+                                        text=True).strip()
+        (Path(admin) / 'ltc-worktree-origin').write_text('different origin')
+        result = self.command('ltc-resume', '1')
+        self.assertIn('creation identity is unverified', result.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        self.assertTrue(self.tree().exists())
+
     def test_space_migration_reconciles_interruption_without_duplicate(self):
         self.prepare_space_migration()
         args = ('ltc-resume', '1', '--migration-note', 'Recover after reopening')
@@ -365,6 +375,27 @@ else:
             conn.execute("INSERT INTO lavish_batches VALUES ('review', NULL)")
         self.assertIn('unacknowledged review feedback', self.command(*args).stderr)
         self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+
+    def test_space_migration_refuses_unfinished_cleanup_intent(self):
+        self.prepare_space_migration()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE cleanup_intents(operation TEXT, run_id INTEGER)')
+            conn.execute("INSERT INTO cleanup_intents VALUES ('cleanup', 1)")
+        result = self.command('ltc-resume', '1')
+        self.assertIn('cleanup or close is unresolved', result.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        self.assertTrue(self.tree().exists())
+
+    def test_space_migration_refuses_unfinished_finalization_intent(self):
+        self.prepare_space_migration()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('''CREATE TABLE cook_finalizations(run_id INTEGER, terminal_intent_at TEXT,
+                            removal_intent_at TEXT, cache_intent_at TEXT)''')
+            conn.execute("INSERT INTO cook_finalizations VALUES (1, NULL, 'prepared', NULL)")
+        result = self.command('ltc-resume', '1')
+        self.assertIn('finalization is closing resources', result.stderr)
+        self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+        self.assertTrue(self.tree().exists())
 
     def test_migrated_lineage_is_verified_for_reports_and_finalization(self):
         self.prepare_space_migration()
