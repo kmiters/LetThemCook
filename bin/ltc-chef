@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from ltc_login import BOOT_ID, remember_attempt, resume_at_login, space_folder_warning
+from ltc_login import BOOT_ID, recover_watcher, remember_attempt, resume_at_login, space_folder_warning
 from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 from ltc_harness import toml_value
 from ltc_prompt import chef_instructions
@@ -150,16 +150,22 @@ def main():
             path = Path(project['path'])
             if not path.is_dir():
                 raise ValueError('Project checkout is unavailable')
+            db = Path(args.db).expanduser().resolve()
             if args.login_recovery:
                 path = path.resolve(strict=True)
                 warning = space_folder_warning(space, path)
                 if warning:
                     report['warnings'] = [warning]
+                try:
+                    report['watcher'] = recover_watcher(db, project, space)
+                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    report['watcher'] = 'blocked'
+                    report['watcher_error'] = (str(error) if isinstance(error, ValueError)
+                                               else 'Check registry and Herdr access')
             role = supervisor_role(path)
             name = supervisor_tab(role, project['name'])
             names = supervisor_tab_names(role, project['name'])
             matching = [t for t in space.get('tabs', []) if t.get('name') in names]
-            db = Path(args.db).expanduser().resolve()
             if matching:
                 if args.login_recovery:
                     remember_attempt(db, project['id'], args.login_recovery, 'observed')

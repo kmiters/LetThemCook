@@ -15,6 +15,7 @@ APPLICATION_ID = 0x4C54434D
 VERSION = 1
 LEASE_SECONDS = 120
 WAKE_RETRY_SECONDS = 120
+WAKE_REFUSAL_RETRY_SECONDS = 15
 APPROVAL_SECONDS = 3600
 MAX_BODY_BYTES = 16000
 READY = '''m.recipient=? AND m.acknowledged_at IS NULL
@@ -359,11 +360,18 @@ class Broker:
             current = conn.execute(WAKE_BATCHES.format(recipient_filter='AND p.address=?'),
                                    (digest(registry_identity), project_id, now, batch['address'], now)).fetchone()
             if current is None or current['generation'] != batch['generation']:
-                return False
+                return None
+            claim = (*current, now + WAKE_RETRY_SECONDS)
             conn.execute('''INSERT OR REPLACE INTO wake_attempts VALUES (?, ?, ?, ?)''',
-                         (current['address'], current['generation'], current['through_sequence'],
-                          now + WAKE_RETRY_SECONDS))
-            return True
+                         claim)
+            return claim
+
+    def retry_refused_wake(self, claim, now):
+        """Shorten backoff only if the refused attempt still owns this reservation."""
+        with self.transaction() as conn:
+            conn.execute('''UPDATE wake_attempts SET retry_at=min(retry_at, ?)
+                WHERE recipient=? AND generation=? AND through_sequence=? AND retry_at=?''',
+                         (now + WAKE_REFUSAL_RETRY_SECONDS, *claim))
 
     def peers(self, credential):
         with self.transaction() as conn:

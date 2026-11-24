@@ -1,4 +1,5 @@
 """Deliver content-free mailbox notices from the bound project watcher."""
+import json
 from pathlib import Path
 import subprocess
 import time
@@ -53,10 +54,20 @@ def deliver(conn, broker, project_id, token, call_hc, *, clock=time.time):
         status = terminal.get('status')
         if not isinstance(status, dict) or status.get('state') != 'idle':
             continue
-        if broker.claim_wake(project_id, token, batch, int(clock())):
+        claim = broker.claim_wake(project_id, token, batch, int(clock()))
+        if claim is not None:
             try:
                 # Herdr rechecks idle under its input gate after the draft wait.
                 call_hc(session, 'send', '--if', 'idle', terminal['address'], prompt, timeout=10)
+            except subprocess.CalledProcessError as error:
+                # Only a definite pre-input refusal can shorten the reservation.
+                try:
+                    detail = json.loads(error.stderr or '')
+                    kind = detail['error']['kind']
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    continue
+                if kind == 'status_mismatch':
+                    broker.retry_refused_wake(claim, int(clock()))
             except (OSError, subprocess.SubprocessError):
                 # A timeout can follow delivery. Keep the persisted backoff and retry unread mail.
                 continue

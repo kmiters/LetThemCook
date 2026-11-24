@@ -60,7 +60,7 @@ class BrokerTest(Mailboxes):
         batch, = broker.wake_batches(2, token, 100)
         with ThreadPoolExecutor(max_workers=6) as pool:
             claims = list(pool.map(lambda _: broker.claim_wake(2, token, batch, 100), range(12)))
-        self.assertEqual(claims.count(True), 1)
+        self.assertEqual(sum(claim is not None for claim in claims), 1)
 
         restarted = Broker(self.path)
         restarted.initialize()

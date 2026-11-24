@@ -267,7 +267,10 @@ login. It cannot unlock FileVault, reopen a missing or remote Space,
 repair a restored shell tab, or complete native provider sign-in and
 workspace trust. Older Chef conversations need a verified native hook
 event or a manual resume through the existing policy. A restored native
-terminal still needs to bind its watcher through the normal Chef flow.
+terminal still needs to bind its watcher through the normal Chef flow. For
+an already verified and bound Chef, each tick also recovers a missing project
+watcher and records its result in `ltc-login status`. This uses the existing
+Chef job. See [mail recovery and supported wake states](message-broker.md#sygnał-i-wybudzanie).
 [Apple LaunchAgents](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
 
 ## Integration contract

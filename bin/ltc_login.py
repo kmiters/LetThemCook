@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from ltc_chef_policy import PRE_USER_RULES_VERSION, SESSION_ID, VERSION, terminal_birth
+from ltc_chef_policy import PRE_USER_RULES_VERSION, SESSION_ID, VERSION, tab_verified, terminal_birth
 from ltc_supervisor import is_supervisor_tab
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -218,6 +218,7 @@ def space_folder_warning(space, checkout):
 
 def resume_at_login(db, project, space, boot):
     from ltc_endpoint import chef_binding
+
     if not project['space'] or space.get('id') != project['space'] or space.get('machine') or os.environ.get('HC_SOCKET'):
         raise ValueError('Herdr Space does not match the pinned local Chef Space')
     path = Path(project['path']).resolve(strict=True)
@@ -262,6 +263,23 @@ def resume_at_login(db, project, space, boot):
         conn.execute('''INSERT INTO chef_login_attempts VALUES (?,?,'intent')
             ON CONFLICT(project) DO UPDATE SET boot=excluded.boot,state=excluded.state''', (project['id'], boot))
         return row['native']
+
+
+def recover_watcher(db, project, space):
+    """Restore the watcher for a verified binding, independent of its tab title."""
+    from ltc_endpoint import chef_binding
+    from ltc_watch import ensure_bound_watcher
+
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+        binding = chef_binding(conn, project['id'])
+    chef, session, space_id, _ = binding
+    if space_id != space['id'] or session != (os.environ.get('HC_SESSION') or 'default'):
+        raise ValueError('Chef watcher binding belongs to another Herdr session or Space')
+    terminals = [terminal for tab in space.get('tabs', []) for terminal in tab.get('terminals', [])
+                 if terminal.get('terminal') == chef]
+    if not tab_verified(db, project, {'terminals': terminals}):
+        raise ValueError('Watcher recovery requires a verified Chef terminal in the registered Space')
+    return ensure_bound_watcher(db, project['id'], expected_endpoint=binding[:3])['status']
 
 
 def boot_id():
@@ -321,7 +339,7 @@ def tick(db, bundle):
     if not result.stdout.strip():
         raise ValueError('Chef login reconciliation did not return project results')
     projects = json.loads(result.stdout)
-    fields = ('project', 'space', 'status', 'error', 'action', 'warnings')
+    fields = ('project', 'space', 'status', 'error', 'action', 'warnings', 'watcher', 'watcher_error')
     return {'state': 'reconciled', 'projects': [
         {field: entry[field] for field in fields if field in entry} for entry in projects
     ]}
