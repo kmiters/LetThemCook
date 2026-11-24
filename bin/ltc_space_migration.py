@@ -195,11 +195,20 @@ def review_snapshot(conn, run):
                 raise ValueError('Authorization evidence is malformed')
             evidence.pop('identity', None)
             record['evidence'] = evidence
-    return fingerprint, entries
+    pages = []
+    for index, entry in enumerate(entries):
+        encoded = json.dumps(entry, ensure_ascii=False)
+        if len(encoded) <= 50000:
+            pages.append(entry)
+        else:
+            chunks = [encoded[i:i + 6000] for i in range(0, len(encoded), 6000)]
+            pages.extend({'type': 'record_fragment', 'record_index': index, 'fragment_index': i,
+                          'fragment_count': len(chunks), 'json_fragment': chunk}
+                         for i, chunk in enumerate(chunks))
+    return fingerprint, pages
 
 
 def review_page(conn, run, binding, offset):
-    import json
     fingerprint, entries = review_snapshot(conn, run)
     saved = conn.execute('SELECT * FROM migration_reviews WHERE predecessor=?', (run['id'],)).fetchone()
     if offset == 0:
@@ -209,8 +218,6 @@ def review_page(conn, run, binding, offset):
           or (saved['chef'], saved['session'], saved['space']) != binding[:3]):
         raise ValueError('Review snapshot changed; restart inspection')
     next_offset = min(offset + 1, len(entries))
-    if len(json.dumps(entries[offset:next_offset], ensure_ascii=False)) > 60000:
-        raise ValueError('Review evidence exceeds the page limit')
     conn.execute('UPDATE migration_reviews SET next_offset=? WHERE predecessor=?', (next_offset, run['id']))
     return {'fingerprint': fingerprint, 'entries': entries[offset:next_offset], 'next_offset': next_offset,
             'total': len(entries), 'complete': next_offset == len(entries)}

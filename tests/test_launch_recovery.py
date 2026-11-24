@@ -89,6 +89,9 @@ if cmd == 'get' and args == [os.environ.get('HC_TERMINAL_ID')] and args[0].start
             conn.execute('UPDATE watch_targets SET space=?', (os.environ['HC_REBIND_SPACE'],))
         print(os.environ['TEST_CHEF'])
     else:
+        if os.environ.get('HC_REBIND_CHEF'):
+            with sqlite3.connect(os.environ['LTC_DB']) as conn:
+                conn.execute("UPDATE watch_targets SET chef='chef-new'")
         print(os.environ['TEST_CHEF'])
 elif cmd == 'get':
     if mode := os.environ.get('HC_GET_FAULT'):
@@ -403,6 +406,47 @@ else:
         refused = self.command('ltc-resume', '1')
         self.assertIn('review is absent or changed', refused.stderr)
         self.assertEqual(self.sql('SELECT COUNT(*) FROM cook_runs'), [(1,)])
+
+    def test_migration_review_reassembles_large_valid_mail(self):
+        self.prepare_space_migration(review=False)
+        broker = broker_for(self.db)
+        chef = broker.activate('chef:1', 1, expected_generation=broker.generation('chef:1'))
+        broker.activate('cook:1', 1, task_id=1, expected_generation=broker.generation('cook:1'))
+        body = '\x01' * 16000
+        broker.send(chef['credential'], 'cook:1', 'large-message', 'information', body)
+        offset = 0
+        fragments = []
+        while True:
+            result = self.command('ltc-resume', '--review-page', str(offset), '1')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = json.loads(result.stdout)
+            for entry in page['entries']:
+                if entry['type'] == 'record_fragment':
+                    fragments.append(entry)
+            if not page['complete']:
+                refusal = self.command('ltc-resume', '--confirm-review', page['fingerprint'], '1')
+                self.assertIn('incomplete or changed', refusal.stderr)
+                offset = page['next_offset']
+            else:
+                break
+        self.assertGreater(len(fragments), 1)
+        self.assertEqual([f['fragment_index'] for f in fragments], list(range(len(fragments))))
+        record = json.loads(''.join(f['json_fragment'] for f in fragments))
+        self.assertEqual(record['record']['body'], body)
+        self.assertEqual(self.command('ltc-resume', '--confirm-review', page['fingerprint'], '1').returncode, 0)
+        resumed = self.command('ltc-resume', '1')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+
+    def test_dispatch_refuses_chef_rebinding_after_verification(self):
+        result = self.command('ltc-cook', 'app', '1', env=self.env | {'HC_REBIND_CHEF': '1'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / '1.called').exists())
+
+    def test_dispatch_retry_refuses_chef_rebinding_after_verification(self):
+        self.command('ltc-cook', 'app', '1', env=self.env | {'GIT_FAULT': 'crash'})
+        result = self.command('ltc-cook', 'app', '1', env=self.env | {'HC_REBIND_CHEF': '1'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / '1.called').exists())
 
     def test_space_migration_preserves_predecessor_and_reconciles_retry(self):
         launched, terminal = self.prepare_space_migration()
