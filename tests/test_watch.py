@@ -4,10 +4,14 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'bin'))
+from ltc_launch import reserve, setup
+from ltc_watch import observe, schema
 
 
 class WatchTest(unittest.TestCase):
@@ -154,6 +158,51 @@ else: sys.exit(9)
         with sqlite3.connect(self.db) as conn:
             events = conn.execute('SELECT state FROM watch_events ORDER BY id').fetchall()
         self.assertEqual(events, [('launch_delivery_failed',), ('agent_done',)])
+
+    def test_retried_launch_rejects_terminal_from_old_generation(self):
+        self.assertEqual(self.command('start', 'app').returncode, 0)
+        with sqlite3.connect(self.db) as conn:
+            setup(conn)
+            reserve(conn, 1, 'a' * 32, 'task', {}, [], 2, None, None)
+        path = self.root / 'cook'
+        terminal = json.loads(path.read_text())
+        terminal['status']['state'] = 'done'
+        terminal['labels'].update({'ltc.generation': '1', 'ltc.delivery': 'a' * 32})
+        path.write_text(json.dumps(terminal))
+
+        self.scan()
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT state FROM watch_events').fetchall(),
+                             [('unknown:identity_mismatch',)])
+        terminal['labels']['ltc.generation'] = '2'
+        path.write_text(json.dumps(terminal))
+        self.scan()
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT state FROM watch_events ORDER BY id').fetchall(),
+                             [('unknown:identity_mismatch',), ('agent_done',)])
+
+    def test_discards_observation_if_generation_changes_during_lookup(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            setup(conn)
+            reserve(conn, 1, 'a' * 32, 'task', {}, [], 1, None, None)
+            conn.commit()
+            schema(conn)
+            conn.commit()
+            terminal = json.loads((self.root / 'cook').read_text())
+            terminal['status']['state'] = 'done'
+            terminal['labels'].update({'ltc.generation': '1', 'ltc.delivery': 'a' * 32})
+
+            def replace_during_lookup(session, address):
+                with sqlite3.connect(self.db) as writer:
+                    writer.execute('UPDATE cook_launches SET generation=2 WHERE run_id=1')
+                return terminal
+
+            observe(conn, 1, self.token, get_terminal=replace_during_lookup)
+            self.assertEqual(conn.execute('SELECT state FROM watch_events').fetchall(), [])
+            terminal['labels']['ltc.generation'] = '2'
+            observe(conn, 1, self.token, get_terminal=lambda session, address: terminal)
+            self.assertEqual([row[0] for row in conn.execute('SELECT state FROM watch_events')], ['agent_done'])
 
     def test_chef_rebound_during_get_cannot_claim(self):
         self.assertEqual(self.command('start', 'app').returncode, 0)

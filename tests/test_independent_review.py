@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,57 @@ class IndependentReviewTest(unittest.TestCase):
 
     def set_mode(self, mode='advisory', *options):
         return self.run_json('ltc-db', 'project', 'review', 'app', '--mode', mode, *options)
+
+    def paused_source_report(self, sql):
+        self.start_cook()
+        self.script('git', '''import os, sys, time
+from pathlib import Path
+root = Path(os.environ['FIXTURE'])
+seen = root / 'report-git-seen'
+if '--no-optional-locks' in sys.argv and not seen.exists():
+    seen.touch()
+    for _ in range(400):
+        if (root / 'report-git-release').exists(): break
+        time.sleep(.02)
+os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *sys.argv[1:]])
+''')
+        command = [BIN / 'ltc-report', '--outcome', 'Implemented task', '--validation',
+                   'Ran the fixture checks', '--source-tree', self.source]
+        with subprocess.Popen(command, env=self.cook_env, cwd=self.worktree,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.poll_for(self.root / 'report-git-seen')
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    writer.execute(sql)
+            finally:
+                (self.root / 'report-git-release').touch()
+                output, error = process.communicate(timeout=30)
+        return process.returncode, output, error
+
+    def test_source_report_allows_unrelated_write_during_git_and_retries(self):
+        code, output, error = self.paused_source_report(
+            "INSERT INTO tasks(project_id,title) VALUES (1,'independent')")
+        self.assertEqual(code, 0, error)
+        self.assertEqual(json.loads(output)['source_tree'], self.source)
+        self.assertEqual(len(self.sql('SELECT id FROM cook_reports')), 1)
+
+    def test_source_report_refuses_identity_change_during_git(self):
+        code, output, error = self.paused_source_report("UPDATE cook_runs SET terminal='changed' WHERE id=1")
+        self.assertNotEqual(code, 0, output)
+        self.assertIn('identity or closure state changed', error)
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name='cook_reports'"), [])
+
+    def test_source_report_stops_after_repeated_registry_changes(self):
+        self.start_cook()
+        self.script('git', '''import os, sqlite3, sys
+if '--no-optional-locks' in sys.argv:
+    with sqlite3.connect(os.environ['LTC_DB'], timeout=2) as conn:
+        conn.execute("UPDATE tasks SET title=title || 'x' WHERE id=1")
+os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *sys.argv[1:]])
+''')
+        error = self.report(self.source, ok=False)
+        self.assertIn('Registry kept changing during Git verification', error)
+        self.assertEqual(self.sql("SELECT name FROM sqlite_master WHERE name='cook_reports'"), [])
 
     def review(self, report_id, *options):
         return self.run_json('ltc-review', 'app', str(report_id), *options)

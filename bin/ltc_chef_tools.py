@@ -29,7 +29,7 @@ ONBOARD_OPTIONS = ('goal', 'name', 'space', 'harness', 'retry_missing')
 BOSS_ONBOARDING = {'onboard_project', 'create_project'}
 COMMANDS = {
     'bind': ('ltc-watch start', ('@project',), ()),
-    'status': ('ltc-status', ('@project',), ()),
+    'status': ('ltc-status', ('@project',), ('pending_close',)),
     'whatsup': ('ltc-whatsup', ('@project',), ('language',)),
     'token_usage': ('ltc-usage', (), ()),
     'metrics': ('ltc-metrics', ('@project',), ()),
@@ -53,6 +53,8 @@ COMMANDS = {
     'cook_finalization_status': ('ltc-cook-control finalization-status', ('run_id',), ()),
     'review_result': ('ltc-review', ('@project', 'report_id'), ('status_only', 'retry')),
     'close': ('ltc-cook-control close', ('run_id',), ()),
+    'close_attempts': ('ltc-cook-control close-attempts', ('run_id',), ()),
+    'cancel_intent': ('ltc-cook-control cancel-intent', ('run_id',), ('operation',)),
     'cleanup': ('ltc-cook-control cleanup', ('run_id',), ()),
     'cleanup_status': ('ltc-cleanup status', (), ()),
     'wait': ('ltc-wait', ('@project',), ('ack', 'check')),
@@ -79,7 +81,7 @@ READS = {
 }
 INTEGERS = {'task_id', 'run_id', 'report', 'report_id', 'batch', 'offset', 'supersedes', 'review_page'}
 FLAGS = {'fresh', 'native', 'check', 'installation', 'short_prompts', 'baseline_prompts', 'confirm_init',
-         'status_only', 'retry'}
+         'status_only', 'retry', 'pending_close'}
 FINALIZATION = {
     'cook_authorize': ('Record explicit user acceptance of the reviewed Cook tree and local target before integration.',
                        {'authorized', 'closing', 'blocked', 'completed'}),
@@ -114,6 +116,13 @@ def definition(name):
         properties['cursor'] = {'type': 'string', 'description': 'Continuation from this Chef session'}
     if name == 'cleanup_status':
         description = 'Shared scheduler health and cleanup results and refusal IDs for the assigned project.'
+    if name == 'status':
+        properties['pending_close']['description'] = 'List finished terminals and earlier attempts awaiting closure.'
+    if name == 'close_attempts':
+        description = 'Reconcile only earlier verified unstarted terminal attempts for the assigned run.'
+    if name == 'cancel_intent':
+        description = 'Cancel a pending close or cleanup only after verifying the recorded resource is intact.'
+        properties['operation']['enum'] = ['close', 'cleanup']
     if name == 'verify_test':
         description = 'Run an operator-approved test profile on a disposable committed project snapshot.'
     if name == 'review_result':
@@ -123,6 +132,8 @@ def definition(name):
     if name == 'board':
         properties['task_id'] = {'type': 'integer', 'description': 'Optional task card to verify'}
     required = [k for k in positional if k != '@project']
+    if name == 'cancel_intent':
+        required.append('operation')
     if name == 'migration_inspect':
         required.append('review_page')
     if name == 'migration_confirm':
@@ -176,6 +187,8 @@ def validate(name, arguments):
             raise ValueError('Expected an exact local branch ref under refs/heads/')
         elif field == 'approval' and len(value) > 2048:
             raise ValueError('Acceptance reference exceeds 2048 characters')
+        elif field == 'operation' and value not in ('close', 'cleanup'):
+            raise ValueError('Select close or cleanup')
 
 
 def within(root, path):
@@ -278,11 +291,11 @@ def execute(name, args, db, project, root, harness, pages):
                                (args['run_id'], row[0])).fetchone()
             if not run:
                 raise ValueError('Run is outside the assigned project')
-        if name in FINALIZATION or name in ('check', 'close', 'cleanup'):
+        if name in FINALIZATION or name in ('check', 'close', 'close_attempts', 'cancel_intent', 'cleanup'):
             member_for_run(conn, dict(run, project_path=str(root)))
             if run['space'] != row['space']:
                 raise ValueError('Run is outside the current project Space')
-        if name in ('close', 'cleanup'):
+        if name in ('close', 'close_attempts', 'cancel_intent', 'cleanup'):
             require_split_cleanup(BIN)
         if name in BOSS_ONBOARDING and root != BIN.parent:
             raise ValueError('Only the LetThemCook Boss can register projects')
@@ -316,7 +329,7 @@ def execute(name, args, db, project, root, harness, pages):
     result = subprocess.run(argv, cwd=BIN, env=dict(os.environ, LTC_DB=str(db), PYTHONDONTWRITEBYTECODE='1'),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
     scoped_check = name == 'check' and 'target' in args and not result.returncode
-    if (name in FINALIZATION or name in ('close', 'cleanup') or scoped_check) and result.stdout.strip():
+    if (name in FINALIZATION or name in ('close', 'close_attempts', 'cancel_intent', 'cleanup') or scoped_check) and result.stdout.strip():
         receipt = json.loads(result.stdout)
         if (not isinstance(receipt, dict) or type(receipt.get('run_id')) is not int
                 or type(receipt.get('task_id')) is not int or receipt['run_id'] != run['id']
@@ -332,7 +345,13 @@ def execute(name, args, db, project, root, harness, pages):
             raise ValueError('Git check returned a different target ref.')
         if receipt.get('state') == 'refused':
             raise ValueError(result.stdout.strip())
-    elif (name in FINALIZATION or scoped_check) and not result.returncode:
+        if name == 'close_attempts' and (receipt.get('state') != 'reconciled'
+                                         or type(receipt.get('attempts')) is not int or receipt['attempts'] < 0):
+            raise ValueError('Unexpected terminal attempt reconciliation response.')
+        if name == 'cancel_intent' and (receipt.get('state') not in ('intent_cancelled', 'no_pending_intent')
+                                        or receipt.get('operation') != args['operation']):
+            raise ValueError('Unexpected operation intent cancellation response.')
+    elif (name in FINALIZATION or name in ('close_attempts', 'cancel_intent') or scoped_check) and not result.returncode:
         raise ValueError('Cook control returned no receipt.')
     if result.returncode:
         raise ValueError(result.stderr.strip()[:4000] or 'Supervision operation failed')

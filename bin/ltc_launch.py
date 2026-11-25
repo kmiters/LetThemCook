@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 
+from ltc_operation_fence import install as install_operation_fences
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_pilot_evidence import record_acknowledgment
 from ltc_prompt import brief_hash
@@ -63,6 +64,7 @@ def setup(conn):
     for column, kind in (('request_hash', 'TEXT'), ('brief_hash', 'TEXT'), ('argv_prompt_bytes', 'INTEGER')):
         if column not in columns:
             conn.execute(f'ALTER TABLE cook_start_attempts ADD COLUMN {column} {kind}')
+    install_operation_fences(conn)
 
 
 @contextmanager
@@ -331,6 +333,20 @@ def terminal_receipt(conn, run, launch, terminal, token, measured=False, *, ack=
             and conn.execute('SELECT 1 FROM closed_runs WHERE run_id=?', (run['id'],)).fetchone():
         conn.rollback()
         raise Conflict('launch_terminal_closed')
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if ('cleanup_intents' in tables and conn.execute('''SELECT 1 FROM cleanup_intents i
+            JOIN cook_runs owner ON owner.id=i.run_id
+            WHERE owner.task_id=? OR owner.worktree=? LIMIT 1''',
+            (run['task_id'], run['worktree'])).fetchone()):
+        conn.rollback()
+        raise Conflict('launch_terminal_closing')
+    if ('cook_finalizations' in tables and conn.execute('''SELECT 1 FROM cook_finalizations f
+            JOIN cook_runs owner ON owner.id=f.run_id
+            WHERE f.terminal_intent_at IS NOT NULL AND f.completed_at IS NULL
+            AND (owner.task_id=? OR owner.worktree=?) LIMIT 1''',
+            (run['task_id'], run['worktree'])).fetchone()):
+        conn.rollback()
+        raise Conflict('launch_terminal_closing')
     if conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0] != token:
         raise Conflict('registry_identity_changed')
     address = terminal['address']

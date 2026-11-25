@@ -181,10 +181,80 @@ def current_runs(tasks, runs):
             or (run['terminal_status']['state'] == 'finished' and run['launch_state'] != 'started')]
 
 
+def earlier_attempts(conn, runs):
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'cook_launches', 'cook_start_attempts'} <= tables:
+        return []
+    has_receipts = 'refused_terminal_closures' in tables
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(cook_runs)')}
+    result = []
+    for run in runs:
+        launch = run.get('launch')
+        if not launch:
+            continue
+        claude = (conn.execute('SELECT claude_session_id FROM cook_runs WHERE id=?', (run['id'],)).fetchone()[0]
+                  if 'claude_session_id' in columns else None)
+        rows = conn.execute('''SELECT generation,delivery,terminal,state FROM cook_start_attempts
+            WHERE run_id=? AND generation<? ORDER BY generation''', (run['id'], launch['generation']))
+        for row in rows:
+            item = dict(row)
+            item['run_id'] = run['id']
+            item['task_id'] = run['task_id']
+            item['_run'] = dict(run, terminal=item['terminal'], _verified_closed=False,
+                                launch={'generation': item['generation'], 'delivery': item['delivery']})
+            item['_claude'] = claude
+            receipt = (conn.execute('SELECT identity,closed_at FROM refused_terminal_closures WHERE run_id=? AND generation=?',
+                                    (run['id'], item['generation'])).fetchone() if has_receipts else None)
+            item['_receipt'] = dict(receipt) if receipt else None
+            result.append(item)
+    return result
+
+
+def inspect_attempt(item, token):
+    run = item['_run']
+    receipt = item['_receipt']
+    if receipt:
+        try:
+            identity = json.loads(receipt['identity'])
+            bound = identity['run']
+            valid = (not run.get('_member_mismatch') and item['state'] == 'refused_unstarted'
+                     and identity['generation'] == item['generation'] and identity['delivery'] == item['delivery']
+                     and all(bound[key] == run.get(key) for key in ('id', 'task_id', 'project_id', 'space',
+                                                                     'terminal', 'worktree', 'base', 'hc_session'))
+                     and bound.get('member_id') == run.get('member_id')
+                     and bound['token'] == token and bound.get('claude_session_id') == item['_claude'])
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            valid = False
+        if not valid:
+            status = {'state': 'unknown', 'reason': 'attempt_receipt_mismatch'}
+        elif receipt['closed_at']:
+            status, terminal = inspect_terminal(run, token, verify_absent=True)
+            if status['state'] == 'absent':
+                status = {'state': 'closed', 'reason': 'verified_close'}
+            elif terminal:
+                status = {'state': 'unknown', 'reason': 'closed_attempt_still_present'}
+        else:
+            status = None
+    else:
+        status = None
+    if status is None:
+        if item['state'] != 'refused_unstarted':
+            status = {'state': 'unknown', 'reason': 'attempt_not_verified_unstarted'}
+        else:
+            status, terminal = inspect_terminal(run, token)
+            if terminal and ((terminal.get('labels') or {}).get('ltc.claude.session') != item['_claude']
+                             or terminal.get('cwd', run['worktree']) != run['worktree']):
+                status = {'state': 'unknown', 'reason': 'identity_mismatch'}
+    return {key: item[key] for key in ('run_id', 'task_id', 'generation', 'delivery', 'terminal', 'state')} | {'terminal_status': status}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', default=os.environ.get('LTC_DB', str(ROOT / '.letthemcook' / 'registry.sqlite3')))
-    parser.add_argument('--all', action='store_true', help='Include complete task and run history')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--all', action='store_true', help='Include complete task and run history')
+    selection.add_argument('--pending-close', action='store_true',
+                           help='Show recorded finished terminals without a close receipt')
     parser.add_argument('project', help='Registered project name')
     args = parser.parse_args()
     db = Path(args.db).expanduser().resolve()
@@ -197,19 +267,33 @@ def main():
             raise ValueError(f'Project not found: {args.project}')
         project = dict(project)
         tasks, runs, token, members = read_project_status(conn, project['id'])
+        attempts = earlier_attempts(conn, runs) if args.all or args.pending_close else []
         if members:
             project['members'] = members
     with ThreadPoolExecutor(max_workers=8) as pool:
         inspected = list(pool.map(lambda run: inspect_run(run, token), runs))
+        inspected_attempts = list(pool.map(lambda item: inspect_attempt(item, token), attempts))
     if not args.all:
-        retained = current_runs(tasks, inspected)
+        retained = ([run for run in inspected if run['terminal_status']['state'] == 'finished']
+                    if args.pending_close else current_runs(tasks, inspected))
         relevant = {run['task_id'] for run in retained}
-        visible_tasks = [task for task in tasks if task['status'] not in ('done', 'cancelled') or task['id'] in relevant]
+        if args.pending_close:
+            retained_attempts = [item for item in inspected_attempts if item['terminal_status']['state'] == 'finished']
+            run_tasks = {run['id']: run['task_id'] for run in runs}
+            relevant.update(run_tasks[item['run_id']] for item in retained_attempts)
+        visible_tasks = [task for task in tasks if task['id'] in relevant or
+                         (not args.pending_close and task['status'] not in ('done', 'cancelled'))]
         omitted = {'tasks': len(tasks) - len(visible_tasks), 'runs': len(inspected) - len(retained)}
+        if args.pending_close:
+            omitted['attempts'] = len(inspected_attempts) - len(retained_attempts)
+            inspected_attempts = retained_attempts
         tasks, inspected = visible_tasks, retained
     else:
-        omitted = {'tasks': 0, 'runs': 0}
-    print(json.dumps({'project': project, 'tasks': tasks, 'runs': inspected, 'omitted': omitted}, ensure_ascii=False))
+        omitted = {'tasks': 0, 'runs': 0, 'attempts': 0}
+    result = {'project': project, 'tasks': tasks, 'runs': inspected, 'omitted': omitted}
+    if args.all or args.pending_close:
+        result['attempts'] = inspected_attempts
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 

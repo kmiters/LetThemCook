@@ -789,6 +789,40 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         self.assertEqual(self.sql('SELECT generation,terminal,state FROM cook_start_attempts'),
                          [(1, 't1', 'refused_unstarted')])
 
+    def test_retried_unstarted_attempt_can_be_reconciled_without_stopping_new_cook(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        refused = subprocess.run(command, cwd=self.tree(),
+                                 env=self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())},
+                                 capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        old = self.root / 't1.terminal'
+        old.write_text(json.dumps(json.loads(old.read_text()) | {'state': 'finished'}))
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        retry = self.command('ltc-cook', 'app', '1')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        current = self.root / 't1g2.terminal'
+        self.assertTrue(current.exists())
+        self.script('hc', """import os, sys
+from pathlib import Path
+p = Path(os.environ['FIXTURE']) / (sys.argv[2] + '.terminal')
+if sys.argv[1] == 'get':
+    if not p.exists(): sys.exit(3)
+    print(p.read_text())
+elif sys.argv[1] == 'rm': p.unlink()
+else: sys.exit(9)
+""")
+        status = self.command('ltc-status', '--pending-close', 'app')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual([item['terminal'] for item in json.loads(status.stdout)['attempts']], ['t1'])
+        result = self.command('ltc-cook-control', 'close-attempts', '1')
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(json.loads(result.stdout)['attempts'], 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(current.exists())
+        self.assertTrue(self.tree().exists())
+
     def test_verified_unstarted_migration_retries_with_expired_budget(self):
         self.prepare_space_migration()
         resumed = self.command('ltc-resume', '1')

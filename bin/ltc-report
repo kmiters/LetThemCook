@@ -11,9 +11,41 @@ import sys
 from ltc_registry import ensure_reports, review_url
 from ltc_review_records import bind_source, submitted_tree
 from ltc_status import HERDR_ACCESS_RECOVERY, inspect_terminal, launch_evidence
-from ltc_workspace import member_for_run
+from ltc_workspace import member_for_run, member_for_task
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def reporting_run(conn, address, session):
+    row = conn.execute('''SELECT r.*, p.path AS project_path, p.space AS current_space, i.token FROM cook_runs r
+        JOIN projects p ON p.id=r.project_id JOIN tasks t ON t.project_id=p.id AND t.id=r.task_id
+        JOIN registry_identity i ON i.id=1 WHERE r.terminal=? AND r.hc_session=?
+        ORDER BY r.id DESC LIMIT 1''', (address, session)).fetchone()
+    if not row:
+        return None
+    run = dict(row)
+    run['launch'] = launch_evidence(conn, run['id'])
+    return run
+
+
+def closure_pending(conn, run_id, worktree):
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'closed_runs' in tables and conn.execute('SELECT 1 FROM closed_runs WHERE run_id=?', (run_id,)).fetchone():
+        return True
+    if 'cleanup_intents' in tables and conn.execute(
+            '''SELECT 1 FROM cleanup_intents i JOIN cook_runs owner ON owner.id=i.run_id
+               JOIN cook_runs candidate ON candidate.id=?
+               WHERE owner.task_id=candidate.task_id OR owner.worktree=candidate.worktree''', (run_id,)).fetchone():
+        return True
+    if 'pending_closes' in tables and conn.execute(
+            'SELECT 1 FROM pending_closes WHERE worktree=?', (worktree,)).fetchone():
+        return True
+    if 'cook_finalizations' in tables and conn.execute(
+            '''SELECT 1 FROM cook_finalizations f JOIN cook_runs r ON r.id=f.run_id
+               WHERE f.terminal_intent_at IS NOT NULL AND
+               (f.run_id=? OR (r.worktree=? AND f.completed_at IS NULL))''', (run_id, worktree)).fetchone():
+        return True
+    return False
 
 
 def main():
@@ -38,16 +70,10 @@ def main():
     with sqlite3.connect(db.as_uri() + '?mode=rw', uri=True, timeout=10) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA foreign_keys=ON')
-        conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute('''SELECT r.*, p.path AS project_path, p.space AS current_space, i.token FROM cook_runs r
-            JOIN projects p ON p.id=r.project_id JOIN tasks t ON t.project_id=p.id AND t.id=r.task_id
-            JOIN registry_identity i ON i.id=1 WHERE r.terminal=? AND r.hc_session=?
-            ORDER BY r.id DESC LIMIT 1''', (address, cook_session)).fetchone()
-        if not row:
+        run = reporting_run(conn, address, cook_session)
+        if not run:
             raise ValueError('No recorded Cook matches this session and address')
-        run = dict(row)
-        run['launch'] = launch_evidence(conn, run['id'])
-        member_for_run(conn, run)
+        member = member_for_run(conn, run)
         status, _ = inspect_terminal(run, run['token'])
         if status['state'] != 'live':
             if status.get('reason') == 'herdr_core_lock_access_denied':
@@ -55,25 +81,53 @@ def main():
             raise ValueError('Could not verify the live reporting Cook')
         if args.source_tree is not None and Path.cwd().resolve() != Path(run['worktree']):
             raise ValueError('Submit the review tree from its assigned Cook worktree')
-        ensure_reports(conn)
-        report = conn.execute('''SELECT id FROM cook_reports WHERE run_id=? AND
-            outcome=? AND validation=? AND review_url=?''', (run['id'], *fields)).fetchone()
-        if report:
-            report_id = report['id']
-            if args.source_tree is not None and submitted_tree(conn, report_id) != args.source_tree:
-                raise ValueError('This report has different version evidence. Save a distinct outcome or validation for the new snapshot.')
+        # Git and Herdr must not hold the shared writer. For review evidence,
+        # SQLite's data version catches even a change-and-restore (ABA) while
+        # Git was running. Retry boundedly if another writer changed anything.
+        for attempt in range(3):
+            version = conn.execute('PRAGMA data_version').fetchone()[0]
+            existing = None
+            if args.source_tree is not None:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cook_reports'").fetchone():
+                    existing = conn.execute('''SELECT id FROM cook_reports WHERE run_id=? AND
+                        outcome=? AND validation=? AND review_url=?''', (run['id'], *fields)).fetchone()
+                if not existing:
+                    from ltc_review import verify_source
+                    try:
+                        verify_source(conn, run, args.source_tree)
+                    except ValueError:
+                        if conn.execute('PRAGMA data_version').fetchone()[0] != version:
+                            continue
+                        raise
+            conn.execute('BEGIN IMMEDIATE')
+            if args.source_tree is not None and conn.execute('PRAGMA data_version').fetchone()[0] != version:
+                conn.rollback()
+                continue
+            current = reporting_run(conn, address, cook_session)
+            if (current != run or member_for_task(conn, run['project_id'], run['task_id']) != member
+                    or closure_pending(conn, run['id'], run['worktree'])):
+                raise ValueError('Cook identity or closure state changed; retry the report after inspection')
+            ensure_reports(conn)
+            report = conn.execute('''SELECT id FROM cook_reports WHERE run_id=? AND
+                outcome=? AND validation=? AND review_url=?''', (run['id'], *fields)).fetchone()
+            if report:
+                report_id = report['id']
+                if args.source_tree is not None and submitted_tree(conn, report_id) != args.source_tree:
+                    raise ValueError('This report has different version evidence. Save a distinct outcome or validation for the new snapshot.')
+            else:
+                if args.source_tree is not None and existing:
+                    conn.rollback()
+                    continue
+                if conn.execute('SELECT count(*) FROM cook_reports WHERE run_id=?', (run['id'],)).fetchone()[0] >= 20:
+                    raise ValueError('This run already has 20 distinct reports')
+                report_id = conn.execute('INSERT INTO cook_reports(run_id,outcome,validation,review_url) VALUES (?,?,?,?)',
+                                         (run['id'], *fields)).lastrowid
+                if args.source_tree is not None:
+                    bind_source(conn, report_id, args.source_tree)
+            conn.commit()
+            break
         else:
-            if args.source_tree is not None:
-                from ltc_review import verify_source
-
-                verify_source(conn, run, args.source_tree)
-            if conn.execute('SELECT count(*) FROM cook_reports WHERE run_id=?', (run['id'],)).fetchone()[0] >= 20:
-                raise ValueError('This run already has 20 distinct reports')
-            report_id = conn.execute('INSERT INTO cook_reports(run_id,outcome,validation,review_url) VALUES (?,?,?,?)',
-                                     (run['id'], *fields)).lastrowid
-            if args.source_tree is not None:
-                bind_source(conn, report_id, args.source_tree)
-        conn.commit()
+            raise ValueError('Registry kept changing during Git verification; retry the report')
         result = {'report_id': report_id, 'run_id': run['id'], 'task_id': run['task_id'], 'saved': True}
         if args.source_tree is not None:
             result['source_tree'] = args.source_tree

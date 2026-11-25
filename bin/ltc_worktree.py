@@ -7,6 +7,7 @@ import subprocess
 import time
 from uuid import uuid4
 
+from ltc_operation_fence import install as install_operation_fences
 WEEK = 7 * 24 * 60 * 60
 ORIGIN_MARKER = 'ltc-worktree-origin'
 RETAINED_AMENDMENTS = 'refs/ltc/retained-amendments/'
@@ -96,6 +97,7 @@ def record_creation(conn, run_id, worktree, *, operation=None, admin=None):
     conn.execute('''CREATE TABLE IF NOT EXISTS worktree_origins (
         run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), created_at INTEGER NOT NULL,
         token TEXT NOT NULL)''')
+    install_operation_fences(conn)
     # Record only after Git has created the checkout and its identity marker.
     conn.execute('INSERT INTO worktree_origins VALUES (?,?,?)', (run_id, time.time_ns(), token))
 

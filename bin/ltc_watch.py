@@ -21,7 +21,7 @@ from ltc_mail_wake import deliver
 from ltc_message_binding import verify_process_origin
 from ltc_endpoint import chef_binding, verify_callback, verify_live_binding
 from ltc_registry import cleanup_report_condition, has_reports
-from ltc_status import inspect_run, stale_start
+from ltc_status import inspect_run, launch_evidence, stale_start
 from ltc_watch_core import CoreError, existing_core, get_terminal, send_idle_notice
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -320,39 +320,58 @@ def observe(conn, project_id, token, *, get_terminal=None):
         JOIN tasks ON tasks.id = cook_runs.task_id AND tasks.project_id = cook_runs.project_id
         WHERE cook_runs.project_id = ?
         AND tasks.status NOT IN ('done', 'cancelled') ORDER BY cook_runs.id''', (project_id,))]
+    # Read the launch identity before dispatching terminal checks to worker
+    # threads. A retried launch may reuse a run ID with a new generation.
+    for run in runs:
+        if launch := launch_evidence(conn, run['id']):
+            run['launch'] = launch
     with ThreadPoolExecutor(max_workers=8) as pool:
         statuses = list(pool.map(lambda run: inspect_run(run, token, get_terminal=get_terminal)['terminal_status']
                                  if run['terminal'] else None, runs))
     for run, status in zip(runs, statuses):
-        launch_state = None
-        if stale_start(run):
-            launch_state = 'stale_start_without_terminal'
-        elif run['launch_state'] in ('failed', 'unknown', 'delivery_failed'):
-            launch_state = 'launch_' + run['launch_state']
-        if launch_state:
-            previous_launch = conn.execute('SELECT state FROM watch_launch_observations WHERE run_id = ?', (run['id'],)).fetchone()
-            if previous_launch is None or previous_launch['state'] != launch_state:
-                conn.execute('''INSERT INTO watch_launch_observations (run_id, state) VALUES (?, ?)
-                    ON CONFLICT(run_id) DO UPDATE SET state=excluded.state''', (run['id'], launch_state))
-                conn.execute('INSERT INTO watch_events (project_id, run_id, state) VALUES (?, ?, ?)', (project_id, run['id'], launch_state))
-                conn.commit()
-        if not run['terminal']:
-            continue
-        if status['state'] == 'unknown':
-            observation = 'unknown:' + status['reason']
-        elif status['state'] == 'finished':
-            observation = 'terminal_finished'
-        elif status.get('agent') in ('done', 'blocked', 'error'):
-            observation = 'agent_' + status['agent']
-        else:
-            observation = 'active'
-        previous = conn.execute('SELECT state FROM watch_observations WHERE run_id = ?', (run['id'],)).fetchone()
-        if previous is None or previous['state'] != observation:
-            conn.execute('''INSERT INTO watch_observations (run_id, state) VALUES (?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET state=excluded.state''', (run['id'], observation))
-            if observation != 'active':
-                conn.execute('INSERT INTO watch_events (project_id, run_id, state) VALUES (?, ?, ?)', (project_id, run['id'], observation))
-            conn.commit()
+        # Do not turn a slow Herdr response into an event for a launch that
+        # was replaced while the request was in flight. Keep the write lock
+        # only for this local recheck and the event writes, never for Herdr.
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            current = conn.execute('''SELECT cook_runs.* FROM cook_runs
+                JOIN tasks ON tasks.id=cook_runs.task_id AND tasks.project_id=cook_runs.project_id
+                WHERE cook_runs.id=? AND cook_runs.project_id=?
+                AND tasks.status NOT IN ('done','cancelled')''', (run['id'], project_id)).fetchone()
+            if (current is None or dict(current) != {k: v for k, v in run.items() if k != 'launch'}
+                    or launch_evidence(conn, run['id']) != run.get('launch')):
+                continue
+            record_observation(conn, project_id, run, status)
+
+
+def record_observation(conn, project_id, run, status):
+    launch_state = None
+    if stale_start(run):
+        launch_state = 'stale_start_without_terminal'
+    elif run['launch_state'] in ('failed', 'unknown', 'delivery_failed'):
+        launch_state = 'launch_' + run['launch_state']
+    if launch_state:
+        previous_launch = conn.execute('SELECT state FROM watch_launch_observations WHERE run_id = ?', (run['id'],)).fetchone()
+        if previous_launch is None or previous_launch['state'] != launch_state:
+            conn.execute('''INSERT INTO watch_launch_observations (run_id, state) VALUES (?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET state=excluded.state''', (run['id'], launch_state))
+            conn.execute('INSERT INTO watch_events (project_id, run_id, state) VALUES (?, ?, ?)', (project_id, run['id'], launch_state))
+    if not run['terminal']:
+        return
+    if status['state'] == 'unknown':
+        observation = 'unknown:' + status['reason']
+    elif status['state'] == 'finished':
+        observation = 'terminal_finished'
+    elif status.get('agent') in ('done', 'blocked', 'error'):
+        observation = 'agent_' + status['agent']
+    else:
+        observation = 'active'
+    previous = conn.execute('SELECT state FROM watch_observations WHERE run_id = ?', (run['id'],)).fetchone()
+    if previous is None or previous['state'] != observation:
+        conn.execute('''INSERT INTO watch_observations (run_id, state) VALUES (?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET state=excluded.state''', (run['id'], observation))
+        if observation != 'active':
+            conn.execute('INSERT INTO watch_events (project_id, run_id, state) VALUES (?, ?, ?)', (project_id, run['id'], observation))
 
 
 def read_inbox(conn, project_id, recent):

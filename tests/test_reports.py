@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from chef_fixture import bind_chef
@@ -37,11 +38,17 @@ class ReportTest(unittest.TestCase):
                 VALUES (1,1,'s','/fixture','base','cook','fixture','test','default','started')""")
         hc = self.root / 'hc'
         hc.write_text("""#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 from pathlib import Path
 root = Path(os.environ['REPORT_TEST'])
 with (root/'calls').open('a') as log: print(sys.argv[1], file=log)
 assert sys.argv[1] == 'get'
+if os.environ.get('REPORT_PAUSE') and sys.argv[2]=='cook':
+    pause = root/'report-pause'
+    pause.touch()
+    for _ in range(400):
+        if not pause.exists(): break
+        time.sleep(.02)
 print(os.environ['TEST_COOK' if sys.argv[2]=='cook' else 'TEST_CHEF'])
 """)
         hc.chmod(0o755)
@@ -49,6 +56,68 @@ print(os.environ['TEST_COOK' if sys.argv[2]=='cook' else 'TEST_CHEF'])
     def report(self, outcome='<result>', url='http://localhost:8080', *flags):
         return subprocess.run([BIN/'ltc-report', '--outcome', outcome, '--validation', '2 checks passed',
                                '--review-url', url, *flags], env=self.env, text=True, capture_output=True)
+
+    def paused_report(self, mutate):
+        pause = self.root / 'report-pause'
+        command = [BIN/'ltc-report', '--outcome', 'result', '--validation', 'checks']
+        with subprocess.Popen(command, env=self.env | {'REPORT_PAUSE': '1'},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(300):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    mutate(writer)
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=15)
+            return process.returncode, output, error
+
+    def test_reporting_does_not_hold_registry_writer_during_herdr(self):
+        code, output, error = self.paused_report(
+            lambda conn: conn.execute("UPDATE projects SET description='independent work' WHERE id=1"))
+        self.assertEqual(code, 0, error)
+        self.assertTrue(json.loads(output)['saved'])
+
+    def test_reporting_rejects_changed_identity_after_herdr(self):
+        code, _, error = self.paused_report(
+            lambda conn: conn.execute("UPDATE cook_runs SET terminal='replacement' WHERE id=1"))
+        self.assertNotEqual(code, 0)
+        self.assertIn('identity or closure state changed', error)
+        with sqlite3.connect(self.db) as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='cook_reports'").fetchone())
+
+    def test_reporting_rejects_close_started_during_herdr(self):
+        def begin_close(conn):
+            conn.execute('CREATE TABLE cleanup_intents(operation TEXT,run_id INTEGER,identity TEXT,evidence TEXT)')
+            conn.execute("INSERT INTO cleanup_intents VALUES ('close',1,'{}','{}')")
+        code, _, error = self.paused_report(begin_close)
+        self.assertNotEqual(code, 0)
+        self.assertIn('identity or closure state changed', error)
+        with sqlite3.connect(self.db) as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='cook_reports'").fetchone())
+
+    def test_reporting_rejects_managed_close_started_during_herdr(self):
+        def begin_close(conn):
+            conn.execute('CREATE TABLE cook_finalizations(run_id INTEGER,terminal_intent_at TEXT,completed_at TEXT)')
+            conn.execute("INSERT INTO cook_finalizations VALUES (1,'pending',NULL)")
+        code, _, error = self.paused_report(begin_close)
+        self.assertNotEqual(code, 0)
+        self.assertIn('identity or closure state changed', error)
+        with sqlite3.connect(self.db) as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='cook_reports'").fetchone())
+
+    def test_reporting_rejects_terminal_closed_during_herdr(self):
+        def close(conn):
+            conn.execute('CREATE TABLE closed_runs(run_id INTEGER PRIMARY KEY)')
+            conn.execute('INSERT INTO closed_runs VALUES (1)')
+        code, _, error = self.paused_report(close)
+        self.assertNotEqual(code, 0)
+        self.assertIn('identity or closure state changed', error)
+        with sqlite3.connect(self.db) as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='cook_reports'").fetchone())
 
     def test_quiet_save_legacy_retry_and_render(self):
         args = ('<result>', 'http://localhost:8080', '--notify')

@@ -7,10 +7,11 @@ import select
 import sqlite3
 import subprocess
 
-from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_closed, get_run, has_table, is_closed,
+from ltc_cook_control import (ERRORS, checked_terminal, close_terminal, ensure_closed, get_run, has_table, hc_action, is_closed,
                               open_registry, pending_legacy_close, receipt_close, refusal_reason,
                               remove_worktree, removal_boundary, run_identity, select_checkout, verify_close)
 from ltc_launch import lookup, task_lock
+from ltc_operation_fence import install as install_operation_fences
 from ltc_space_migration import no_pending_reviews, retained_worktree, valid_edge
 from ltc_managed_cache import location, manage, read_cache, verify
 from ltc_review_records import check_acceptance
@@ -26,37 +27,47 @@ def migrate(conn):
     # The version applies to these additive tables, not the shared registry.
     with conn:
         conn.execute('BEGIN IMMEDIATE')
-        conn.execute("""CREATE TABLE IF NOT EXISTS finalization_schema (
-            id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)""")
-        conn.execute('INSERT OR IGNORE INTO finalization_schema VALUES (1,1)')
-        if conn.execute('SELECT version FROM finalization_schema WHERE id=1').fetchone()[0] != 1:
-            raise ValueError('Unsupported finalization schema')
-        conn.execute("""CREATE TABLE IF NOT EXISTS cook_finalizations (
-            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id),
-            report_id INTEGER NOT NULL REFERENCES cook_reports(id),
-            approval TEXT NOT NULL, identity TEXT NOT NULL, source_head TEXT NOT NULL,
-            source_tree TEXT NOT NULL, target TEXT NOT NULL, target_before TEXT NOT NULL,
-            authorized_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            source_commit TEXT, target_after TEXT, integrated_at TEXT, removal_target_tip TEXT,
-            terminal_intent_at TEXT, terminal_closed_at TEXT,
-            removal_intent_at TEXT, worktree_removed_at TEXT, cache_intent_at TEXT, cache_removed_at TEXT,
-            completed_at TEXT, problem TEXT, problem_at TEXT)""")
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(cook_finalizations)')}
-        if 'retained_at' not in columns:
-            conn.execute('ALTER TABLE cook_finalizations ADD COLUMN retained_at TEXT')
-        conn.execute("""CREATE TABLE IF NOT EXISTS managed_caches (
-            run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), identity TEXT NOT NULL,
-            manifest TEXT, recipe TEXT, sealed_at TEXT)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS managed_cache_uses (
-            run_id INTEGER NOT NULL REFERENCES managed_caches(run_id), approval TEXT NOT NULL,
-            command_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 1,
-            last_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY(run_id,approval))""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS finalization_acceptance_history (
-            run_id INTEGER NOT NULL REFERENCES cook_runs(id),
-            report_id INTEGER NOT NULL REFERENCES cook_reports(id),
-            superseded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, evidence TEXT NOT NULL,
-            PRIMARY KEY(run_id, report_id))""")
+        setup_tables(conn)
+
+
+def setup_tables(conn):
+    """Install finalization tables within the caller's transaction."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS finalization_schema (
+        id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)""")
+    conn.execute('INSERT OR IGNORE INTO finalization_schema VALUES (1,1)')
+    if conn.execute('SELECT version FROM finalization_schema WHERE id=1').fetchone()[0] != 1:
+        raise ValueError('Unsupported finalization schema')
+    conn.execute("""CREATE TABLE IF NOT EXISTS cook_finalizations (
+        run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id),
+        report_id INTEGER NOT NULL REFERENCES cook_reports(id),
+        approval TEXT NOT NULL, identity TEXT NOT NULL, source_head TEXT NOT NULL,
+        source_tree TEXT NOT NULL, target TEXT NOT NULL, target_before TEXT NOT NULL,
+        authorized_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        source_commit TEXT, target_after TEXT, integrated_at TEXT, removal_target_tip TEXT,
+        terminal_intent_at TEXT, terminal_closed_at TEXT,
+        removal_intent_at TEXT, worktree_removed_at TEXT, cache_intent_at TEXT, cache_removed_at TEXT,
+        completed_at TEXT, problem TEXT, problem_at TEXT)""")
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(cook_finalizations)')}
+    if 'retained_at' not in columns:
+        conn.execute('ALTER TABLE cook_finalizations ADD COLUMN retained_at TEXT')
+    conn.execute("""CREATE TABLE IF NOT EXISTS managed_caches (
+        run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), identity TEXT NOT NULL,
+        manifest TEXT, recipe TEXT, sealed_at TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS managed_cache_uses (
+        run_id INTEGER NOT NULL REFERENCES managed_caches(run_id), approval TEXT NOT NULL,
+        command_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 1,
+        last_attempt_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(run_id,approval))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS finalization_acceptance_history (
+        run_id INTEGER NOT NULL REFERENCES cook_runs(id),
+        report_id INTEGER NOT NULL REFERENCES cook_reports(id),
+        superseded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, evidence TEXT NOT NULL,
+        PRIMARY KEY(run_id, report_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS refused_terminal_closures (
+        run_id INTEGER NOT NULL REFERENCES cook_runs(id), generation INTEGER NOT NULL,
+        identity TEXT NOT NULL, intent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        closed_at TEXT, PRIMARY KEY(run_id,generation))""")
+    install_operation_fences(conn)
 
 
 def receipt(conn, run_id):
@@ -304,6 +315,118 @@ def terminal_run(conn, entry, owner):
     return run
 
 
+def refused_attempts(conn, owner, identity, *, task_status='done'):
+    """Resolve earlier, definitively unstarted generations for these runs."""
+    recorded = set()
+    if has_table(conn, 'refused_terminal_closures'):
+        for entry in identity['terminals']:
+            for row in conn.execute('SELECT generation FROM refused_terminal_closures WHERE run_id=?',
+                                    (entry['run']['id'],)):
+                if row['generation'] >= entry['generation']:
+                    raise ValueError('Earlier terminal generation no longer precedes the current launch')
+                recorded.add((entry['run']['id'], row['generation']))
+    if not has_table(conn, 'cook_start_attempts'):
+        if recorded:
+            raise ValueError('Earlier terminal attempt evidence is missing')
+        return []
+    if not any(conn.execute('SELECT 1 FROM cook_start_attempts WHERE run_id=? AND generation<? LIMIT 1',
+                            (entry['run']['id'], entry['generation'])).fetchone()
+               for entry in identity['terminals']):
+        if recorded:
+            raise ValueError('Earlier terminal attempt evidence is missing')
+        return []
+    owner = get_run(conn, owner['id'])
+    project = select_checkout(conn, owner)
+    if owner['task_status'] != task_status or run_identity(owner, project) != identity['run']:
+        raise ValueError('Finalization owner identity changed')
+    result = []
+    for entry in identity['terminals']:
+        current = get_run(conn, entry['run']['id'])
+        launch = current.get('launch', {})
+        if (current['task_id'] != owner['task_id'] or run_identity(current, project) != entry['run']
+                or launch.get('generation') != entry['generation'] or launch.get('delivery') != entry['delivery']):
+            raise ValueError(f"Terminal identity changed for run {current['id']}")
+        rows = conn.execute('''SELECT generation,delivery,terminal,state FROM cook_start_attempts
+            WHERE run_id=? AND generation<? ORDER BY generation''', (current['id'], entry['generation']))
+        for row in rows:
+            if (row['state'] != 'refused_unstarted' or not row['terminal'] or not row['delivery']):
+                raise ValueError(f"Earlier terminal attempt is unverified for run {current['id']}")
+            previous = current | {'terminal': row['terminal']}
+            result.append({'run': run_identity(previous, project), 'generation': row['generation'],
+                           'delivery': row['delivery']})
+    if recorded - {(entry['run']['id'], entry['generation']) for entry in result}:
+        raise ValueError('Earlier terminal attempt evidence is missing')
+    return result
+
+
+def refused_attempt_run(conn, owner, identity, entry, *, task_status='done'):
+    if entry not in refused_attempts(conn, owner, identity, task_status=task_status):
+        raise ValueError('Earlier terminal attempt identity changed')
+    run = get_run(conn, entry['run']['id'])
+    run['terminal'] = entry['run']['terminal']
+    run['launch'] = {'generation': entry['generation'], 'delivery': entry['delivery']}
+    if '_operation_fd' in owner:
+        run['_operation_fd'] = owner['_operation_fd']
+    return run
+
+
+def refused_attempt_state(run):
+    status, terminal = checked_terminal(run, run['token'], verify_absent=True, with_terminal=True)
+    if status['state'] == 'absent':
+        return 'absent'
+    if status['state'] != 'finished' or terminal.get('cwd', run['worktree']) != run['worktree']:
+        raise ValueError(f"Earlier terminal attempt is not verified finished for run {run['id']}")
+    return 'finished'
+
+
+def finish_refused_attempts(conn, owner, identity, *, task_status='done'):
+    # Recovery only advances the generation after verifying the refused
+    # terminal was finished. Preserve a separate per-generation intent before
+    # removing it, so an interruption after Herdr rm can be reconciled.
+    entries = refused_attempts(conn, owner, identity, task_status=task_status)
+    # Inspect the complete set before removing any terminal. An unrelated or
+    # active terminal must not leave a partly processed batch by itself.
+    for entry in entries:
+        run = refused_attempt_run(conn, owner, identity, entry, task_status=task_status)
+        saved = conn.execute('SELECT identity,closed_at FROM refused_terminal_closures WHERE run_id=? AND generation=?',
+                             (run['id'], entry['generation'])).fetchone()
+        if saved and saved['identity'] != json.dumps(entry, sort_keys=True):
+            raise ValueError('Earlier terminal closure belongs to a different identity')
+        state = refused_attempt_state(run)
+        if not saved and state == 'absent':
+            raise ValueError('Earlier terminal is missing before a closure intent; inspect the recorded session')
+        if saved and saved['closed_at'] and state != 'absent':
+            raise ValueError('Previously closed terminal attempt still exists')
+    for entry in entries:
+        run = refused_attempt_run(conn, owner, identity, entry, task_status=task_status)
+        saved = conn.execute('SELECT * FROM refused_terminal_closures WHERE run_id=? AND generation=?',
+                             (run['id'], entry['generation'])).fetchone()
+        encoded = json.dumps(entry, sort_keys=True)
+        if saved and saved['identity'] != encoded:
+            raise ValueError('Earlier terminal closure belongs to a different identity')
+        state = refused_attempt_state(run)
+        if not saved and state == 'absent':
+            raise ValueError('Earlier terminal is missing before a closure intent; inspect the recorded session')
+        if saved and saved['closed_at']:
+            if state != 'absent':
+                raise ValueError('Previously closed terminal attempt still exists')
+            continue
+        if not saved:
+            with conn:
+                conn.execute('INSERT INTO refused_terminal_closures(run_id,generation,identity) VALUES (?,?,?)',
+                             (run['id'], entry['generation'], encoded))
+        # Recheck the registry and the terminal after recording the intent.
+        run = refused_attempt_run(conn, owner, identity, entry, task_status=task_status)
+        if refused_attempt_state(run) != 'absent':
+            hc_action(run, 'rm')
+            if refused_attempt_state(run) != 'absent':
+                raise ValueError('Herdr still lists the earlier terminal attempt after removal')
+        with conn:
+            conn.execute('UPDATE refused_terminal_closures SET closed_at=CURRENT_TIMESTAMP WHERE run_id=? AND generation=?',
+                         (run['id'], entry['generation']))
+    return len(entries)
+
+
 def finish_terminals(conn, run, project, identity, saved):
     terminals = [terminal_run(conn, entry, run) | {'_operation_fd': run['_operation_fd']}
                  for entry in identity['terminals']]
@@ -311,6 +434,8 @@ def finish_terminals(conn, run, project, identity, saved):
         for terminal in terminals:
             if not is_closed(conn, terminal['id']):
                 verify_close(conn, terminal, project)
+    finish_refused_attempts(conn, run, identity)
+    if not saved['terminal_intent_at']:
         with conn:
             conn.execute('BEGIN IMMEDIATE')
             ensure_closed(conn)
@@ -329,6 +454,13 @@ def finish_terminals(conn, run, project, identity, saved):
 
 def verify_terminal_absence(conn, identity):
     owner = get_run(conn, identity['run']['id'])
+    for entry in refused_attempts(conn, owner, identity):
+        run = refused_attempt_run(conn, owner, identity, entry)
+        saved = conn.execute('SELECT identity,closed_at FROM refused_terminal_closures WHERE run_id=? AND generation=?',
+                             (run['id'], entry['generation'])).fetchone()
+        if (not saved or saved['identity'] != json.dumps(entry, sort_keys=True) or not saved['closed_at']
+                or refused_attempt_state(run) != 'absent'):
+            raise ValueError(f"Earlier terminal absence is unverified for run {run['id']}")
     for entry in identity['terminals']:
         run = terminal_run(conn, entry, owner)
         if not is_closed(conn, run['id']) or checked_terminal(run, run['token'], verify_absent=True)['state'] != 'absent':
@@ -382,6 +514,10 @@ def finish(conn, db, run, identity, saved, args):
     verify(cache, path, pending=bool(saved['cache_intent_at']))
     if not saved['terminal_closed_at']:
         saved = finish_terminals(conn, run, project, identity, saved)
+    else:
+        # An older interrupted finalization may already have closed the
+        # current terminals before per-generation receipts were introduced.
+        finish_refused_attempts(conn, run, identity)
     if not saved['worktree_removed_at']:
         if not saved['removal_intent_at']:
             saved = update(conn, saved, 'removal_intent_at=CURRENT_TIMESTAMP')
@@ -419,6 +555,7 @@ def finish(conn, db, run, identity, saved, args):
         conn.execute("""CREATE TABLE IF NOT EXISTS removed_worktrees (
             run_id INTEGER PRIMARY KEY REFERENCES cook_runs(id), worktree TEXT NOT NULL,
             removed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        install_operation_fences(conn)
         conn.execute('INSERT INTO removed_worktrees(run_id,worktree) VALUES (?,?)', (run['id'], worktree))
         conn.execute("""UPDATE cook_finalizations SET completed_at=CURRENT_TIMESTAMP,problem=NULL,problem_at=NULL
                         WHERE run_id=?""", (run['id'],))
@@ -448,6 +585,8 @@ def run_command(db, args):
                 if saved and saved['completed_at'] and args.command == 'finalize':
                     if (args.source_commit, args.target_after) != (saved['source_commit'], saved['target_after']):
                         raise ValueError('This Cook run was finalized for a different integration')
+                    if not saved['retained_at']:
+                        finish_refused_attempts(conn, run, json.loads(saved['identity']))
                     return show(run, saved), 0
                 if saved and saved['completed_at'] and args.command == 'authorize':
                     authorize(conn, run, json.loads(saved['identity']), args)

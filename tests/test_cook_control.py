@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -21,6 +22,36 @@ from ltc_worktree import (ORIGIN_MARKER, RETAINED_AMENDMENTS, WEEK, directory_id
                           project_identity, record_creation)
 
 WEEK_NS = WEEK * 10**9
+
+
+class LegacyFenceSchemaTest(unittest.TestCase):
+    def test_prerequisites_upgrade_registry_before_installing_review_guards(self):
+        from ltc_cook_control import ensure_fence_prerequisites
+        from ltc_lavish_inbox import verify_cook_close
+        from ltc_operation_fence import install
+
+        with sqlite3.connect(':memory:') as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript('''
+                CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, path TEXT, space TEXT);
+                CREATE TABLE tasks (id INTEGER PRIMARY KEY, project_id INTEGER, status TEXT);
+                CREATE TABLE cook_runs (id INTEGER PRIMARY KEY, task_id INTEGER, project_id INTEGER,
+                    space TEXT, worktree TEXT, base TEXT, terminal TEXT, hc_session TEXT, name TEXT,
+                    profile TEXT, launch_state TEXT);
+                INSERT INTO projects VALUES (1, 'old', '/project', 'sp1');
+                INSERT INTO tasks VALUES (1, 1, 'done');
+                INSERT INTO cook_runs VALUES (1, 1, 1, 'sp1', '/worktree', 'base',
+                    'terminal', 'session', 'name', 'default', 'started');
+                CREATE TABLE cleanup_intents (operation TEXT, run_id INTEGER, identity TEXT, evidence TEXT,
+                    PRIMARY KEY(operation,run_id));
+            ''')
+            ensure_fence_prerequisites(conn)
+            run = dict(conn.execute('SELECT * FROM cook_runs WHERE id=1').fetchone())
+            verify_cook_close(conn, run)
+            conn.execute("INSERT INTO cleanup_intents VALUES ('close',1,'{}','{}')")
+            install(conn)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
 
 
 class CookControlTest(unittest.TestCase):
@@ -60,6 +91,15 @@ state = Path(os.environ.get('STATE_' + sys.argv[2], os.environ['STATE']))
 log = Path(os.environ['LOG'])
 with log.open('a') as f: f.write(json.dumps({'args':sys.argv[1:], 'session':os.environ.get('HC_SESSION'), 'socket':os.environ.get('HC_SOCKET')}) + '\\n')
 if sys.argv[1] == 'get':
+    if os.environ.get('PAUSE_GET'):
+        import time
+        pause = Path(os.environ['PAUSE_GET'])
+        marker = pause.with_suffix('.seen')
+        if not marker.exists():
+            marker.touch(); pause.touch()
+            for _ in range(200):
+                if not pause.exists(): break
+                time.sleep(.02)
     if sys.argv[2] == 'chef' and os.environ.get('TEST_CHEF'):
         print(os.environ['TEST_CHEF'])
         sys.exit(0)
@@ -76,6 +116,13 @@ elif sys.argv[1] == 'kill':
     data = json.loads(state.read_text()); data['state'] = 'finished'; state.write_text(json.dumps(data))
 elif sys.argv[1] == 'rm':
     if os.environ.get('FAIL_RM'): sys.exit(1)
+    if os.environ.get('PAUSE_RM') and sys.argv[2] == 't-old':
+        import time
+        pause = Path(os.environ['PAUSE_RM'])
+        pause.touch()
+        for _ in range(200):
+            if not pause.exists(): break
+            time.sleep(.02)
     state.unlink()
 ''')
         hc.chmod(0o755)
@@ -171,6 +218,35 @@ runpy.run_path(path, run_name='__main__')
         self.labels.update({'ltc.generation': '1', 'ltc.delivery': delivery})
         self.state.write_text(json.dumps({'address': 't1', 'state': 'live', 'status': {'state': 'idle'},
                                           'labels': self.labels}))
+
+    def managed_after_refused_attempt(self, *, second=False, authorize=True):
+        self.managed()
+        old = self.root / 'old-state'
+        old.write_text(json.dumps({'address': 't-old', 'state': 'finished', 'cwd': str(self.worktree),
+                                   'labels': dict(self.labels)}))
+        self.env['STATE_t-old'] = str(old)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('''INSERT INTO cook_start_attempts(run_id,generation,delivery,terminal,state)
+                VALUES (1,1,?,'t-old','refused_unstarted')''', (self.labels['ltc.delivery'],))
+            update(conn, 1, generation=2)
+        self.labels['ltc.generation'] = '2'
+        if second:
+            second_path = self.root / 'second-old-state'
+            second_path.write_text(json.dumps({'address': 't-old2', 'state': 'finished', 'cwd': str(self.worktree),
+                                               'labels': dict(self.labels)}))
+            self.env['STATE_t-old2'] = str(second_path)
+            with sqlite3.connect(self.db) as conn:
+                conn.execute('''INSERT INTO cook_start_attempts(run_id,generation,delivery,terminal,state)
+                    VALUES (1,2,?,'t-old2','refused_unstarted')''', (self.labels['ltc.delivery'],))
+                update(conn, 1, generation=3)
+            self.labels['ltc.generation'] = '3'
+        self.state.write_text(json.dumps({'address': 't1', 'state': 'live', 'status': {'state': 'idle'},
+                                          'labels': self.labels}))
+        source = self.git('rev-parse', 'refs/heads/main')
+        if authorize:
+            self.authorize(self.git('rev-parse', 'refs/heads/main^{tree}'))
+        self.done()
+        return source, old
 
     def cancelled_start(self, *, state='live', sent=False, agent=None, recorded_failure=False):
         self.managed(delivered=True)
@@ -282,6 +358,84 @@ runpy.run_path(path, run_name='__main__')
         history = self.call('--all', 'app', tool='ltc-status')
         self.assertEqual(json.loads(history.stdout)['runs'][0]['terminal_status']['state'], 'closed')
 
+    def test_cancelled_acknowledged_cook_can_close_only_when_finished(self):
+        self.managed()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='cancelled'")
+            update(conn, 1, terminal_at=time.time())
+        (self.worktree / 'local').write_text('retain this work')
+        terminal = json.loads(self.state.read_text())
+        terminal['cwd'] = str(self.worktree)
+        self.state.write_text(json.dumps(terminal))
+
+        live = self.call('close', '1')
+        self.assertEqual(live.returncode, 1, live)
+        self.assertIn('must be finished', json.loads(live.stdout)['reason'])
+        self.assertTrue(self.state.exists())
+        terminal.update(state='finished', cwd=str(self.worktree))
+        self.state.write_text(json.dumps(terminal))
+
+        interrupted = self.call('close', '1', interrupt_after='rm')
+        self.assertEqual(interrupted.returncode, 87, interrupted)
+        self.assertTrue(self.close()['reconciled'])
+        self.assertEqual((self.worktree / 'local').read_text(), 'retain this work')
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT status FROM tasks').fetchone()[0], 'cancelled')
+            self.assertEqual(conn.execute('SELECT outcome FROM cook_reports WHERE id=1').fetchone()[0], 'Reviewed')
+            self.assertEqual(conn.execute('SELECT terminal_only FROM closed_runs').fetchone()[0], 1)
+
+    def test_cancelled_acknowledged_close_refuses_replaced_terminal(self):
+        self.managed()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='cancelled'")
+            update(conn, 1, terminal_at=time.time())
+        terminal = json.loads(self.state.read_text())
+        terminal.update(state='finished', cwd=str(self.worktree))
+        terminal['labels']['ltc.generation'] = 'wrong'
+        self.state.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('identity_mismatch', json.loads(result.stdout)['reason'])
+        self.assertTrue(self.state.exists())
+        terminal['labels']['ltc.generation'] = '1'
+        terminal['cwd'] = str(self.project)
+        self.state.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('worktree could not be verified', json.loads(result.stdout)['reason'])
+        self.assertTrue(self.state.exists())
+
+    def test_cancelled_acknowledged_close_waits_for_owned_review(self):
+        self.managed()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='cancelled'")
+            update(conn, 1, terminal_at=time.time())
+            conn.commit()
+            runpy.run_path(str(ROOT / 'bin/ltc-lavish'))['setup'](conn)
+            conn.execute("INSERT INTO lavish_reviews(id,project_id,source,port,phase) VALUES ('owned',1,'fixture',1,'open')")
+            conn.execute("INSERT INTO lavish_owners(review,session,terminal,space,run_id) VALUES ('owned','my-session','t1','sp1',1)")
+            conn.execute("INSERT INTO lavish_listeners(review,generation,session,terminal,state) VALUES ('owned','fixture','my-session','receiver','listening')")
+        terminal = json.loads(self.state.read_text())
+        terminal.update(state='finished', cwd=str(self.worktree))
+        self.state.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('unfinished Lavish review', json.loads(result.stdout)['reason'])
+        self.assertTrue(self.state.exists())
+
+    def test_cancelled_acknowledged_close_refuses_blocked_launch(self):
+        self.managed()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='cancelled'")
+            update(conn, 1, terminal_at=time.time(), blocked=1)
+        terminal = json.loads(self.state.read_text())
+        terminal.update(state='finished', cwd=str(self.worktree))
+        self.state.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('blocked Cook launch', json.loads(result.stdout)['reason'])
+        self.assertTrue(self.state.exists())
+
     def test_cancelled_close_retry_refuses_changed_launch_generation(self):
         self.cancelled_start(state='finished')
         self.env['FAIL_RM'] = '1'
@@ -293,6 +447,9 @@ runpy.run_path(path, run_name='__main__')
         terminal['labels']['ltc.generation'] = '2'
         self.state.write_text(json.dumps(terminal))
         with sqlite3.connect(self.db) as conn:
+            # Simulate an older or externally modified registry that bypassed
+            # the guard; the durable identity must still reject the retry.
+            conn.execute('DROP TRIGGER ltc_operation_guard_cook_launches_update')
             update(conn, 1, generation=2)
         retry = self.call('close', '1')
         self.assertEqual(retry.returncode, 1, retry)
@@ -361,6 +518,175 @@ runpy.run_path(path, run_name='__main__')
         full = subprocess.run([str(ROOT / 'bin/ltc-status'), '--all', 'app'], env=self.env, text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(full.stdout)['runs'][0]['terminal_status'], {'state':'closed', 'reason':'verified_close'})
         self.assertEqual([c['args'][0] for c in self.commands()], ['get', 'get', 'kill', 'get', 'rm', 'get'])
+
+    def close_during_terminal_observation(self, mutation):
+        pause = self.root / 'pause-first-get'
+        command = [ROOT / 'bin/ltc-cook-control', 'close', '1']
+        with subprocess.Popen(command, env=self.env | {'PAUSE_GET': str(pause)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(200):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    mutation(writer)
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=20)
+        return process.returncode, json.loads(output), error
+
+    def test_close_preflight_does_not_hold_registry_writer_during_herdr(self):
+        self.done()
+        code, result, error = self.close_during_terminal_observation(
+            lambda conn: conn.execute("INSERT INTO tasks(project_id,title) VALUES (1,'unrelated task')"))
+        self.assertEqual(code, 0, error or result)
+        self.assertEqual(result['state'], 'closed')
+
+    def test_close_preflight_rejects_task_reopened_during_herdr(self):
+        self.done()
+        code, result, _ = self.close_during_terminal_observation(
+            lambda conn: conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1"))
+        self.assertEqual(code, 1)
+        self.assertIn('Task is not marked done', result['reason'])
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_close_preflight_rejects_launch_changed_during_herdr(self):
+        self.managed()
+        self.done()
+        code, result, _ = self.close_during_terminal_observation(
+            lambda conn: conn.execute('UPDATE cook_launches SET generation=2 WHERE run_id=1'))
+        self.assertEqual(code, 1)
+        self.assertIn('identity or close eligibility changed', result['reason'])
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_close_preflight_detects_review_started_during_herdr(self):
+        self.done()
+        with sqlite3.connect(self.db) as conn:
+            runpy.run_path(str(ROOT / 'bin/ltc-lavish'))['setup'](conn)
+        def open_review(conn):
+            conn.execute("INSERT INTO lavish_reviews(id,project_id,source,port,phase) VALUES ('owned',1,'fixture',1,'open')")
+            conn.execute("INSERT INTO lavish_owners(review,session,terminal,space,run_id) VALUES ('owned','my-session','t1','sp1',1)")
+            conn.execute("INSERT INTO lavish_listeners(review,generation,session,terminal,state) VALUES ('owned','fixture','my-session','receiver','listening')")
+        code, result, _ = self.close_during_terminal_observation(open_review)
+        self.assertEqual(code, 1)
+        self.assertIn('unfinished Lavish review', result['reason'])
+        self.assertTrue(self.state.exists())
+
+    def test_cancelled_close_preflight_detects_report_saved_during_herdr(self):
+        self.cancelled_start()
+        def save_report(conn):
+            conn.execute("INSERT INTO cook_reports(run_id,outcome,validation,review_url) VALUES (1,'Work','Pending','')")
+        code, result, _ = self.close_during_terminal_observation(save_report)
+        self.assertEqual(code, 1)
+        self.assertIn('saved work report', result['reason'])
+        self.assertTrue(self.state.exists())
+
+    def cleanup_during_terminal_observation(self, mutation, *, plan=False, pause_git=False):
+        self.done()
+        terminal = json.loads(self.state.read_text())
+        terminal['state'] = 'finished'
+        self.state.write_text(json.dumps(terminal))
+        pause = self.root / 'pause-cleanup-get'
+        now = self.created + WEEK_NS + 60 * 10**9
+        script = '''import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+now = int(sys.argv[2]); time.time_ns = lambda: now; time.time = lambda: now / 10**9
+import ltc_cook_control
+if sys.argv[3] == 'plan':
+    with ltc_cook_control.open_registry(Path(os.environ['LTC_DB']), write=False) as conn:
+        print(json.dumps(ltc_cook_control.perform(conn, 1, 'cleanup', plan=True)))
+    sys.exit(0)
+sys.argv = [sys.argv[1], 'cleanup', '1']
+sys.exit(ltc_cook_control.main())
+'''
+        command = [sys.executable, '-c', script, str(ROOT / 'bin/ltc_cook_control.py'), str(now),
+                   'plan' if plan else 'remove']
+        env = dict(self.env)
+        if pause_git:
+            real_git = shutil.which('git')
+            self.assertIsNotNone(real_git)
+            git = self.root / 'git'
+            git.write_text('''#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+pause = Path(os.environ['PAUSE_GIT']); marker = pause.with_suffix('.seen')
+if not marker.exists():
+    marker.touch(); pause.touch()
+    for _ in range(200):
+        if not pause.exists(): break
+        time.sleep(.02)
+os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *sys.argv[1:]])
+''')
+            git.chmod(0o755)
+            env.update(PAUSE_GIT=str(pause), REAL_GIT=real_git)
+        else:
+            env['PAUSE_GET'] = str(pause)
+        with subprocess.Popen(command, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(200):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    mutation(writer)
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=30)
+        return process.returncode, json.loads(output), error
+
+    def test_cleanup_preflight_does_not_hold_registry_writer_during_herdr(self):
+        code, result, error = self.cleanup_during_terminal_observation(
+            lambda conn: conn.execute("INSERT INTO tasks(project_id,title) VALUES (1,'unrelated task')"))
+        self.assertEqual(code, 0, error or result)
+        self.assertEqual(result['state'], 'removed')
+
+    def test_cleanup_preflight_rejects_task_reopened_during_herdr(self):
+        code, result, _ = self.cleanup_during_terminal_observation(
+            lambda conn: conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1"))
+        self.assertEqual(code, 1)
+        self.assertIn('cleanup eligibility changed', result['reason'])
+        self.assertTrue(self.worktree.exists())
+
+    def test_cleanup_preflight_rejects_new_run_during_herdr(self):
+        def add_run(conn):
+            conn.execute('''INSERT INTO cook_runs(task_id,project_id,space,worktree,base,terminal,hc_session,name,profile,launch_state)
+                SELECT task_id,project_id,space,worktree,base,'t2',hc_session,'new',profile,'started'
+                FROM cook_runs WHERE id=1''')
+        code, result, _ = self.cleanup_during_terminal_observation(add_run)
+        self.assertEqual(code, 1)
+        self.assertIn('registry state changed', result['reason'])
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='cleanup_intents'").fetchone():
+                self.assertEqual(conn.execute('SELECT count(*) FROM cleanup_intents').fetchone()[0], 0)
+
+    def test_cleanup_plan_does_not_hold_registry_reader_during_herdr(self):
+        code, result, error = self.cleanup_during_terminal_observation(
+            lambda conn: conn.execute("INSERT INTO tasks(project_id,title) VALUES (1,'unrelated task')"), plan=True)
+        self.assertEqual(code, 0, error or result)
+        self.assertEqual(result['state'], 'eligible')
+        self.assertTrue(self.worktree.exists())
+
+    def test_cleanup_plan_rejects_task_changed_during_herdr(self):
+        code, result, error = self.cleanup_during_terminal_observation(
+            lambda conn: conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1"), plan=True)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(result['state'], 'refused')
+        self.assertIn('registry state changed', result['reason'])
+        self.assertTrue(self.worktree.exists())
+
+    def test_cleanup_preflight_does_not_hold_registry_writer_during_git(self):
+        code, result, error = self.cleanup_during_terminal_observation(
+            lambda conn: conn.execute("INSERT INTO tasks(project_id,title) VALUES (1,'unrelated task')"), pause_git=True)
+        self.assertEqual(code, 0, error or result)
+        self.assertEqual(result['state'], 'removed')
 
     def test_close_waits_for_owned_lavish_review_and_final_feedback(self):
         self.done()
@@ -466,6 +792,297 @@ runpy.run_path(path, run_name='__main__')
         self.state.unlink()
         status = subprocess.run([str(ROOT / 'bin/ltc-status'), 'app'], env=self.env, text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(status.stdout)['runs'][0]['terminal_status']['state'], 'unknown')
+
+    def test_pending_close_fences_only_affected_task_and_can_be_cancelled(self):
+        self.done()
+        self.env['FAIL_RM'] = '1'
+        self.assertNotEqual(self.call('close', '1').returncode, 0)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO tasks(project_id,title) VALUES (1,'unrelated')")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+            conn.execute("UPDATE tasks SET status='in_progress' WHERE id=2")
+        del self.env['FAIL_RM']
+        result = self.call('cancel-intent', '--operation=close', '1')
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(json.loads(result.stdout)['state'], 'intent_cancelled')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_registry_cli_can_update_other_tasks_but_not_fenced_task(self):
+        self.done()
+        self.env['FAIL_RM'] = '1'
+        self.assertNotEqual(self.call('close', '1').returncode, 0)
+        blocked = self.call('task', 'update', '1', '--status', 'in_progress', tool='ltc-db')
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('operation pending', blocked.stderr)
+        other = self.call('task', 'add', 'app', 'independent', tool='ltc-db')
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertEqual(self.call('cancel-intent', '--operation=close', '1').returncode, 0)
+        changed = self.call('task', 'update', '1', '--status', 'in_progress', tool='ltc-db')
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+
+    def test_cannot_cancel_close_intent_if_terminal_is_missing(self):
+        self.done()
+        self.env['FAIL_RM'] = '1'
+        self.assertNotEqual(self.call('close', '1').returncode, 0)
+        self.state.unlink()
+        result = self.call('cancel-intent', '--operation=close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('could not be verified', json.loads(result.stdout)['reason'])
+        with sqlite3.connect(self.db) as conn:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+
+    def test_pending_close_fences_identity_launch_and_new_review(self):
+        self.managed()
+        self.done()
+        with sqlite3.connect(self.db) as conn:
+            runpy.run_path(str(ROOT / 'bin/ltc-lavish'))['setup'](conn)
+            conn.execute("INSERT INTO lavish_reviews(id,project_id,source,port,phase) VALUES ('candidate',1,'fixture',1,'preparing')")
+        self.env['FAIL_RM'] = '1'
+        self.assertNotEqual(self.call('close', '1').returncode, 0)
+        with sqlite3.connect(self.db) as conn:
+            for sql in ("UPDATE projects SET space='new' WHERE id=1",
+                        "UPDATE cook_runs SET terminal='other' WHERE id=1",
+                        'UPDATE cook_launches SET generation=2 WHERE run_id=1',
+                        "UPDATE worktree_origins SET token='changed' WHERE run_id=1",
+                        "INSERT INTO managed_caches(run_id,identity) VALUES (1,'{}')",
+                        "INSERT INTO cook_finalizations(run_id,report_id,approval,identity,source_head,source_tree,target,target_before) VALUES (1,1,'a','{}','a','b','c','d')",
+                        "INSERT INTO lavish_owners(review,session,terminal,space,run_id) VALUES ('candidate','my-session','t1','sp1',1)"):
+                with self.subTest(sql=sql), self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                    conn.execute(sql)
+            token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
+            conn.execute("INSERT OR IGNORE INTO registry_identity(id,token) VALUES (1,'new')")
+            conn.execute("INSERT OR REPLACE INTO registry_identity(id,token) VALUES (1,'new')")
+            self.assertEqual(conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0], token)
+            conn.execute("UPDATE projects SET description='unrelated' WHERE id=1")
+        del self.env['FAIL_RM']
+        self.assertEqual(self.close()['state'], 'closed')
+
+    def test_pending_intent_fences_optional_tables_created_afterward(self):
+        self.done()
+        self.env['FAIL_RM'] = '1'
+        self.assertNotEqual(self.call('close', '1').returncode, 0)
+        with sqlite3.connect(self.db) as conn:
+            # A process from the previous version may not install guards in
+            # its own setup. The close must have created them already.
+            self.assertTrue(conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='ltc_operation_guard_cook_launches_insert'").fetchone())
+            self.assertTrue(conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='ltc_operation_guard_lavish_owner_insert'").fetchone())
+            setup(conn)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                reserve(conn, 1, 'new-delivery', 'cook', {}, [], 1, None, None)
+        with sqlite3.connect(self.db) as conn:
+            runpy.run_path(str(ROOT / 'bin/ltc-lavish'))['setup'](conn)
+            conn.execute("INSERT INTO lavish_reviews(id,project_id,source,port,phase) VALUES ('candidate',1,'fixture',1,'preparing')")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                conn.execute("INSERT INTO lavish_owners(review,session,terminal,space,run_id) VALUES ('candidate','my-session','t1','sp1',1)")
+        del self.env['FAIL_RM']
+        self.assertEqual(self.close()['state'], 'closed')
+
+    def test_pending_close_fences_review_reopening_and_feedback_replacement(self):
+        self.done()
+        with sqlite3.connect(self.db) as conn:
+            runpy.run_path(str(ROOT / 'bin/ltc-lavish'))['setup'](conn)
+            conn.execute("INSERT INTO lavish_reviews(id,project_id,source,port,phase) VALUES ('owned',1,'fixture',1,'ended')")
+            conn.execute("INSERT INTO lavish_owners(review,session,terminal,space,run_id) VALUES ('owned','my-session','t1','sp1',1)")
+            conn.execute("INSERT INTO lavish_listeners(review,generation,session,terminal,state) VALUES ('owned','fixture','my-session','receiver','finished')")
+            conn.execute("INSERT INTO lavish_batches(id,review,payload,ack_at) VALUES (42,'owned','{}',CURRENT_TIMESTAMP)")
+        self.env['FAIL_RM'] = '1'
+        self.assertNotEqual(self.call('close', '1').returncode, 0)
+        with sqlite3.connect(self.db) as conn:
+            for sql in ("UPDATE lavish_reviews SET phase='open' WHERE id='owned'",
+                        "UPDATE lavish_reviews SET project_id=2 WHERE id='owned'",
+                        "UPDATE lavish_reviews SET member_id=2 WHERE id='owned'",
+                        "INSERT OR REPLACE INTO lavish_reviews(id,project_id,source,port,phase) VALUES ('owned',1,'fixture',1,'open')",
+                        "UPDATE lavish_batches SET ack_at=NULL WHERE id=42",
+                        "DELETE FROM lavish_batches WHERE id=42",
+                        "UPDATE lavish_listeners SET state='listening' WHERE review='owned'"):
+                with self.subTest(sql=sql), self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                    conn.execute(sql)
+        del self.env['FAIL_RM']
+        self.assertEqual(self.close()['state'], 'closed')
+
+    def test_close_effect_allows_unrelated_writes_and_fences_its_task(self):
+        self.done()
+        pause = self.root / 'pause-close-effect'
+        command = [ROOT / 'bin/ltc-cook-control', 'close', '1']
+        with subprocess.Popen(command, env=self.env | {'PAUSE_CLOSE': str(pause)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(200):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    writer.execute("INSERT INTO tasks(project_id,title) VALUES (1,'independent')")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE tasks SET id=99 WHERE id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE projects SET space='other' WHERE id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE projects SET id=99 WHERE id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("INSERT INTO project_members(project_id,name,path,common_dir) VALUES (1,'late','/late','/late/.git')")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE cook_runs SET terminal='other' WHERE id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("INSERT INTO cook_reports(run_id,outcome,validation,review_url) VALUES (1,'late','check','')")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("INSERT OR REPLACE INTO tasks(id,project_id,title,status) VALUES (1,1,'replaced','todo')")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("INSERT OR REPLACE INTO projects(id,name,path,space) VALUES (1,'replaced','/other','other')")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("""INSERT OR REPLACE INTO cook_runs(id,task_id,project_id,space,worktree,base,hc_session,name,profile,launch_state)
+                            VALUES (1,2,1,'sp1','/other','other','other','other','default','started')""")
+                report_env = self.env | {'HC_TERMINAL_ID': 't1', 'HC_SESSION': 'my-session'}
+                report_env.pop('HC_SOCKET', None)
+                report = subprocess.run([ROOT / 'bin/ltc-report', '--outcome', 'late', '--validation', 'checks'],
+                                        env=report_env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(report.returncode, 0, report.stdout)
+                self.assertIn('closure state changed', report.stderr)
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, error or output)
+        self.assertEqual(json.loads(output)['state'], 'closed')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+        self.assertTrue(self.worktree.exists())
+
+    def test_unrelated_close_can_finish_while_first_close_waits_in_herdr(self):
+        self.done()
+        second_tree = self.root / 'second-tree'
+        second_tree.mkdir()
+        second_state = self.root / 'second-state'
+        labels = self.labels | {'ltc.run': '2', 'ltc.task': '2'}
+        second_state.write_text(json.dumps({'address': 't2', 'state': 'finished', 'labels': labels}))
+        self.env['STATE_t2'] = str(second_state)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO tasks(project_id,title,status) VALUES (1,'second','done')")
+            conn.execute('''INSERT INTO cook_runs(task_id,project_id,space,worktree,base,terminal,hc_session,name,profile,launch_state)
+                SELECT 2,project_id,space,?,base,'t2',hc_session,'second',profile,'started' FROM cook_runs WHERE id=1''',
+                         (str(second_tree),))
+        pause = self.root / 'pause-first-close'
+        command = [ROOT / 'bin/ltc-cook-control', 'close', '1']
+        with subprocess.Popen(command, env=self.env | {'PAUSE_CLOSE': str(pause)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(200):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                second = self.call('close', '2')
+                self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
+                self.assertEqual(json.loads(second.stdout)['state'], 'closed')
+                self.assertFalse(second_state.exists())
+                self.assertTrue(self.state.exists())
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, error or output)
+        self.assertEqual(json.loads(output)['state'], 'closed')
+
+    def test_pending_cleanup_can_be_cancelled_only_with_intact_worktree(self):
+        self.done()
+        terminal = json.loads(self.state.read_text())
+        terminal['state'] = 'finished'
+        self.state.write_text(json.dumps(terminal))
+        real_git = shutil.which('git')
+        git = self.root / 'git'
+        git.write_text('''#!/usr/bin/env python3
+import os, sys
+if 'worktree' in sys.argv and 'remove' in sys.argv: sys.exit(71)
+os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *sys.argv[1:]])
+''')
+        git.chmod(0o755)
+        self.env['REAL_GIT'] = real_git
+        result = self.cleanup(now=self.created + WEEK_NS + 60 * 10**9, ok=False)
+        self.assertEqual(result['state'], 'refused')
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+        cancelled = self.call('cancel-intent', '--operation=cleanup', '1')
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr or cancelled.stdout)
+        self.assertEqual(json.loads(cancelled.stdout)['state'], 'intent_cancelled')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+        self.assertTrue(self.worktree.exists())
+
+    def test_cannot_cancel_cleanup_intent_after_worktree_removed(self):
+        self.done()
+        terminal = json.loads(self.state.read_text())
+        terminal['state'] = 'finished'
+        self.state.write_text(json.dumps(terminal))
+        interrupted = self.call('cleanup', '1', now=self.created + WEEK_NS + 60 * 10**9,
+                                interrupt_after='worktree remove')
+        self.assertEqual(interrupted.returncode, 87, interrupted)
+        self.assertFalse(self.worktree.exists())
+        refused = self.call('cancel-intent', '--operation=cleanup', '1')
+        self.assertEqual(refused.returncode, 1, refused)
+        self.assertIn('already removed', json.loads(refused.stdout)['reason'])
+        self.assertEqual(self.cleanup(now=self.created + WEEK_NS + 60 * 10**9)['state'], 'removed')
+
+    def test_cleanup_effect_allows_unrelated_writes_and_fences_its_task(self):
+        self.done()
+        terminal = json.loads(self.state.read_text())
+        terminal['state'] = 'finished'
+        self.state.write_text(json.dumps(terminal))
+        real_git = shutil.which('git')
+        git = self.root / 'git'
+        git.write_text('''#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+if 'worktree' in sys.argv and 'remove' in sys.argv:
+    pause = Path(os.environ['PAUSE_REMOVE']); pause.touch()
+    for _ in range(200):
+        if not pause.exists(): break
+        time.sleep(.02)
+os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *sys.argv[1:]])
+''')
+        git.chmod(0o755)
+        pause = self.root / 'pause-remove'
+        now = self.created + WEEK_NS + 60 * 10**9
+        script = '''import sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+now = int(sys.argv[2]); time.time_ns = lambda: now; time.time = lambda: now / 10**9
+import ltc_cook_control
+sys.argv = [sys.argv[1], 'cleanup', '1']
+sys.exit(ltc_cook_control.main())
+'''
+        command = [sys.executable, '-c', script, str(ROOT / 'bin/ltc_cook_control.py'), str(now)]
+        env = self.env | {'REAL_GIT': real_git, 'PAUSE_REMOVE': str(pause)}
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(200):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    writer.execute("INSERT INTO tasks(project_id,title) VALUES (1,'independent')")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE worktree_origins SET token='changed' WHERE run_id=1")
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, 'operation pending'):
+                        writer.execute("UPDATE projects SET space='other' WHERE id=1")
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, error or output)
+        self.assertEqual(json.loads(output)['state'], 'removed')
+        self.assertFalse(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='in_progress' WHERE id=1")
 
     def test_terminal_removal_retry_preserves_the_worktree(self):
         with sqlite3.connect(self.db) as conn:
@@ -746,7 +1363,7 @@ runpy.run_path(path, run_name='__main__')
         self.done()
         self.close()
         with sqlite3.connect(self.db) as conn:
-            conn.execute('CREATE TABLE removed_worktrees (run_id INTEGER PRIMARY KEY, worktree TEXT)')
+            conn.execute('CREATE TABLE IF NOT EXISTS removed_worktrees (run_id INTEGER PRIMARY KEY, worktree TEXT)')
             conn.execute("""CREATE TRIGGER fail_receipt BEFORE INSERT ON removed_worktrees
                 BEGIN SELECT RAISE(ABORT, 'cleanup receipt write failed'); END""")
         now = self.created + WEEK_NS
@@ -815,6 +1432,284 @@ runpy.run_path(path, run_name='__main__')
             self.assertEqual(conn.execute('SELECT validation FROM cook_reports WHERE id=1').fetchall(),
                              [('checks passed',)])
             self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_finalization_closes_refused_earlier_generation(self):
+        source, old = self.managed_after_refused_attempt()
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+        self.assertFalse(old.exists())
+        self.assertFalse(self.state.exists())
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT run_id,generation,closed_at IS NOT NULL FROM refused_terminal_closures').fetchall(),
+                             [(1, 1, 1)])
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+
+    def test_finalization_reconciles_interrupted_refused_terminal_close(self):
+        source, old = self.managed_after_refused_attempt()
+        interrupted = self.call('finalize', *self.finalize_args(source), '--', '1', interrupt_after='rm')
+        self.assertEqual(interrupted.returncode, 87, interrupted)
+        self.assertFalse(old.exists())
+        self.assertTrue(self.state.exists())
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT closed_at FROM refused_terminal_closures').fetchone(), (None,))
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+        self.assertFalse(self.state.exists())
+
+    def test_refused_terminal_removal_does_not_hold_registry_writer(self):
+        source, old = self.managed_after_refused_attempt()
+        pause = self.root / 'pause-old-rm'
+        command = [ROOT / 'bin/ltc-cook-control', 'finalize', *self.finalize_args(source), '--', '1']
+        with subprocess.Popen(command, env=self.env | {'PAUSE_RM': str(pause)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                for _ in range(200):
+                    if pause.exists() or process.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertTrue(pause.exists())
+                with sqlite3.connect(self.db, timeout=.2) as writer:
+                    writer.execute('BEGIN IMMEDIATE')
+                    writer.execute("UPDATE projects SET description='unrelated update' WHERE id=1")
+            finally:
+                pause.unlink(missing_ok=True)
+                output, error = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, error or output)
+        self.assertFalse(old.exists())
+
+    def test_finalization_preserves_mismatched_refused_terminal(self):
+        source, old = self.managed_after_refused_attempt()
+        terminal = json.loads(old.read_text())
+        terminal['labels']['ltc.generation'] = 'wrong'
+        old.write_text(json.dumps(terminal))
+        result = self.finalize(source, ok=False)
+        self.assertIn('identity_mismatch', result['reason'])
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_finalization_leaves_refused_attempt_when_current_cook_is_active(self):
+        source, old = self.managed_after_refused_attempt()
+        terminal = json.loads(self.state.read_text())
+        terminal['status']['state'] = 'working'
+        self.state.write_text(json.dumps(terminal))
+        result = self.finalize(source, ok=False)
+        self.assertIn('not verified idle or done', result['reason'])
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+        self.assertIsNone(result['terminal_intent_at'])
+
+    def test_finalization_checks_all_refused_terminals_before_removing_any(self):
+        source, old = self.managed_after_refused_attempt(second=True)
+        second = Path(self.env['STATE_t-old2'])
+        terminal = json.loads(second.read_text())
+        terminal['labels']['ltc.generation'] = 'wrong'
+        second.write_text(json.dumps(terminal))
+        result = self.finalize(source, ok=False)
+        self.assertIn('identity_mismatch', result['reason'])
+        self.assertTrue(old.exists())
+        self.assertTrue(second.exists())
+        terminal['labels']['ltc.generation'] = '2'
+        second.write_text(json.dumps(terminal))
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+        self.assertFalse(old.exists())
+        self.assertFalse(second.exists())
+
+    def test_finalization_preserves_worktree_if_refused_terminal_is_missing_before_intent(self):
+        source, old = self.managed_after_refused_attempt()
+        terminal = old.read_text()
+        old.unlink()
+        result = self.finalize(source, ok=False)
+        self.assertIn('missing before a closure intent', result['reason'])
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM refused_terminal_closures').fetchone(), (0,))
+        old.write_text(terminal)
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+
+    def test_completed_old_finalization_can_reconcile_refused_terminal(self):
+        source, old = self.managed_after_refused_attempt()
+        terminal = old.read_text()
+        completed = self.finalize(source)
+        # Simulate a finalization made before per-generation receipts existed.
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('DELETE FROM refused_terminal_closures')
+        old.write_text(terminal)
+        self.assertEqual(self.finalize(source), completed)
+        self.assertFalse(old.exists())
+
+    def test_closed_refused_terminal_reappearing_is_not_removed(self):
+        source, old = self.managed_after_refused_attempt()
+        terminal = old.read_text()
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+        old.write_text(terminal)
+        refused = self.finalize(source, ok=False)
+        self.assertIn('Previously closed terminal attempt still exists', refused['reason'])
+        self.assertTrue(old.exists())
+
+    def test_completed_finalization_will_not_close_attempt_after_task_reopened(self):
+        source, old = self.managed_after_refused_attempt()
+        terminal = old.read_text()
+        self.finalize(source)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('DELETE FROM refused_terminal_closures')
+            conn.execute("UPDATE tasks SET status='in_progress'")
+        old.write_text(terminal)
+        result = self.finalize(source, ok=False)
+        self.assertIn('Finalization owner identity changed', result['reason'])
+        self.assertTrue(old.exists())
+
+    def test_refused_terminal_receipt_write_failure_can_retry(self):
+        source, old = self.managed_after_refused_attempt()
+        # Initialize the finalization tables before installing the fault.
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('''CREATE TRIGGER fail_refused_receipt BEFORE UPDATE OF closed_at ON refused_terminal_closures
+                BEGIN SELECT RAISE(ABORT, 'refused receipt failed'); END''')
+        refused = self.finalize(source, ok=False)
+        self.assertIn('refused receipt failed', refused['reason'])
+        self.assertFalse(old.exists())
+        self.assertTrue(self.state.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('DROP TRIGGER fail_refused_receipt')
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+
+    def test_refused_terminal_is_not_removed_if_intent_write_fails(self):
+        source, old = self.managed_after_refused_attempt()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('''CREATE TRIGGER fail_refused_intent BEFORE INSERT ON refused_terminal_closures
+                BEGIN SELECT RAISE(ABORT, 'refused intent failed'); END''')
+        result = self.finalize(source, ok=False)
+        self.assertIn('refused intent failed', result['reason'])
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('DROP TRIGGER fail_refused_intent')
+        self.assertEqual(self.finalize(source)['state'], 'completed')
+
+    def test_refused_terminal_retry_rejects_changed_attempt_identity(self):
+        source, old = self.managed_after_refused_attempt()
+        self.env['FAIL_RM'] = '1'
+        self.assertIn('Herdr rm failed', self.finalize(source, ok=False)['reason'])
+        del self.env['FAIL_RM']
+        terminal = json.loads(old.read_text())
+        terminal['labels']['ltc.delivery'] = 'replacement'
+        old.write_text(json.dumps(terminal))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_start_attempts SET delivery='replacement' WHERE run_id=1 AND generation=1")
+        result = self.finalize(source, ok=False)
+        self.assertIn('different identity', result['reason'])
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+
+    def test_refused_terminal_retry_rejects_deleted_attempt_evidence(self):
+        source, old = self.managed_after_refused_attempt()
+        self.env['FAIL_RM'] = '1'
+        self.assertIn('Herdr rm failed', self.finalize(source, ok=False)['reason'])
+        del self.env['FAIL_RM']
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('DELETE FROM cook_start_attempts WHERE run_id=1 AND generation=1')
+        result = self.finalize(source, ok=False)
+        self.assertIn('attempt evidence is missing', result['reason'])
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+
+    def test_legacy_close_reconciles_refused_attempt_and_preserves_worktree(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        self.assertEqual(self.close()['state'], 'closed')
+        self.assertFalse(old.exists())
+        self.assertFalse(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT closed_at IS NOT NULL FROM refused_terminal_closures').fetchone(), (1,))
+
+    def test_legacy_close_recovers_after_refused_terminal_removal(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        interrupted = self.call('close', '1', interrupt_after='rm')
+        self.assertEqual(interrupted.returncode, 87, interrupted)
+        self.assertFalse(old.exists())
+        self.assertTrue(self.state.exists())
+        self.assertEqual(self.close()['state'], 'closed')
+        self.assertFalse(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_repeated_legacy_close_reconciles_previously_leaked_attempt(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        self.state.unlink()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('CREATE TABLE closed_runs (run_id INTEGER PRIMARY KEY, last_run_id INTEGER, terminal_only INTEGER)')
+            conn.execute('INSERT INTO closed_runs VALUES (1,NULL,1)')
+        self.assertEqual(self.close()['state'], 'already_closed')
+        self.assertFalse(old.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_cancelled_close_reconciles_refused_attempt(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='cancelled'")
+            update(conn, 1, terminal_at=time.time())
+        terminal = json.loads(self.state.read_text())
+        terminal.update(state='finished', cwd=str(self.worktree))
+        self.state.write_text(json.dumps(terminal))
+        self.assertEqual(self.close()['state'], 'closed')
+        self.assertFalse(old.exists())
+        self.assertTrue(self.worktree.exists())
+
+    def test_legacy_close_preserves_mismatched_refused_attempt(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        terminal = json.loads(old.read_text())
+        terminal['labels']['ltc.generation'] = 'wrong'
+        old.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('identity_mismatch', result.stdout)
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+
+    def test_legacy_close_does_not_remove_old_attempt_while_cook_is_active(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        terminal = json.loads(self.state.read_text())
+        terminal['status']['state'] = 'working'
+        self.state.write_text(json.dumps(terminal))
+        result = self.call('close', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('not verified idle or done', result.stdout)
+        self.assertTrue(old.exists())
+        self.assertTrue(self.state.exists())
+
+    def test_close_attempts_handles_retry_without_recorded_current_terminal(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE tasks SET status='in_progress'")
+            conn.execute("UPDATE cook_runs SET terminal=NULL,launch_state='starting'")
+            update(conn, 1, stage='git_ready', terminal_at=None, terminal_intent_at=None,
+                   harness_at=None, delivery_at=None, ack_at=None)
+        result = self.call('close-attempts', '1')
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((json.loads(result.stdout)['state'], json.loads(result.stdout)['attempts']), ('reconciled', 1))
+        self.assertFalse(old.exists())
+        self.assertTrue(self.state.exists())
+        self.assertTrue(self.worktree.exists())
+        self.assertEqual(self.call('close-attempts', '1').returncode, 0)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute('SELECT status FROM tasks').fetchone(), ('in_progress',))
+            self.assertIsNone(conn.execute('SELECT terminal FROM cook_runs').fetchone()[0])
+
+    def test_close_attempts_rejects_mismatched_or_busy_terminal(self):
+        _, old = self.managed_after_refused_attempt(authorize=False)
+        terminal = json.loads(old.read_text())
+        terminal['labels']['ltc.generation'] = 'wrong'
+        old.write_text(json.dumps(terminal))
+        result = self.call('close-attempts', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('identity_mismatch', result.stdout)
+        self.assertTrue(old.exists())
+        terminal['labels']['ltc.generation'] = '1'
+        old.write_text(json.dumps(terminal))
+        with task_lock(self.db.resolve(), 1):
+            result = self.call('close-attempts', '1')
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('Another operation is active', result.stdout)
+        self.assertTrue(old.exists())
 
     def test_finalize_queues_configured_target_and_waits_for_preview_acknowledgment(self):
         with socket.socket() as branch, socket.socket() as preview, socket.socket() as remote:

@@ -204,6 +204,7 @@ print(Path({str(fixture)!r}).read_text(), end='')
         self.assertIn('separate close and cleanup', blocked['content'][0]['text'])
         self.assertTrue(blocked['isError'])
         self.assertTrue(Path(run['worktree']).exists())
+
         other = self.root / 'other'
         subprocess.run(['git', 'init', '-q', str(other)], env=self.env, check=True)
         self.registry('project', 'add', 'other', str(other), '--space', 'other-space')
@@ -266,6 +267,37 @@ sys.exit(1)
         self.assertNotIn('foreign-private', foreign['content'][0]['text'])
         self.assertEqual(calls.read_text(), "['cleanup', '--', '1']\n['finalization-status', '--', '1']\n")
         self.assertTrue(Path(run['worktree']).exists())
+
+    def test_attempt_reconciliation_is_scoped_and_checks_receipt(self):
+        self.registry('task', 'add', 'test', 'own')
+        run = json.loads(self.success('dispatch', task_id=1))
+        installation = self.copy_installation()
+        receipt = self.root / 'attempt-receipt'
+        receipt.write_text(json.dumps(dict(run_id=1, task_id=1, worktree=run['worktree'],
+                                           state='reconciled', attempts=1)))
+        tool = installation / 'ltc-cook-control'
+        tool.write_text('#!' + sys.executable + '\n' + f'''
+import sys
+from pathlib import Path
+if sys.argv[1:] == ['cleanup', '--help']: sys.exit(0)
+assert sys.argv[1:] in (['close-attempts', '--', '1'], ['cancel-intent', '--operation=close', '--', '1'])
+print(Path({str(receipt)!r}).read_text())
+''')
+        tool.chmod(0o755)
+        status = installation / 'ltc-status'
+        status.write_text('#!' + sys.executable + "\nimport sys\nassert sys.argv[1:] == ['--pending-close','--','test']\nprint('{}')\n")
+        status.chmod(0o755)
+        self.assertEqual(json.loads(self.success('status', pending_close=True)), {})
+        self.assertEqual(json.loads(self.success('close_attempts', run_id=1))['attempts'], 1)
+        self.assertTrue(self.call('close_attempts', run_id=99)['isError'])
+        receipt.write_text(json.dumps(dict(run_id=1, task_id=1, worktree='foreign', state='reconciled', attempts=1)))
+        self.assertIn('Unverified cleanup response', self.call('close_attempts', run_id=1)['content'][0]['text'])
+        receipt.write_text(json.dumps(dict(run_id=1, task_id=1, worktree=run['worktree'], state='reconciled', attempts=-1)))
+        self.assertIn('Unexpected terminal attempt', self.call('close_attempts', run_id=1)['content'][0]['text'])
+        receipt.write_text(json.dumps(dict(run_id=1, task_id=1, worktree=run['worktree'], state='intent_cancelled', operation='close')))
+        self.assertEqual(json.loads(self.success('cancel_intent', run_id=1, operation='close'))['state'], 'intent_cancelled')
+        self.assertTrue(self.call('cancel_intent', run_id=1, operation='other')['isError'])
+        self.assertTrue(self.call('cancel_intent', run_id=99, operation='close')['isError'])
 
     def test_codex_preflight_and_configuration_failure(self):
         self.script('codex', """import json, os, sys

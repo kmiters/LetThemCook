@@ -6,6 +6,7 @@ import time
 from typing import Optional
 
 from ltc_endpoint import verify_callback
+from ltc_operation_fence import install as install_operation_fences
 from ltc_status import inspect_terminal
 
 
@@ -45,6 +46,7 @@ def setup(conn):
         payload TEXT NOT NULL, stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         offered_at TEXT, read_at TEXT, ack_at TEXT, ack_terminal TEXT, ack_run INTEGER REFERENCES cook_runs(id))''')
     conn.execute('CREATE INDEX IF NOT EXISTS lavish_batches_review ON lavish_batches(review,id)')
+    install_operation_fences(conn)
 
 
 def bind(conn, review, agent):

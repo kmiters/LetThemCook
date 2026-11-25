@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess
 
+from ltc_operation_fence import install as install_operation_fences
 
 def ensure_members(conn):
     conn.execute('''CREATE TABLE IF NOT EXISTS project_members (
@@ -12,6 +13,7 @@ def ensure_members(conn):
     for table in ('tasks', 'cook_runs'):
         if 'member_id' not in {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}:
             conn.execute(f'ALTER TABLE {table} ADD COLUMN member_id INTEGER REFERENCES project_members(id)')
+    install_operation_fences(conn)
 
 
 def has_members_table(conn):
