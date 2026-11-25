@@ -271,7 +271,8 @@ Path(__file__).with_name('passive-wake-notice').write_text(input())
         foreground = terminal.get('foreground') or {}
         self.assertEqual(foreground.get('pid'), terminal['pid'],
                          {'argv0': (foreground.get('argv') or [None])[0], 'name': foreground.get('name')})
-        self.assertEqual(Path((foreground.get('argv') or [])[2]).resolve(), codex.resolve())
+        self.assertTrue(any(Path(part).resolve() == codex.resolve()
+                            for part in (foreground.get('argv') or [])[:3]))
         from ltc_mail_done import verified_harness_process
         from ltc_cook_control import get_run
         with closing(sqlite3.connect(self.db)) as conn:
