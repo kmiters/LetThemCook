@@ -35,6 +35,8 @@ class ChefToolsTest(unittest.TestCase):
         self.script('hc', 'import os, sys, subprocess, json\n' + CHEF_GET + """
 assert sys.argv[1] == 'run'
 child = sys.argv[sys.argv.index('--') + 1:]
+if len(child) > 1 and child[1].endswith('ltc_passive_start.py'):
+    child = child[6:]
 subprocess.run(child, cwd=sys.argv[sys.argv.index('--cwd') + 1], check=True)
 print(json.dumps({'address': 'test-cook'}))
 """)

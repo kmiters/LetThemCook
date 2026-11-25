@@ -76,7 +76,10 @@ else:
     separator = sys.argv.index('--')
     argv = sys.argv[1:separator]
     labels = dict(argv[i+1].split('=', 1) for i, arg in enumerate(argv) if arg == '--label')
-    subprocess.run(sys.argv[separator+1:], cwd=argv[argv.index('--cwd')+1], check=not os.environ.get('TEST_UNAVAILABLE_MODEL'))
+    child = sys.argv[separator+1:]
+    if len(child) > 1 and child[1].endswith('ltc_passive_start.py'):
+        child = child[6:]
+    subprocess.run(child, cwd=argv[argv.index('--cwd')+1], check=not os.environ.get('TEST_UNAVAILABLE_MODEL'))
     terminal = {'address': 'test-' + labels.get('ltc.run', 'standalone'), 'state': 'finished', 'labels': labels}
     if 'TEST_FIRST_MESSAGE' in os.environ:
         terminal['first_message'] = {'sent': json.loads(os.environ['TEST_FIRST_MESSAGE']),

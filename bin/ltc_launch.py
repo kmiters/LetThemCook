@@ -56,6 +56,8 @@ def setup(conn):
         run_id INTEGER NOT NULL, generation INTEGER NOT NULL, delivery TEXT NOT NULL,
         terminal TEXT NOT NULL, state TEXT NOT NULL,
         PRIMARY KEY (run_id, generation))""")
+    if 'request_hash' not in {row[1] for row in conn.execute('PRAGMA table_info(cook_start_attempts)')}:
+        conn.execute('ALTER TABLE cook_start_attempts ADD COLUMN request_hash TEXT')
 
 
 @contextmanager
@@ -213,6 +215,10 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
         if (terminal.get('address') != address or terminal.get('state') != 'finished'
                 or not matches(terminal, latest, saved, token)):
             raise Conflict('refused_terminal_unverified')
+        if binding is None or not chef:
+            raise Conflict('chef_binding_unverified')
+        conn.execute('UPDATE cook_start_attempts SET request_hash=? WHERE run_id=? AND generation=?',
+                     (saved['request_hash'], run['id'], saved['generation']))
         recorded = bool(saved['blocked'] and note)
         if recorded:
             conn.execute('INSERT INTO cook_launch_decisions(run_id,note,chef) VALUES (?,?,?)',
@@ -224,7 +230,7 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
             updated_at=CURRENT_TIMESTAMP WHERE id=?""", (run['id'],))
         update(conn, run['id'], generation=saved['generation'] + 1, stage='git_ready',
                terminal_intent_at=None, terminal_at=None, harness_at=None, delivery_at=None,
-               request_receipt=None, problem=None, blocked=0, next_attempt=None)
+               request_receipt=None, request_hash='', problem=None, blocked=0, next_attempt=None)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -613,6 +619,21 @@ class Launch:
                 attempt = self.saved['recoveries'] + 1
                 self.save(recoveries=attempt, next_attempt=now + 2 ** attempt)
         reconciling_terminal = self.saved['terminal_intent_at'] is not None
+        if not reconciling_terminal and command is not None and not self.saved['request_hash']:
+            try:
+                latest, saved = checked_write(self.conn, self.run, self.saved)
+                self.verify_effect_scope(latest)
+                if self.binding is None or chef_binding(self.conn, latest['project_id']) != self.binding:
+                    raise Conflict('chef_binding_changed')
+                if self.migration_predecessor is not None:
+                    from ltc_space_migration import require_review
+                    require_review(self.conn, self.migration_predecessor, self.binding)
+                update(self.conn, self.id, request_hash=fingerprint(command))
+                self.conn.commit()
+                self.saved = lookup(self.conn, self.id)
+            except (OSError, sqlite3.Error, ValueError):
+                self.conn.rollback()
+                return self.result(error='launch_request_unverified')
         if not reconciling_terminal and (command is None or fingerprint(command) != self.saved['request_hash']):
             return self.retry_problem('launch_request_changed')
         step = 'git_outcome_unknown'
