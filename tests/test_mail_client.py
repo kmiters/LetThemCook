@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'bin'
 sys.path.insert(0, str(BIN))
 from ltc_launch import ack_prompt
-from ltc_mail_client import COOK_WAIT_LIMIT, MAIL_WAIT_LIMIT
 from ltc_message_binding import parent_pid
 from ltc_watch import schema
 
@@ -146,11 +145,11 @@ class MailClientTest(unittest.TestCase):
         sent = self.chef('mail_send', recipient='cook:1', request_key='long-wait',
                          kind='information', body='Ready')
 
-        self.assertEqual(self.cook_ok(1, 'wait', '--seconds', str(COOK_WAIT_LIMIT)), {'mail_pending': True})
+        self.assertEqual(self.cook_ok(1, 'wait', '--seconds', '240'), {'mail_pending': True})
         self.assertEqual(self.chef('mail_status', message_id=sent['id'])['attempts'], 0)
-        refused = self.cook(1, 'wait', '--seconds', str(COOK_WAIT_LIMIT + 1))
+        refused = self.cook(1, 'wait', '--seconds', '241')
         self.assertEqual((refused.returncode, json.loads(refused.stdout)), (1, {'error': 'invalid_request'}))
-        self.assertEqual(self.denied('mail_wait', seconds=MAIL_WAIT_LIMIT + 1), 'invalid_request')
+        self.assertEqual(self.denied('mail_wait', seconds=31), 'invalid_request')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS process lookup')
     def test_darwin_parent_lookup_uses_kernel_process_info(self):
