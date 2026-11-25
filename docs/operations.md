@@ -90,6 +90,24 @@ If `ltc-launch-ack` or `ltc-report` says Herdr had insufficient permissions to o
 
 The board card shows the latest outcome. The ticket and `ltc-db task show` include up to 20 recent reports. Only explicit user acceptance authorizes final integration.
 
+### Wait for a Chef reply after reporting
+
+After saving a managed report ready for acceptance, keep the current turn open for one bounded mailbox wait. Apply the same step after saving a ready report for a revised tree. Questions, blockers and integration reports use the ordinary reporting path. If you own an active Lavish review, follow its existing review workflow first. Use the mailbox window after draining or handing off that review if the result still awaits acceptance.
+
+From the verified Cook terminal and assigned worktree, choose one wait supported by the harness. On Codex with `exec_command` and an empty `write_stdin` that can wait up to 300 seconds, use the four-minute window.
+
+```sh
+/absolute/install/bin/ltc-mailbox --db /absolute/path/to/registry.sqlite3 wait --seconds 240
+```
+
+Start the command with `exec_command` and `yield_time_ms: 1000`. If it returns a session ID, make one call to `write_stdin` for that ID with `chars: ""` and `yield_time_ms: 300000`. The same command waits for mail or its local deadline. With a shorter tool limit, choose `wait --seconds 20` in one foreground call from the start. For the short Codex call, set `yield_time_ms` to `30000`. If the harness supports neither wait, return after saving the report.
+
+On `mail_pending: true`, read each available message with `receive` and acknowledge it with its ID and receipt after reading. Verify the sender of a task direction is the assigned Chef. Handle the Chef's question or authorized revision in this turn. If you need a decision, save a “Decision needed” report. Integration still requires the Chef to relay explicit user acceptance and exact authorization for the task, action and branch. Check it against the managed acceptance record. After authorized integration, report the exact source commit and target tip, ask the Chef to close the task and end the turn so the Chef can finalize.
+
+On `mail_pending: false`, return after the single wait. If interrupted or the long tool call returns the running command again, stop the owned command through the harness when possible. Otherwise the command ends at its own deadline. Use `wait --seconds 0` once if you can still access the mailbox in the current turn. Report an access or execution blocker through the normal path and use configured approval review when required. Late mail stays queued for a verified Cook to retrieve. An ended or lost turn needs an available delivery or recovery path. The watcher in Herdr Core 0.1.21 deployments sends notices only to `idle` terminals.
+
+New baseline Cook launches pick up this procedure from the updated installation. Previously launched sessions keep their instructions. The Chef may relay this procedure in a verified active session or use the normal recovery path for a verified finished run. Keep a frozen prompt comparison on its pinned revision.
+
 ## Independent Cook review
 
 For a project with independent review enabled, the Cook stages the reviewed changes in its managed worktree and includes `--source-tree TREE` in the report ready for presentation and acceptance. Use the full ID from `git write-tree`. LTC checks the acknowledged launch and Git worktree identity and requires the index and tracked checkout to match. Untracked and ignored content is excluded. Continue using ordinary reports for questions, blockers and legacy launches. If resubmitting changed work, use a distinct report that describes the revised change and checks.
