@@ -341,7 +341,7 @@ def tick(db, bundle):
     if not result.stdout.strip():
         raise ValueError('Chef login reconciliation did not return project results')
     projects = json.loads(result.stdout)
-    fields = ('project', 'space', 'status', 'error', 'action', 'warnings')
+    fields = ('project', 'space', 'status', 'error', 'action', 'warnings', 'watcher', 'watcher_error')
     return {'state': 'reconciled', 'projects': [
         {field: entry[field] for field in fields if field in entry} for entry in projects
     ]}
