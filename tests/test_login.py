@@ -1,14 +1,16 @@
 """Exercise login jobs and native resume without changing the real GUI domain."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import plistlib
+import socketserver
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -138,7 +140,7 @@ class LoginJobTest(unittest.TestCase):
 
 class ChefResumeTest(unittest.TestCase):
     def setUp(self):
-        tmp = TemporaryDirectory(prefix='ltc-104-chef-login-')
+        tmp = TemporaryDirectory(prefix='ltc-104-chef-', dir='/tmp')
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.db = self.root / 'registry.sqlite'
@@ -165,10 +167,10 @@ class ChefResumeTest(unittest.TestCase):
 
     def test_verified_absence_claimed_once_and_occupied_space_preserved(self):
         with patch.dict(os.environ, {'HC_SESSION': 'default'}):
-            with patch('ltc_login.command', return_value=reply([], 5)):
+            with patch('ltc_watch_core.get_terminal', return_value={'state': 'live'}):
                 with self.assertRaisesRegex(ValueError, 'not verified absent'):
                     ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0')
-            with patch('ltc_login.command', return_value=reply([], 3)):
+            with patch('ltc_watch_core.get_terminal', return_value=None):
                 self.assertEqual(ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0'), NATIVE)
                 with self.assertRaisesRegex(ValueError, 'attempted this boot'):
                     ltc_login.resume_at_login(self.db, self.scope, self.space, '1.0')
@@ -186,24 +188,50 @@ class ChefResumeTest(unittest.TestCase):
                            ' print("{}")\n')
         desktop.chmod(0o700)
         hc = self.root / 'hc'
-        hc.write_text('#!/bin/sh\n'
-                      'if [ -z "$FIXTURE_TERMINAL" ]; then exit 3; fi\n'
-                      'printf "%s\\n" "$FIXTURE_TERMINAL"\n')
+        hc.write_text('#!/bin/sh\nexit 97\n')
         hc.chmod(0o700)
         args = self.root / 'tab-args.json'
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'], HC_SESSION='default',
+                   XDG_RUNTIME_DIR=str(self.root), XDG_CONFIG_HOME=str(self.root),
                    FIXTURE_ARGS=str(args),
                    FIXTURE_SPACE=json.dumps({'spaces': [dict(self.space, folder=str(self.root))]}))
-        for key in ('HC_SOCKET', 'FIXTURE_TERMINAL'):
-            env.pop(key, None)
+        env.pop('HC_SOCKET', None)
         return env, args
+
+    @contextmanager
+    def core_terminal(self, terminal=None):
+        class CoreLookup(socketserver.StreamRequestHandler):
+            def handle(self):
+                request = json.loads(self.rfile.readline())
+                response = {'jsonrpc': '2.0', 'id': request['id']}
+                if request['method'] != 'terminal.get' or request['params'] != {'terminal': 'old-chef'}:
+                    response['error'] = {'data': {'kind': 'invalid_request'}}
+                elif terminal is None:
+                    response['error'] = {'data': {'kind': 'not_found'}}
+                else:
+                    response['result'] = terminal
+                self.wfile.write(json.dumps(response).encode() + b'\n')
+
+        runtime = self.root / 'herdr-core'
+        runtime.mkdir(exist_ok=True)
+        socket = runtime / 'default.sock'
+        with socketserver.UnixStreamServer(str(socket), CoreLookup) as server:
+            thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05})
+            thread.start()
+            try:
+                yield
+            finally:
+                server.shutdown()
+                thread.join()
+                socket.unlink()
 
     def test_launcher_resumes_exact_native_id_through_existing_policy(self):
         env, args = self.launcher_fixture()
         cmd = [ROOT / 'bin/ltc-chef', '--db', self.db, '--login-recovery', '5.0']
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute('UPDATE chef_policy_receipts SET version=?', (ltc_login.PRE_USER_RULES_VERSION,))
-        launch = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
+        with self.core_terminal():
+            launch = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True, timeout=10)
         result = json.loads(launch.stdout)[0]
         self.assertEqual(result['status'], 'started')
         self.assertEqual(result['warnings'], ['Herdr Space saved folder differs from the registered Chef checkout'])
@@ -254,9 +282,9 @@ class ChefResumeTest(unittest.TestCase):
         for tabs, reported_terminal, status, exit_code in cases:
             with self.subTest(tabs=tabs, birth=reported_terminal['created_ms']):
                 fixture = dict(self.space, folder=str(ROOT), tabs=tabs)
-                result = subprocess.run(cmd, text=True, capture_output=True, timeout=10, env=dict(
-                    env, FIXTURE_SPACE=json.dumps({'spaces': [fixture]}),
-                    FIXTURE_TERMINAL=json.dumps(reported_terminal)))
+                with self.core_terminal(reported_terminal):
+                    result = subprocess.run(cmd, text=True, capture_output=True, timeout=10, env=dict(
+                        env, FIXTURE_SPACE=json.dumps({'spaces': [fixture]})))
                 self.assertEqual(result.returncode, exit_code, result.stderr)
                 report, = json.loads(result.stdout)
                 self.assertEqual(report['status'], status)
@@ -275,7 +303,7 @@ class ChefResumeTest(unittest.TestCase):
         def launch():
             return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=10)
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        with self.core_terminal(), ThreadPoolExecutor(max_workers=2) as executor:
             attempts = [executor.submit(launch) for _ in range(2)]
             outcomes = [attempt.result() for attempt in attempts]
         self.assertCountEqual([result.returncode for result in outcomes], [0, 1])
@@ -288,7 +316,7 @@ class ChefResumeTest(unittest.TestCase):
     def test_mismatched_folder_does_not_relax_recovery_evidence(self):
         space = dict(self.space, folder=str(self.root))
         with patch.dict(os.environ, {'HC_SESSION': 'default', 'HC_SOCKET': ''}):
-            with patch('ltc_login.command') as herdr:
+            with patch('ltc_watch_core.get_terminal') as herdr:
                 for changed in (dict(space, id='other'), dict(space, machine='remote')):
                     with self.assertRaisesRegex(ValueError, 'pinned local Chef Space'):
                         ltc_login.resume_at_login(self.db, self.scope, changed, '1.0')

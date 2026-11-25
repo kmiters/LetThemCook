@@ -136,9 +136,12 @@ def claude_probe(executable, policy_args):
         raise ValueError('Claude effective permissions or exclusive Chef MCP connection could not be verified')
 
 
-def terminal_birth(address, root):
-    data = json.loads(subprocess.check_output(['hc', 'get', address], stderr=subprocess.DEVNULL, timeout=5))
-    if (data.get('address') != address or data.get('state') != 'live'
+def terminal_birth(address, root, *, get_terminal=None):
+    if get_terminal is None:
+        data = json.loads(subprocess.check_output(['hc', 'get', address], stderr=subprocess.DEVNULL, timeout=5))
+    else:
+        data = get_terminal(os.environ.get('HC_SESSION') or 'default', address)
+    if (not isinstance(data, dict) or data.get('address') != address or data.get('state') != 'live'
             or not isinstance(data.get('cwd'), str) or Path(data['cwd']).resolve() != root
             or type(data.get('created_ms')) is not int):
         raise ValueError('Cannot verify the live Chef terminal')
@@ -163,7 +166,7 @@ def record(db, project, root, space, harness, resume):
                      (project, space, session, terminal, birth, str(root), harness, VERSION, resume or None))
 
 
-def tab_verified(db, project, tab):
+def tab_verified(db, project, tab, *, get_terminal=None):
     terminals = tab.get('terminals', [])
     if len(terminals) != 1 or os.environ.get('HC_SOCKET'):
         return False
@@ -182,7 +185,7 @@ def tab_verified(db, project, tab):
     if not receipt:
         return False
     try:
-        return terminal_birth(address, root) == receipt[0]
+        return terminal_birth(address, root, get_terminal=get_terminal) == receipt[0]
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         return False
 

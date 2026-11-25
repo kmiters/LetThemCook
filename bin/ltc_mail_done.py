@@ -17,6 +17,36 @@ SNAPSHOT_FIELDS = (
 )
 
 
+def verified_harness_process(conn, run, terminal, app):
+    """Recognize legacy direct launches and verified passive-start execs."""
+    argv = terminal.get('argv')
+    foreground = terminal.get('foreground')
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
+        return False
+    if HARNESS_APPS.get(Path(argv[0]).name) == app:
+        return foreground is None or (isinstance(foreground, dict) and foreground.get('pid') == terminal['pid'])
+    if (len(argv) < 7 or not isinstance(foreground, dict) or foreground.get('pid') != terminal['pid']
+            or not isinstance(foreground.get('argv'), list)):
+        return False
+    try:
+        from ltc_launch import fingerprint
+        wrapper = Path(__file__).resolve().with_name('ltc_passive_start.py')
+        database = Path(conn.execute('PRAGMA database_list').fetchone()[2]).resolve(strict=True)
+        launch = conn.execute('SELECT delivery, request_hash FROM cook_launches WHERE run_id=?',
+                              (run['id'],)).fetchone()
+        command = argv[6:]
+        if (Path(argv[1]).resolve(strict=True) != wrapper or Path(argv[2]).resolve(strict=True) != database
+                or argv[3] != str(run['id']) or not launch or argv[4] != launch[0]
+                or fingerprint(command) != launch[1] or not command
+                or HARNESS_APPS.get(Path(command[0]).name) != app):
+            return False
+        executable = Path(command[0]).resolve(strict=True)
+        return any(isinstance(part, str) and Path(part).resolve() == executable
+                   for part in foreground['argv'][:3])
+    except (IndexError, OSError, TypeError, ValueError):
+        return False
+
+
 def same_terminal(expected, current):
     return bool(current and all(expected.get(key) == current.get(key) for key in SNAPSHOT_FIELDS))
 
@@ -76,12 +106,7 @@ def notify_cook(conn, address, session, expected, claim):
             harness = run.get('harness')
             if (state == 'done' or harness) and HARNESS_APPS.get(harness) != app:
                 return 'endpoint_unverified'
-            argv = current.get('argv')
-            foreground = current.get('foreground')
-            if (not isinstance(argv, list) or not argv or not isinstance(argv[0], str)
-                    or HARNESS_APPS.get(Path(argv[0]).name) != app
-                    or (foreground is not None and (not isinstance(foreground, dict)
-                                                     or foreground.get('pid') != current['pid']))):
+            if not verified_harness_process(conn, run, current, app):
                 return 'endpoint_unverified'
             if (current.get('cwd') != str(Path(run['worktree']).resolve())
                     or not same_terminal(expected, current)):

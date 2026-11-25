@@ -364,7 +364,20 @@ class WaitTest(unittest.TestCase):
     def test_running_legacy_watcher_wakes_wait_and_releases_unchanged_lock(self):
         self.start()
         self.assertEqual(self.wait('--check'), {'status': 'watcher_unavailable'})
-        with subprocess.Popen([ROOT / 'bin/ltc-watch', 'run', 'app', '--interval', '1'], env=self.env,
+        # Route lookups to this test's fake hc. The real UNIX socket transport
+        # is exercised by the isolated Herdr integration tests.
+        fixture_worker = """
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv.pop(1))
+import ltc_watch
+
+with patch.object(ltc_watch, 'get_terminal', ltc_watch.info):
+    sys.exit(ltc_watch.main())
+"""
+        with subprocess.Popen([sys.executable, '-c', fixture_worker, ROOT / 'bin', 'run', 'app',
+                               '--interval', '1'], env=self.env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as watcher:
             try:
                 until = Event()

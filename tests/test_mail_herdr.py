@@ -1,4 +1,5 @@
 """Opt-in PTY check with private state and no model calls."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -13,15 +14,21 @@ import tempfile
 import time
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'bin'
 sys.path.insert(0, str(BIN))
-from ltc_mail_wake import CHEF_NOTICE, COOK_NOTICE
-from ltc_watch import schema, watcher_name, watcher_running
+from ltc_chef_policy import record
+from ltc_mail_client import broker_for, storage_path
+from ltc_mail_wake import CHEF_NOTICE, COOK_NOTICE, deliver
+from ltc_supervisor import supervisor_tab
+from ltc_watch import ensure_bound_watcher, schema, watcher_name, watcher_running
+from ltc_watch_core import CoreError, get_terminal, send_idle_notice, socket_path
 
 
 AGENT = r"""
+from concurrent.futures import ThreadPoolExecutor
 import json, select, subprocess, sys
 from pathlib import Path
 
@@ -87,6 +94,9 @@ while True:
         reply(update)
     elif op == 'mcp':
         reply(mcp(*args))
+    elif op == 'send_many':
+        with ThreadPoolExecutor(max_workers=len(args)) as pool:
+            reply(list(pool.map(lambda request: mcp('mail_send', request), args)))
     elif op == 'mail':
         reply(mailbox(*args))
     elif op == 'send':
@@ -121,6 +131,7 @@ class HerdrMailTest(unittest.TestCase):
         agent.write_text(AGENT)
         with closing(sqlite3.connect(self.db)) as conn, conn:
             schema(conn)
+            conn.execute("UPDATE projects SET chef_harness='codex' WHERE id=1")
             token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
             for role, cwd, labels in (
                 ('chef', self.project, {'ltc.chef.registry': token, 'ltc.chef.project': '1'}),
@@ -143,6 +154,14 @@ class HerdrMailTest(unittest.TestCase):
         self.addresses['watcher'] = bound['watcher']['address']
         self.fixture('cook', 'mail', 'peers')
         self.await_value(lambda: watcher_running(self.lock))
+        with patch.dict(os.environ, self.env | {'HC_TERMINAL_ID': self.addresses['chef']}, clear=True):
+            record(self.db, 1, self.project, 'test-space', 'codex', None)
+        self.desktop = self.root / 'herdr-app'
+        spaces = {'spaces': [{'id': 'test-space', 'folder': str(self.project), 'tabs': [
+            {'id': 'fixture-chef', 'name': supervisor_tab('Chef', 'app'),
+             'terminals': [{'terminal': self.addresses['chef']}]}]}]}
+        self.desktop.write_text('#!/bin/sh\ncat <<\'EOF\'\n' + json.dumps(spaces) + '\nEOF\n')
+        self.desktop.chmod(0o700)
 
     def command(self, *args):
         return subprocess.run(args, env=self.env, check=True, text=True, capture_output=True, timeout=12).stdout
@@ -183,18 +202,96 @@ class HerdrMailTest(unittest.TestCase):
             self.pids.add(pid)
             return pid
 
+    def stop_watcher(self):
+        address = self.addresses.pop('watcher')
+        pid = self.hc('get', address)['pid']
+        self.pids.add(pid)
+        self.worker(pid)
+        self.hc('kill', address)
+        self.await_value(lambda: not watcher_running(self.lock))
+        self.await_value(lambda: not watcher_running(self.lock.with_suffix('.supervise.lock')))
+
+    def reconcile(self, *, chef_status=0):
+        proc = subprocess.run([BIN / 'ltc-chef', '--db', self.db, '--login-recovery', '1.0'],
+                              env=self.env, text=True, capture_output=True, timeout=12)
+        self.assertEqual(proc.returncode, chef_status, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)[0]
+
     def stop_test_runtime(self):
+        with patch.dict(os.environ, self.env, clear=True):
+            path = socket_path(self.env['HC_SESSION'])
+        if not path.is_socket():
+            return
         try:
             status = self.hc('server', 'status')
             self.pids.add(status['pid'])
             self.pids.update(holder['pid'] for holder in status['holders'])
+            if 'watcher' in self.addresses:
+                watcher = self.hc('get', self.addresses['watcher'])
+                if type(watcher.get('pid')) is int:
+                    self.worker(watcher['pid'])
             for address in self.addresses.values():
                 self.hc('kill', address)
         finally:
             self.hc('server', 'stop')
+            self.await_value(lambda: not path.is_socket())
             for pid in self.pids:
                 self.await_value(lambda: subprocess.run(
                     ['/bin/ps', '-p', str(pid), '-o', 'pid='], stdout=subprocess.DEVNULL).returncode == 1)
+
+    def test_passive_terminal_exposes_cook_identity_for_done_wake(self):
+        self.command('git', '-C', self.project, 'config', 'user.name', 'Fixture')
+        self.command('git', '-C', self.project, 'config', 'user.email', 'fixture@example.invalid')
+        self.command('git', '-C', self.project, 'commit', '--allow-empty', '-qm', 'base')
+        codex = self.root / 'codex'
+        codex.write_text('''#!/usr/bin/env python3
+import shlex, subprocess, sys, time
+from pathlib import Path
+prompt = sys.argv[-1]
+ack = next(shlex.split(line) for line in prompt.splitlines() if '/ltc-launch-ack --db ' in line)
+for _ in range(100):
+    if subprocess.run(ack, capture_output=True).returncode == 0: break
+    time.sleep(.05)
+else: sys.exit(1)
+print('›\\n\\nReady · fixture\\n← for agents · ? for shortcuts', flush=True)
+print('\\033]7501;state=done:app=codex\\033\\\\', flush=True)
+Path(__file__).with_name('passive-wake-notice').write_text(input())
+''')
+        codex.chmod(0o755)
+        task = self.fixture('chef', 'mcp', 'task_add', {'title': 'Passive wake fixture'})['id']
+        run = self.fixture('chef', 'mcp', 'dispatch', {'task_id': task, 'profile': 'simple'})
+        address = run['herdr']['address']
+        self.addresses['passive_cook'] = address
+        self.await_value(lambda: (self.hc('get', address).get('status') or {}).get('state') == 'done')
+        def harness_foreground():
+            current = self.hc('get', address)
+            argv = (current.get('foreground') or {}).get('argv') or []
+            return current if any(isinstance(a, str) and a.endswith('/codex') for a in argv[:3]) else None
+        terminal = self.await_value(harness_foreground)
+        foreground = terminal.get('foreground') or {}
+        self.assertEqual(foreground.get('pid'), terminal['pid'],
+                         {'argv0': (foreground.get('argv') or [None])[0], 'name': foreground.get('name')})
+        self.assertEqual(Path((foreground.get('argv') or [])[2]).resolve(), codex.resolve())
+        from ltc_mail_done import verified_harness_process
+        from ltc_cook_control import get_run
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            registered = get_run(conn, run['run_id'])
+            self.assertTrue(verified_harness_process(conn, registered, terminal, 'codex'))
+            forged = dict(terminal, foreground=foreground | {'pid': foreground['pid'] + 1})
+            self.assertFalse(verified_harness_process(conn, registered, forged, 'codex'))
+            # Exec must not leave the launcher's SQLite write lock inherited.
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute("UPDATE cook_launches SET request_hash='forged' WHERE run_id=?", (run['run_id'],))
+            self.assertFalse(verified_harness_process(conn, registered, terminal, 'codex'))
+            conn.rollback()
+        self.fixture('chef', 'mcp', 'mail_send', {
+            'recipient': 'cook:' + str(run['run_id']), 'request_key': 'passive-wake',
+            'kind': 'information', 'body': 'Synthetic notice payload',
+        })
+        notice = self.root / 'passive-wake-notice'
+        self.await_value(notice.exists)
+        self.assertEqual(notice.read_text(), COOK_NOTICE)
 
     def test_reopen_in_new_space_binds_new_chef_and_completes_successor(self):
         # Both the Core and the project are disposable. The Cook is a deterministic
@@ -442,6 +539,169 @@ subprocess.run([report, '--db', ack[2], '--outcome', 'boss fixture complete',
         for item in messages:
             self.await_value(lambda: self.fixture('chef', 'mcp', 'mail_status',
                                                   {'message_id': item['id']})['state'] == 'acknowledged')
+        self.await_value(lambda: self.hc('get', self.addresses['cook'])['turn'] == 1)
+        self.assertEqual((self.root / 'cook.notices').read_text().splitlines(), [json.dumps(COOK_NOTICE)])
+
+        # A fresh commit reaches an idle Chef through the running watcher.
+        sent = self.fixture('cook', 'send', 'chef:1', 'idle', 'Another private fixture body')
+        self.await_value(lambda: self.fixture('cook', 'mail', 'status', sent['id'])['state'] == 'acknowledged')
+        # The active wait above plus one new prompt.
+        self.await_value(lambda: self.hc('get', self.addresses['chef'])['turn'] == 2)
+        self.assertEqual((self.root / 'chef.notices').read_text().splitlines(), [json.dumps(CHEF_NOTICE)])
+
+    def acknowledged(self, message_id):
+        status = self.fixture('chef', 'mcp', 'mail_status', {'message_id': message_id})
+        if status['state'] == 'acknowledged':
+            return status
+
+    def test_reconciliation_reports_live_legacy_worker(self):
+        self.stop_watcher()
+        token = self.hc('get', self.addresses['chef'])['labels']['ltc.chef.registry']
+        legacy = self.hc('run', '--bg', '--no-parent', '--no-notify', '--name', self.name,
+                         '--label', f'ltc.watch.registry={token}', '--label', 'ltc.watch.project=1',
+                         '--cwd', self.project, '--', sys.executable, BIN / 'ltc_watch.py', '--db', self.db,
+                         'run', 'app')
+        self.addresses['watcher'] = legacy['address']
+        self.pids.add(self.hc('get', legacy['address'])['pid'])
+        self.await_value(lambda: watcher_running(self.lock))
+        result = self.reconcile()
+        self.assertEqual(result['watcher'], 'blocked')
+        self.assertIn('Legacy watcher ' + legacy['address'], result['watcher_error'])
+        self.assertEqual(self.hc('get', self.name)['address'], legacy['address'])
+        replacement = self.fixture('chef', 'mcp', 'bind', {})
+        self.assertEqual((replacement['status'], replacement['replaced']), ('started', legacy['address']))
+        self.assertNotEqual(replacement['watcher']['address'], legacy['address'])
+        self.addresses['watcher'] = replacement['watcher']['address']
+        self.await_value(lambda: watcher_running(self.lock))
+        self.stop_watcher()
+
+        # A renamed Chef tab can block login resume independently of its watcher.
+        self.desktop.write_text(self.desktop.read_text().replace(
+            json.dumps(supervisor_tab('Chef', 'app')), '"Renamed terminal"'))
+        result = self.reconcile(chef_status=1)
+        self.assertEqual(result['status'], 'error')
+        self.assertEqual(result['watcher'], 'started')
+        self.addresses['watcher'] = self.hc('get', self.name)['address']
+
+    def test_state_change_refuses_input_and_recovers_after_storage_refusal(self):
+        self.fixture('cook', 'state', 'done')
+        message = self.fixture('chef', 'mcp', 'mail_send', {
+            'recipient': 'cook:1', 'request_key': 'race', 'kind': 'information', 'body': 'Private fixture',
+        })
+        self.stop_watcher()
+        self.fixture('cook', 'state', 'idle')
+        token = self.hc('get', self.addresses['cook'])['labels']['ltc.registry']
+
+        def race(session, address, notice):
+            self.fixture('cook', 'state', 'working')
+            self.await_value(lambda: self.hc('get', self.addresses['cook'])['status']['state'] == 'working')
+            try:
+                send_idle_notice(session, address, notice)
+            except CoreError as error:
+                self.assertEqual(error.kind, 'status_mismatch')
+                raise
+            self.fail('Herdr accepted the input after the Cook became working')
+
+        with patch.dict(os.environ, self.env, clear=True), closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            broker = broker_for(self.db)
+            deliver(conn, broker, 1, token, self.fail, clock=lambda: 100,
+                    get_terminal=get_terminal, send_notice=race)
+            self.assertEqual(broker.wake_batches(1, token, 114), [])
+            self.assertEqual(len(broker.wake_batches(1, token, 115)), 1)
+        self.assertFalse((self.root / 'cook.notices').exists())
+        self.fixture('cook', 'state', 'idle')
+
+        storage = storage_path(self.db)
+        storage.chmod(0o755)
+        try:
+            self.assertEqual(self.reconcile()['watcher'], 'started')
+            self.addresses['watcher'] = self.hc('get', self.name)['address']
+            self.await_value(lambda: 'mail wake unavailable' in self.command('hc', 'read', self.addresses['watcher']))
+            self.assertFalse((self.root / 'cook.notices').exists())
+        finally:
+            storage.chmod(0o700)
+        self.stop_watcher()
+        self.assertEqual(self.reconcile()['watcher'], 'started')
+        self.addresses['watcher'] = self.hc('get', self.name)['address']
+        self.assertEqual(self.await_value(lambda: self.acknowledged(message['id']))['attempts'], 1)
+        self.assertEqual((self.root / 'cook.notices').read_text().splitlines(), [json.dumps(COOK_NOTICE)])
+
+    def test_recovery_and_worker_leave_absent_core_stopped(self):
+        self.fixture('cook', 'state', 'done')
+        message = self.fixture('chef', 'mcp', 'mail_send', {
+            'recipient': 'cook:1', 'request_key': 'outage', 'kind': 'information', 'body': 'Private fixture',
+        })
+        self.stop_test_runtime()
+        self.addresses.clear()
+
+        with patch.dict(os.environ, self.env, clear=True):
+            path = socket_path(self.env['HC_SESSION'])
+            with self.assertRaises(OSError):
+                ensure_bound_watcher(self.db, 1)
+        self.assertFalse(path.exists())
+        result = self.reconcile()
+        self.assertEqual(result['watcher'], 'blocked')
+        self.assertIn('No listening Herdr Core socket', result['watcher_error'])
+        self.assertFalse(path.exists())
+
+        def observed_absence():
+            with closing(sqlite3.connect(self.db)) as conn:
+                return conn.execute("SELECT 1 FROM watch_observations WHERE run_id=1 AND state=?",
+                                    ('unknown:herdr_unavailable_or_terminal_missing',)).fetchone()
+
+        with subprocess.Popen([BIN / 'ltc-watch', '--db', self.db, 'run', 'app', '--interval', '1'],
+                              env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as worker:
+            try:
+                self.await_value(observed_absence)
+                self.assertFalse(path.exists())
+            finally:
+                worker.terminate()
+                worker.wait(timeout=5)
+        with closing(sqlite3.connect(storage_path(self.db) / 'messages.sqlite')) as conn:
+            self.assertEqual(conn.execute('SELECT attempts, acknowledged_at FROM messages WHERE id=?',
+                                          (message['id'],)).fetchone(), (0, None))
+
+
+    def test_task124_concurrent_watcher_recovery(self):
+        self.trigger('chef', 'wait')
+        self.await_value(lambda: (self.root / 'waiting').exists())
+        sent = self.fixture('cook', 'send', 'chef:1', 'active', 'Private fixture body')
+        update = self.result('chef')
+        self.assertTrue(update['mail_pending'])
+        self.assertFalse((self.root / 'chef.notices').exists())
+        message = self.fixture('chef', 'mcp', 'mail_receive', {})
+        self.assertEqual(message['id'], sent['id'])
+        self.fixture('chef', 'mcp', 'mail_acknowledge', {'message_id': message['id'], 'receipt': message['receipt']})
+
+        self.fixture('cook', 'state', 'done')
+        messages = self.fixture('chef', 'send_many', *[{
+            'recipient': 'cook:1', 'request_key': f'part-{i}', 'kind': 'information', 'body': f'Private part {i}',
+        } for i in range(3)])
+        with self.assertRaises(subprocess.CalledProcessError) as refusal:
+            self.hc('send', '--if', 'idle', self.addresses['cook'], COOK_NOTICE)
+        self.assertEqual(json.loads(refusal.exception.stderr)['error']['kind'], 'status_mismatch')
+        self.assertFalse((self.root / 'cook.notices').exists())
+        supervisor = self.hc('get', self.addresses['watcher'])['pid']
+        self.pids.add(supervisor)
+        worker = self.await_value(lambda: self.worker(supervisor))
+        self.hc('label', self.addresses['cook'], 'ltc.project=foreign')
+        self.fixture('cook', 'state', 'idle')
+        os.kill(worker, signal.SIGTERM)
+        self.await_value(lambda: self.worker(supervisor) not in (worker, None) and watcher_running(self.lock))
+        self.assertFalse((self.root / 'cook.notices').exists())
+        self.stop_watcher()
+        self.hc('label', self.addresses['cook'], 'ltc.project=1')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            states = list(pool.map(lambda _: self.reconcile()['watcher'], range(2)))
+        self.assertCountEqual(states, ['started', 'already_running'])
+        restarted = self.hc('get', self.name)
+        self.addresses['watcher'] = restarted['address']
+        self.pids.add(restarted['pid'])
+        self.await_value(lambda: self.worker(restarted['pid']))
+        for item in messages:
+            status = self.await_value(lambda: self.acknowledged(item['id']))
+            self.assertEqual(status['attempts'], 1)
         self.await_value(lambda: self.hc('get', self.addresses['cook'])['turn'] == 1)
         self.assertEqual((self.root / 'cook.notices').read_text().splitlines(), [json.dumps(COOK_NOTICE)])
 

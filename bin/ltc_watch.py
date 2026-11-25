@@ -2,12 +2,13 @@
 """Record Cook transitions and let the bound Chef retrieve project updates."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -17,9 +18,11 @@ import ltc_lavish_inbox as lavish_inbox
 from ltc_mail_client import broker_for, storage_path
 from ltc_mail_signal import mail_signal
 from ltc_mail_wake import deliver
+from ltc_message_binding import verify_process_origin
 from ltc_endpoint import chef_binding, verify_callback, verify_live_binding
 from ltc_registry import cleanup_report_condition, has_reports
 from ltc_status import inspect_run, stale_start
+from ltc_watch_core import CoreError, existing_core, get_terminal, send_idle_notice
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -74,56 +77,112 @@ def watcher_running(lock_path):
     return False
 
 
-def start_watcher(db, project, binding):
+def start_watcher(db, project, binding, *, legacy_owner=None, core=None):
     chef, session, _, token = binding
     name = watcher_name(db, project['id'])
     script = str(Path(__file__).resolve())
     labels = {'ltc.watch.registry': token, 'ltc.watch.project': str(project['id'])}
+    args = [script, '--db', str(db), 'supervise', project['name']]
+    legacy_args = [script, '--db', str(db), 'run', project['name']]
+    lock_path = db.parent / ('.' + name + '.lock')
 
     def existing_watcher():
         try:
-            existing = info(session, name)
+            existing = core.get(name) if core is not None else info(session, name)
         except subprocess.CalledProcessError as error:
             if error.returncode != 3:
                 raise
             return None
-        if existing.get('state') == 'finished':
+        if existing is None or existing.get('state') == 'finished':
             return None
         live_labels = existing.get('labels') or {}
-        argv = (existing.get('argv') or []) + ((existing.get('foreground') or {}).get('argv') or [])
-        if (existing.get('state') != 'live' or script not in argv
-                or any(live_labels.get(k) != v for k, v in labels.items())):
+        commands = (existing.get('argv') or [], (existing.get('foreground') or {}).get('argv') or [])
+        if (existing.get('state') != 'live'
+                or any(live_labels.get(k) != v for k, v in labels.items())
+                or not any(script in argv for argv in commands)):
             raise ValueError('Watcher name is already in use by another terminal')
-        return {'status': 'already_running', 'watcher': existing.get('address'), 'chef': chef}
-
-    existing = existing_watcher()
-    if existing is not None:
         return existing
-    cmd = ['run', '--bg', '--no-parent', '--outlive-parent', '--no-notify', '--name', name,
-           '--label', 'ltc.watch.registry=' + token, '--label', 'ltc.watch.project=' + str(project['id']),
-           '--', sys.executable, script, '--db', str(db), 'supervise', project['name']]
-    try:
-        response = json.loads(call_hc(session, *cmd, timeout=30).stdout)
-    except subprocess.CalledProcessError:
+
+    def supervised(existing):
+        return (existing.get('argv') or [])[1:] == args
+
+    # Serialize lookup and creation across bind, committed sends and login ticks.
+    with lock_path.with_suffix('.start.lock').open('a') as start_lock:
+        try:
+            fcntl.flock(start_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'status': 'starting', 'chef': chef}
         existing = existing_watcher()
-        if existing is None:
-            raise
-        return existing
-    return {'status': 'started', 'watcher': response, 'chef': chef}
+        replaced = None
+        if existing is not None:
+            address = existing.get('address')
+            if supervised(existing):
+                return {'status': 'already_running', 'watcher': address, 'chef': chef}
+            if (legacy_owner is None or not isinstance(address, str) or not re.fullmatch(r't[a-z0-9]+', address)
+                    or address == chef or existing.get('name') != name or existing.get('status') is not None
+                    or type(existing.get('created_ms')) is not int or type(existing.get('pid')) is not int
+                    or existing.get('cwd') != legacy_owner[1] or (existing.get('argv') or [])[1:] != legacy_args
+                    or not watcher_running(lock_path)):
+                raise ValueError(f'Legacy watcher {address} requires replacement by its operator')
+            conn, _ = legacy_owner
+            owner = verify_live_binding(project['id'], binding)
+            verify_process_origin(owner)
+            confirm = existing_watcher()
+            identity = ('address', 'created_ms', 'pid', 'argv', 'status', 'cwd', 'labels', 'name')
+            if (chef_binding(conn, project['id']) != binding or confirm is None
+                    or any(confirm.get(key) != existing.get(key) for key in identity)):
+                raise ValueError('Watcher or Chef identity changed before migration')
+            # The exact legacy worker is a Python program in its own PTY. Use
+            # its normal interrupt and wait for evidence of exit before starting.
+            call_hc(session, 'keys', address, 'ctrl+c')
+            deadline = time.monotonic() + 5
+            while existing_watcher() is not None or watcher_running(lock_path):
+                if time.monotonic() >= deadline:
+                    raise ValueError(f'Legacy watcher {address} did not exit after interrupt')
+                time.sleep(0.1)
+            replaced = address
+        if watcher_running(lock_path) or watcher_running(lock_path.with_suffix('.supervise.lock')):
+            raise ValueError('Project lock is held without a verified watcher in the bound Herdr session')
+        cmd = ['run', '--bg', '--no-parent', '--outlive-parent', '--no-notify', '--name', name, '--cwd', str(ROOT),
+               '--label', 'ltc.watch.registry=' + token, '--label', 'ltc.watch.project=' + str(project['id']),
+               '--', sys.executable, *args]
+        try:
+            if core is None:
+                response = json.loads(call_hc(session, *cmd, timeout=30).stdout)
+            else:
+                response = core.run_watcher([sys.executable, *args], name, labels, ROOT)
+        except (subprocess.SubprocessError, CoreError) as error:
+            if isinstance(error, CoreError) and error.kind != 'name_taken':
+                raise
+            existing = existing_watcher()
+            if existing is None or not supervised(existing):
+                raise
+            return {'status': 'already_running', 'watcher': existing.get('address'), 'chef': chef}
+        result = {'status': 'started', 'watcher': response, 'chef': chef}
+        if replaced is not None:
+            result['replaced'] = replaced
+        return result
 
 
-def ensure_bound_watcher(db, project_id):
-    """Recover a missing watcher when authenticated mail reaches a bound project."""
-    lock = db.parent / ('.' + watcher_name(db, project_id) + '.lock')
-    if watcher_running(lock):
-        return
+def ensure_bound_watcher(db, project_id, *, expected_endpoint=None, core=None):
+    """Recover a missing watcher for a verified project binding."""
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
-        project = conn.execute('SELECT id, name FROM projects WHERE id=?', (project_id,)).fetchone()
+        project = conn.execute('SELECT id, name, path FROM projects WHERE id=?', (project_id,)).fetchone()
         binding = chef_binding(conn, project_id)
-        verify_live_binding(project_id, binding)
-        if chef_binding(conn, project_id) == binding:
-            start_watcher(db, project, binding)
+        if expected_endpoint is not None and binding[:3] != expected_endpoint:
+            raise ValueError('Chef binding differs from the verified login tab')
+        if core is not None and expected_endpoint is None:
+            raise ValueError('A reused Core connection requires its verified Chef endpoint')
+        with (nullcontext(core) if core is not None else existing_core(binding[1])) as attached:
+            terminal = verify_live_binding(project_id, binding, get_terminal=lambda _, address: attached.get(address))
+            cwd = terminal.get('cwd')
+            if cwd is not None and (not isinstance(cwd, str)
+                                    or Path(cwd).resolve() != Path(project['path']).resolve(strict=True)):
+                raise ValueError('Live Chef checkout differs from the project checkout')
+            if chef_binding(conn, project_id) != binding:
+                raise ValueError('Chef binding changed during watcher recovery')
+            return start_watcher(db, project, binding, core=attached)
 
 
 def supervise(db, project):
@@ -159,18 +218,24 @@ def main():
     conn.execute('PRAGMA foreign_keys = ON')
     schema(conn)
     conn.commit()
-    project = conn.execute('SELECT id, name, space FROM projects WHERE name = ?', (args.project,)).fetchone()
+    project = conn.execute('SELECT id, name, space, path FROM projects WHERE name = ?', (args.project,)).fetchone()
     identity = conn.execute('SELECT token FROM registry_identity WHERE id = 1').fetchone()
     if project is None or identity is None or not project['space']:
         raise ValueError('Project, Space, or registry identity not found')
     token = identity['token']
     project_id = project['id']
+    lock_path = db.parent / ('.' + watcher_name(db, project_id) + '.lock')
     if args.command == 'inbox':
         print(json.dumps(read_inbox(conn, project_id, args.recent)))
         return 0
     if args.command == 'supervise':
         conn.close()
-        supervise(db, args.project)
+        with lock_path.with_suffix('.supervise.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('Another watcher supervisor already holds the project lock') from None
+            supervise(db, args.project)
         return 0
     chef_labels = {'ltc.chef.registry': token, 'ltc.chef.project': str(project_id), 'herdr.space': project['space']}
     if args.command == 'start':
@@ -184,15 +249,21 @@ def main():
             raise ValueError('Chef terminal is not live in the registered Space')
         if any(labels.get(k) not in (None, v) for k, v in chef_labels.items()):
             raise ValueError('Chef terminal is already assigned to another project or registry')
+        binding = (chef, session, project['space'], token)
+        registered = conn.execute('SELECT chef, session, space FROM watch_targets WHERE project_id=?',
+                                  (project_id,)).fetchone()
+        root = str(Path(project['path']).resolve())
+        legacy_owner = ((conn, root) if registered and tuple(registered) == binding[:3]
+                        and current.get('cwd') == root and all(labels.get(k) == v for k, v in chef_labels.items())
+                        else None)
         call_hc(session, 'label', chef, *(k + '=' + v for k, v in chef_labels.items()))
         conn.execute('''INSERT INTO watch_targets (project_id, chef, session, space) VALUES (?, ?, ?, ?)
             ON CONFLICT(project_id) DO UPDATE SET chef=excluded.chef, session=excluded.session, space=excluded.space''',
                      (project_id, chef, session, project['space']))
         conn.commit()
-        print(json.dumps(start_watcher(db, project, (chef, session, project['space'], token))))
+        print(json.dumps(start_watcher(db, project, binding, legacy_owner=legacy_owner)))
         return 0
 
-    lock_path = db.parent / ('.' + watcher_name(db, project_id) + '.lock')
     with lock_path.open('a') as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -207,11 +278,21 @@ def watch(conn, db, project_id, token, args):
     next_observation = time.monotonic()
     broker = None
     wake_outcomes = {}
+    lookup = None if args.once else get_terminal
+    notice = None if args.once else send_idle_notice
+    # A worker can live across a checkout update. The supervisor reloads the
+    # worker after it releases its lock, including changes in imported adapters.
+    sources = {Path(module.__file__).resolve() for module in tuple(sys.modules.values())
+               if getattr(module, '__file__', None)
+               and Path(module.__file__).resolve().parent == ROOT / 'bin'}
+    revision = {path: path.stat().st_mtime_ns for path in sources}
     with mail_signal(storage) as wake:
         while True:
             if time.monotonic() >= next_observation:
+                if any(path.stat().st_mtime_ns != modified for path, modified in revision.items()):
+                    return
                 try:
-                    observe(conn, project_id, token)
+                    observe(conn, project_id, token, get_terminal=lookup)
                 except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
                     if args.once:
                         raise
@@ -221,7 +302,7 @@ def watch(conn, db, project_id, token, args):
                 if broker is None and storage.is_dir():
                     broker = broker_for(db)
                 if broker is not None:
-                    outcomes = deliver(conn, broker, project_id, token, call_hc)
+                    outcomes = deliver(conn, broker, project_id, token, call_hc, get_terminal=lookup, send_notice=notice)
                     for address, reason in outcomes.items():
                         if wake_outcomes.get(address) != reason:
                             print(f'ltc-watch: mail wake {address} {reason}', file=sys.stderr, flush=True)
@@ -234,13 +315,14 @@ def watch(conn, db, project_id, token, args):
             wake(max(0, next_observation - time.monotonic()))
 
 
-def observe(conn, project_id, token):
+def observe(conn, project_id, token, *, get_terminal=None):
     runs = [dict(row) for row in conn.execute('''SELECT cook_runs.* FROM cook_runs
         JOIN tasks ON tasks.id = cook_runs.task_id AND tasks.project_id = cook_runs.project_id
         WHERE cook_runs.project_id = ?
         AND tasks.status NOT IN ('done', 'cancelled') ORDER BY cook_runs.id''', (project_id,))]
     with ThreadPoolExecutor(max_workers=8) as pool:
-        statuses = list(pool.map(lambda run: inspect_run(run, token)['terminal_status'] if run['terminal'] else None, runs))
+        statuses = list(pool.map(lambda run: inspect_run(run, token, get_terminal=get_terminal)['terminal_status']
+                                 if run['terminal'] else None, runs))
     for run, status in zip(runs, statuses):
         launch_state = None
         if stale_start(run):

@@ -156,12 +156,13 @@ def main():
                 command = cook_command(str(db), run['harness'], command)
             attempt['spawn_called'] = True
             try:
-                child = subprocess.Popen(command)
+                # Replace this verified terminal process in place. The open
+                # SQLite descriptors close on exec, so the recheck remains
+                # guarded up to the atomic process replacement.
+                os.execvpe(command[0], command, os.environ)
             except OSError:
                 attempt['spawn_failed'] = True
                 raise
-            conn.commit()
-            return child.wait()
 
 
 if __name__ == '__main__':

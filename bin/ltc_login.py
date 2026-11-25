@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from ltc_chef_policy import PRE_USER_RULES_VERSION, SESSION_ID, VERSION, terminal_birth
+from ltc_chef_policy import PRE_USER_RULES_VERSION, SESSION_ID, VERSION, tab_verified, terminal_birth
 from ltc_supervisor import is_supervisor_tab
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -218,6 +218,8 @@ def space_folder_warning(space, checkout):
 
 def resume_at_login(db, project, space, boot):
     from ltc_endpoint import chef_binding
+    from ltc_watch_core import get_terminal
+
     if not project['space'] or space.get('id') != project['space'] or space.get('machine') or os.environ.get('HC_SOCKET'):
         raise ValueError('Herdr Space does not match the pinned local Chef Space')
     path = Path(project['path']).resolve(strict=True)
@@ -255,13 +257,31 @@ def resume_at_login(db, project, space, boot):
         if any(row['terminal'] == terminal.get('terminal') for tab in space.get('tabs', [])
                for terminal in tab.get('terminals', [])):
             raise ValueError('Saved Chef terminal is still listed in the Space')
-        observed = command(['hc', 'get', row['terminal']], timeout=5)
-        if observed.returncode != 3:
+        if get_terminal(row['hc_session'], row['terminal']) is not None:
             raise ValueError('Previous Chef terminal is not verified absent in Herdr')
         # Commit before handing off to Desktop. An ambiguous response never triggers another tab request this boot.
         conn.execute('''INSERT INTO chef_login_attempts VALUES (?,?,'intent')
             ON CONFLICT(project) DO UPDATE SET boot=excluded.boot,state=excluded.state''', (project['id'], boot))
         return row['native']
+
+
+def recover_watcher(db, project, space):
+    """Restore the watcher for a verified binding, independent of its tab title."""
+    from ltc_endpoint import chef_binding
+    from ltc_watch import ensure_bound_watcher
+    from ltc_watch_core import existing_core
+
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+        binding = chef_binding(conn, project['id'])
+    chef, session, space_id, _ = binding
+    if space_id != space['id'] or session != (os.environ.get('HC_SESSION') or 'default'):
+        raise ValueError('Chef watcher binding belongs to another Herdr session or Space')
+    terminals = [terminal for tab in space.get('tabs', []) for terminal in tab.get('terminals', [])
+                 if terminal.get('terminal') == chef]
+    with existing_core(session) as core:
+        if not tab_verified(db, project, {'terminals': terminals}, get_terminal=lambda _, address: core.get(address)):
+            raise ValueError('Watcher recovery requires a verified Chef terminal in the registered Space')
+        return ensure_bound_watcher(db, project['id'], expected_endpoint=binding[:3], core=core)['status']
 
 
 def boot_id():

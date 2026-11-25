@@ -16,7 +16,7 @@ CHEF_NOTICE = ': ' + shlex.quote(
 )
 
 
-def target(conn, project_id, token, address):
+def target(conn, project_id, token, address, *, get_terminal=None):
     if address.startswith('cook:'):
         run_id = int(address.split(':')[1])
         scope = conn.execute('''SELECT 1 FROM cook_runs r JOIN tasks t
@@ -28,7 +28,7 @@ def target(conn, project_id, token, address):
                              (run_id, project_id)).fetchone()
         if scope is None:
             return None
-        run, terminal = cook_endpoint(conn, run_id)
+        run, terminal = cook_endpoint(conn, run_id, get_terminal=get_terminal)
         if run['token'] != token:
             return None
         return run['hc_session'], terminal, COOK_NOTICE
@@ -37,7 +37,7 @@ def target(conn, project_id, token, address):
     root = Path(conn.execute('SELECT path FROM projects WHERE id=?', (project_id,)).fetchone()[0]).resolve(strict=True)
     if '/' in binding[0] or binding[3] != token or address != ('boss' if root == INSTALLATION else f'chef:{project_id}'):
         return None
-    terminal = verify_live_binding(project_id, binding)
+    terminal = verify_live_binding(project_id, binding, get_terminal=get_terminal)
     cwd = terminal.get('cwd')
     if chef_binding(conn, project_id) != binding:
         return None
@@ -59,7 +59,7 @@ def wake_failure(error):
     return 'send_uncertain'
 
 
-def attempt_notice(conn, address, recipient, call_hc, claim):
+def attempt_notice(conn, address, recipient, call_hc, claim, *, send_notice=None):
     session, terminal, prompt = recipient
     status = terminal.get('status')
     state = status.get('state') if isinstance(status, dict) else None
@@ -74,18 +74,21 @@ def attempt_notice(conn, address, recipient, call_hc, claim):
         return 'not_idle_or_unverified'
     if claim():
         try:
-            call_hc(session, 'send', '--if', 'idle', terminal['address'], prompt, timeout=10)
+            if send_notice is None:
+                call_hc(session, 'send', '--if', 'idle', terminal['address'], prompt, timeout=10)
+            else:
+                send_notice(session, terminal['address'], prompt)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return wake_failure(error)
     return None
 
 
-def deliver(conn, broker, project_id, token, call_hc, *, clock=time.time):
+def deliver(conn, broker, project_id, token, call_hc, *, clock=time.time, get_terminal=None, send_notice=None):
     outcomes = {}
     for batch in broker.wake_batches(project_id, token, int(clock())):
         address = batch['address']
         try:
-            recipient = target(conn, project_id, token, address)
+            recipient = target(conn, project_id, token, address, get_terminal=get_terminal)
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             recipient = None
         if recipient is None:
@@ -98,7 +101,7 @@ def deliver(conn, broker, project_id, token, call_hc, *, clock=time.time):
             reservation = broker.claim_wake(project_id, token, batch, int(clock()))
             return bool(reservation)
 
-        reason = attempt_notice(conn, address, recipient, call_hc, claim)
+        reason = attempt_notice(conn, address, recipient, call_hc, claim, send_notice=send_notice)
         if reason:
             outcomes[address] = reason
         # The #124 broker returns a reservation tuple for compare-and-set backoff.

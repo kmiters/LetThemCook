@@ -25,13 +25,16 @@ def verify_callback(conn, project_id, address, *, with_terminal=False):
     return (binding, terminal) if with_terminal else binding
 
 
-def verify_live_binding(project_id, binding):
+def verify_live_binding(project_id, binding, *, get_terminal=None):
     """Inspect the bound terminal in its own session, including from outside Herdr."""
     chef, bound_session, space, token = binding
-    env = dict(os.environ, HC_SESSION=bound_session)
-    env.pop('HC_SOCKET', None)
-    data = json.loads(subprocess.run(['hc', 'get', chef], env=env, text=True,
-                                     capture_output=True, check=True, timeout=10).stdout)
+    if get_terminal is None:
+        env = dict(os.environ, HC_SESSION=bound_session)
+        env.pop('HC_SOCKET', None)
+        data = json.loads(subprocess.run(['hc', 'get', chef], env=env, text=True,
+                                         capture_output=True, check=True, timeout=10).stdout)
+    else:
+        data = get_terminal(bound_session, chef)
     expected = {'ltc.chef.project': str(project_id), 'ltc.chef.registry': token, 'herdr.space': space}
     labels = data.get('labels') if isinstance(data, dict) else None
     if (not isinstance(labels, dict) or data.get('address') != chef or data.get('state') != 'live'

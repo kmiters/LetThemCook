@@ -124,11 +124,11 @@ def inspect_terminal(run, token, *, verify_absent=False, get_terminal=None):
     return {'state': 'unknown', 'reason': reason}, None
 
 
-def inspect_run(run, token):
+def inspect_run(run, token, *, get_terminal=None):
     result = dict(run)
     result.pop('_verified_closed', None)
     result.pop('_member_mismatch', None)
-    result['terminal_status'], _ = inspect_terminal(run, token)
+    result['terminal_status'], _ = inspect_terminal(run, token, get_terminal=get_terminal)
     return result
 
 

@@ -14,12 +14,13 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from ltc_login import BOOT_ID, remember_attempt, resume_at_login, space_folder_warning
+from ltc_login import BOOT_ID, remember_attempt, resume_at_login, space_folder_warning, recover_watcher
 from ltc_chef_policy import CLAUDE_DENIED, CODEX_DISABLED, SESSION_ID, tab_verified
 from ltc_harness import toml_value
 from ltc_prompt import chef_instructions
 from ltc_supervisor import INSTALLATION, supervisor_role, supervisor_tab, supervisor_tab_names
 from ltc_usage_provenance import codex_options, enabled as usage_provenance_enabled, hook_groups
+from ltc_watch_core import CoreUnavailable, get_terminal
 
 ROOT = INSTALLATION
 
@@ -150,20 +151,27 @@ def main():
             path = Path(project['path'])
             if not path.is_dir():
                 raise ValueError('Project checkout is unavailable')
+            db = Path(args.db).expanduser().resolve()
             if args.login_recovery:
                 path = path.resolve(strict=True)
                 warning = space_folder_warning(space, path)
                 if warning:
                     report['warnings'] = [warning]
+                try:
+                    report['watcher'] = recover_watcher(db, project, space)
+                except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    report['watcher'] = 'blocked'
+                    report['watcher_error'] = (str(error) if isinstance(error, (CoreUnavailable, ValueError))
+                                               else 'Check registry and Herdr access')
             role = supervisor_role(path)
             name = supervisor_tab(role, project['name'])
             names = supervisor_tab_names(role, project['name'])
             matching = [t for t in space.get('tabs', []) if t.get('name') in names]
-            db = Path(args.db).expanduser().resolve()
             if matching:
                 if args.login_recovery:
                     remember_attempt(db, project['id'], args.login_recovery, 'observed')
-                verified = len(matching) == 1 and tab_verified(db, project, matching[0])
+                verified = len(matching) == 1 and tab_verified(
+                    db, project, matching[0], get_terminal=get_terminal if args.login_recovery else None)
                 report.update(status='already_present' if verified else 'migration_required',
                               tabs=[t['id'] for t in matching])
                 resume_command = ('ltc-boss --resume-session UUID' if role == 'Boss'

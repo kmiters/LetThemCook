@@ -13,6 +13,11 @@ class CoreError(ValueError):
         self.kind = kind
 
 
+class CoreUnavailable(OSError):
+    def __init__(self):
+        super().__init__('No listening Herdr Core socket for the bound session')
+
+
 def socket_path(session):
     if (not isinstance(session, str) or not session or session != session.strip() or session in ('.', '..')
             or any(char in '/\\:*?"<>|' or ord(char) < 32 or 127 <= ord(char) <= 159
@@ -46,14 +51,20 @@ def socket_path(session):
 @contextmanager
 def existing_core(session):
     path = socket_path(session)
-    metadata = path.lstat()
-    parent = path.parent.stat()
+    try:
+        metadata = path.lstat()
+        parent = path.parent.stat()
+    except FileNotFoundError:
+        raise CoreUnavailable() from None
     if (metadata.st_uid != os.getuid() or not stat.S_ISSOCK(metadata.st_mode)
             or parent.st_uid != os.getuid() or parent.st_mode & 0o022):
         raise ValueError('Herdr socket is not in an owned local runtime directory')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(3)
-        client.connect(os.fspath(path))
+        try:
+            client.connect(os.fspath(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise CoreUnavailable() from None
         with client.makefile('rb') as reader:
             yield Core(client, reader)
 
@@ -90,3 +101,19 @@ class Core:
             if error.kind != 'not_found':
                 raise
             return None
+
+    def run_watcher(self, argv, name, labels, cwd):
+        return self.request('terminal.run', {
+            'argv': argv, 'name': name, 'labels': labels, 'cwd': str(cwd),
+            'no_parent': True, 'outlive_parent': True, 'no_notify': True,
+        }, timeout=25)
+
+
+def get_terminal(session, address):
+    with existing_core(session) as core:
+        return core.get(address)
+
+
+def send_idle_notice(session, address, prompt):
+    with existing_core(session) as core:
+        core.request('terminal.send', {'terminal': address, 'text': prompt, 'if': 'idle'}, timeout=10)
