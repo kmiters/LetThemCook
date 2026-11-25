@@ -773,6 +773,8 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         terminal_path.write_text(json.dumps(terminal))
         (self.root / 'codex').symlink_to('/usr/bin/false')
         old_hash = self.sql('SELECT request_hash FROM cook_launches')[0][0]
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET deadline=0, recoveries=3')
         self.assertEqual(self.command('ltc-db', 'task', 'update', '1', '--intent', 'Updated dispatch brief').returncode, 0)
         retried = self.command('ltc-cook', 'app', '1')
         self.assertEqual(retried.returncode, 0, retried.stderr)
@@ -786,6 +788,28 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         self.assertTrue(self.tree().exists())
         self.assertEqual(self.sql('SELECT generation,terminal,state FROM cook_start_attempts'),
                          [(1, 't1', 'refused_unstarted')])
+
+    def test_verified_unstarted_migration_retries_with_expired_budget(self):
+        self.prepare_space_migration()
+        resumed = self.command('ltc-resume', '1')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        refused = subprocess.run(command, cwd=self.tree(),
+                                 env=self.env | {'HC_TERMINAL_ID': 't2', 'HC_TERMINAL_PID': str(os.getpid())},
+                                 capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.sql('SELECT state FROM cook_start_attempts WHERE run_id=2'), [('refused_unstarted',)])
+        path = self.root / 't2.terminal'
+        path.write_text(json.dumps(json.loads(path.read_text()) | {'state': 'finished'}))
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute('UPDATE cook_launches SET deadline=0, recoveries=3 WHERE run_id=2')
+        retried = self.command('ltc-resume', '1')
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(json.loads(retried.stdout)['herdr']['address'], 't2g3')
+        self.assertTrue(path.exists())
+        self.assertTrue(self.tree().exists())
 
     def test_blocked_unstarted_dispatch_requires_audited_chef_decision(self):
         self.cook()

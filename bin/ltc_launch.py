@@ -251,7 +251,8 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
             updated_at=CURRENT_TIMESTAMP WHERE id=?""", (run['id'],))
         update(conn, run['id'], generation=saved['generation'] + 1, stage='git_ready',
                terminal_intent_at=None, terminal_at=None, harness_at=None, delivery_at=None,
-               request_receipt=None, request_hash='' if saved['template_hash'] else saved['request_hash'], problem=None, blocked=0, next_attempt=None)
+               request_receipt=None, request_hash='' if saved['template_hash'] else saved['request_hash'],
+               problem=None, blocked=0, recoveries=0, deadline=time.time() + DEADLINE, next_attempt=None)
         conn.commit()
     except BaseException:
         conn.rollback()
