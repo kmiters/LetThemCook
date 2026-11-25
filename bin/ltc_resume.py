@@ -199,6 +199,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
     if migrating:
         migration.no_pending_reviews(conn, run['id'])
         migration.no_pending_removal(conn, run['id'])
+    note_recorded = False
     if successor:
         member_for_run(conn, dict(latest, project_path=run['project_path']))
         if any(latest[key] != run[key] for key in ('worktree', 'project_id', 'hc_session')):
@@ -210,7 +211,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
         elif latest['space'] != run['space']:
             raise ValueError('Successor scope does not match its predecessor')
         successor = recover_prepared_request(conn, latest, successor)
-        successor = recover_refused_attempt(conn, latest, successor, run['token'], binding)
+        successor, note_recorded = recover_refused_attempt(conn, latest, successor, run['token'], binding, args.recovery_note, chef)
         if successor['terminal_intent_at'] or successor['ack_at']:
             return execute_resume(conn, fd, args, run, latest, successor, project, chef, member, binding=binding)
     else:
@@ -325,7 +326,7 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
                                  lookup(conn, new_id), chef)
         latest = current(conn, run['task_id'])
     return execute_resume(conn, fd, args, run, latest, lookup(conn, latest['id']), project, chef, member,
-                          harness_cmd, retry=successor is not None, native=native, binding=binding)
+                          harness_cmd, retry=successor is not None, native=native, binding=binding, note_recorded=note_recorded)
 
 
 def ancestor_ids(conn, run):
@@ -346,9 +347,9 @@ def verify_legacy_siblings(conn, run):
 
 
 def execute_resume(conn, fd, args, previous, run, launch, project, chef, member,
-                   command=None, *, retry=True, native=None, binding=None):
+                   command=None, *, retry=True, native=None, binding=None, note_recorded=False):
     result, code = Launch(conn, fd, run, launch, project, previous['token'], chef,
-                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note)
+                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note, note_recorded=note_recorded)
     if native is None:
         native = bool(run['claude_session_id'] and run['claude_session_id'] == previous.get('claude_session_id'))
     result.update(previous_run_id=previous['id'], member=member['name'] if member else None,

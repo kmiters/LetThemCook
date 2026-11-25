@@ -172,15 +172,15 @@ def recover_prepared_request(conn, run, launch):
     return lookup(conn, run['id'])
 
 
-def recover_refused_attempt(conn, run, launch, token, binding):
+def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=None):
     """Replace only a finished, identity-verified attempt that never spawned."""
     if not launch or not launch['terminal_intent_at'] or launch['ack_at']:
-        return launch
+        return launch, False
     attempt = conn.execute('''SELECT * FROM cook_start_attempts
         WHERE run_id=? AND generation=? AND delivery=? AND state='refused_unstarted' ''',
         (run['id'], launch['generation'], launch['delivery'])).fetchone()
     if not attempt:
-        return launch
+        return launch, False
     attempt = dict(attempt)
     address = attempt['terminal']
     try:
@@ -195,7 +195,7 @@ def recover_refused_attempt(conn, run, launch, token, binding):
     try:
         _, status = verify_scope(conn, latest)
         if (status in ('done', 'cancelled') or latest['terminal'] not in (None, address)
-                or saved['ack_at'] or saved['blocked']):
+                or saved['ack_at'] or (saved['blocked'] and not (note and binding and chef))):
             raise Conflict('refused_attempt_changed')
         if conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0] != token:
             raise Conflict('registry_identity_changed')
@@ -213,6 +213,10 @@ def recover_refused_attempt(conn, run, launch, token, binding):
         if (terminal.get('address') != address or terminal.get('state') != 'finished'
                 or not matches(terminal, latest, saved, token)):
             raise Conflict('refused_terminal_unverified')
+        recorded = bool(saved['blocked'] and note)
+        if recorded:
+            conn.execute('INSERT INTO cook_launch_decisions(run_id,note,chef) VALUES (?,?,?)',
+                         (run['id'], note, chef))
         # A late ACK or terminal receipt is fenced by checked_write's generation check.
         conn.execute('DELETE FROM cook_start_claims WHERE run_id=? AND delivery=?',
                      (run['id'], saved['delivery']))
@@ -225,7 +229,7 @@ def recover_refused_attempt(conn, run, launch, token, binding):
     except BaseException:
         conn.rollback()
         raise
-    return lookup(conn, run['id'])
+    return lookup(conn, run['id']), recorded
 
 
 def ack_prompt(root, db, delivery):
@@ -584,18 +588,20 @@ class Launch:
                 result['next_step'] = 'Retry the same command after next_attempt.'
         return result, int(error is not None)
 
-    def execute(self, command, *, retry=False, note=None):
+    def execute(self, command, *, retry=False, note=None, note_recorded=False):
         if self.saved['ack_at']:
             return self.result()
         if retry:
             now = time.time()
-            if note:
+            if note and not note_recorded:
                 checked_write(self.conn, self.run, self.saved)
                 self.conn.execute('INSERT INTO cook_launch_decisions(run_id,note,chef) VALUES (?,?,?)',
                                   (self.id, note, self.chef))
                 update(self.conn, self.id, blocked=0)
                 self.conn.commit()
                 self.saved = lookup(self.conn, self.id)
+            elif note_recorded:
+                pass
             elif self.saved['blocked']:
                 return self.result(error=self.saved['problem'])
             elif now >= self.saved['deadline'] or self.saved['recoveries'] >= RETRIES:

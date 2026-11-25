@@ -133,13 +133,14 @@ def registered(conn, fd, db, args, task, member, project):
 
     member_name = member['name'] if member else None
     token = conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0]
+    note_recorded = False
     if launch:
         launch = recover_prepared_request(conn, existing, launch)
-        launch = recover_refused_attempt(conn, existing, launch, token, binding)
+        launch, note_recorded = recover_refused_attempt(conn, existing, launch, token, binding, args.recovery_note, args.chef)
     if launch and (launch['terminal_intent_at'] or launch['ack_at']):
         measured = measured_run(conn, existing['id'])
         result, code = Launch(conn, fd, existing, launch, project, token, args.chef, measured, binding=binding).execute(
-            None, retry=True, note=args.recovery_note)
+            None, retry=True, note=args.recovery_note, note_recorded=note_recorded)
         print(json.dumps({**result, 'member': member_name}), file=sys.stderr if code else sys.stdout)
         return code
 
@@ -202,7 +203,7 @@ def registered(conn, fd, db, args, task, member, project):
     measured = measured_run(conn, run_id)
     result, code = Launch(conn, fd, current(conn, args.task_id), lookup(conn, run_id), project,
                           token, args.chef, measured, binding=binding).execute(harness_cmd, retry=existing is not None,
-                                                              note=args.recovery_note)
+                                                              note=args.recovery_note, note_recorded=note_recorded)
     print(json.dumps({**result, 'member': member_name, 'uncommitted_changes_excluded': bool(changes)}),
           file=sys.stderr if code else sys.stdout)
     return code
