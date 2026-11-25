@@ -112,7 +112,8 @@ class LoginJobTest(unittest.TestCase):
             self.assertNotIn('HC_TERMINAL_ID', kwargs['env'])
             self.assertNotIn('HC_SOCKET', kwargs['env'])
             return reply(argv, output='[{"project":"Boss","status":"already_present","detail":"private",'
-                                      '"warnings":["Space folder differs"]}]')
+                                      '"warnings":["Space folder differs"],"watcher":"blocked",'
+                                      '"watcher_error":"Legacy watcher needs replacement"}]')
 
         with (patch('ltc_login.boot_id', return_value='2.0'),
               patch('ltc_login.command', side_effect=desktop),
@@ -123,7 +124,8 @@ class LoginJobTest(unittest.TestCase):
             result = ltc_login.tick(self.db, self.app)
         self.assertEqual(sum(argv[0] == '/usr/bin/open' for argv in calls), 1)
         self.assertEqual(result['projects'], [{'project': 'Boss', 'status': 'already_present',
-                                               'warnings': ['Space folder differs']}])
+                                               'warnings': ['Space folder differs'], 'watcher': 'blocked',
+                                               'watcher_error': 'Legacy watcher needs replacement'}])
         ltc_login.record_status(self.db, result)
         self.assertEqual(ltc_login.recovery_status(self.db)['state'], 'reconciled')
         self.assertEqual(ltc_login.recovery_status(self.db)['projects'], result['projects'])
