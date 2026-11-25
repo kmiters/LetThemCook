@@ -807,6 +807,30 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         self.assertEqual(self.sql('SELECT note,chef FROM cook_launch_decisions'), [('Reviewed refusal', 'chef')])
         self.assertEqual(self.sql('SELECT generation,state FROM cook_start_attempts'), [(1, 'refused_unstarted')])
 
+    def test_replacement_rejects_spoofed_chef_and_changed_route(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())},
+                       capture_output=True, text=True, timeout=15)
+        path = self.root / 't1.terminal'
+        path.write_text(json.dumps(json.loads(path.read_text()) | {'state': 'finished'}))
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        chef = json.loads(self.env['TEST_CHEF'])
+        for pid in (None, 1):
+            spoof = dict(chef)
+            spoof['pid'] = pid
+            result = self.command('ltc-cook', 'app', '1', env=self.env | {'TEST_CHEF': json.dumps(spoof)})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.sql('SELECT generation FROM cook_launches'), [(1,)])
+        for option in (('--model', 'gpt-other'), ('--role', 'reviewer'), ('--profile', 'different')):
+            result = self.command('ltc-cook', 'app', '1', *option, '--recovery-note', 'Review retry')
+            self.assertNotEqual(result.returncode, 0, option)
+            self.assertFalse((self.root / 't1g2.terminal').exists())
+        result = self.command('ltc-cook', 'app', '1', '--recovery-note', 'Review retry')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['herdr']['address'], 't1g2')
+
     def test_unstarted_retry_refuses_live_missing_or_changed_terminal(self):
         self.cook()
         command = json.loads((self.root / 'passive-argv').read_text())

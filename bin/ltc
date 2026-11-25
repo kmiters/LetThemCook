@@ -171,6 +171,8 @@ def registered(conn, fd, db, args, task, member, project):
         prompt = cook_prompt + task_prompt + '\n\nYour worktree: ' + str(target) + context
         failure = 'harness_preparation'
         harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id)
+        template_prompt = cook_prompt + ('\n\n# Assigned task data\n' if args.short_prompts else '\n\n# Task\n') + '\n\nYour worktree: ' + str(target) + context
+        template = [route.profile, args.role, route.command(template_prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id)]
         failure = 'git_preflight'
         base = existing['base'] if existing else resolve_base(project, args.base)
         repository = project_identity(project)
@@ -194,7 +196,7 @@ def registered(conn, fd, db, args, task, member, project):
                                route, session_id, role=args.role)
             if member:
                 conn.execute('UPDATE cook_runs SET member_id=? WHERE id=?', (member_id, run_id))
-            reserve(conn, run_id, delivery, terminal_name(task['title']), repository, harness_cmd, 1, args.route_note, args.chef)
+            reserve(conn, run_id, delivery, terminal_name(task['title']), repository, harness_cmd, 1, args.route_note, args.chef, template)
             decision.record(conn, args.task_id, route, run_id=run_id)
             if args.short_prompts:
                 record_short_brief(conn, run_id, brief)
@@ -203,7 +205,7 @@ def registered(conn, fd, db, args, task, member, project):
     measured = measured_run(conn, run_id)
     result, code = Launch(conn, fd, current(conn, args.task_id), lookup(conn, run_id), project,
                           token, args.chef, measured, binding=binding).execute(harness_cmd, retry=existing is not None,
-                                                              note=args.recovery_note, note_recorded=note_recorded)
+                                                              note=args.recovery_note, note_recorded=note_recorded, template=template)
     print(json.dumps({**result, 'member': member_name, 'uncommitted_changes_excluded': bool(changes)}),
           file=sys.stderr if code else sys.stdout)
     return code

@@ -288,6 +288,14 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             prompt += member_prompt(member, run['project_path'])
         failure = 'harness_preparation'
         harness_cmd = route.command(prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id, resume=native)
+        template_evidence = evidence.replace('Brief since previous launch: unchanged', 'Brief since previous launch: changed')
+        template_prompt = (prompt_base + '\n\n# Resumed task\n' + '\n\n' + context
+                           + ' Inspect existing changes and prior context before editing; preserve the work. Do not assume the task is complete.'
+                           + '\nPrevious run ID: ' + str(run['id']) + template_evidence + '\nYour worktree: ' + str(worktree)
+                           + cook_reporting_context(db, ROOT, run['project_name'], conn, run['project_id'], role=role))
+        if member:
+            template_prompt += member_prompt(member, run['project_path'])
+        template = [route.profile, role, route.command(template_prompt + ack_prompt(ROOT, db, delivery), claude_session_id=session_id, resume=native)]
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         decision.record(conn, run['task_id'], route, failure=failure)
         reject(conn, run['task_id'], failure)
@@ -319,14 +327,14 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
             if member:
                 conn.execute('UPDATE cook_runs SET member_id=? WHERE id=?', (member['id'], new_id))
             reserve(conn, new_id, delivery, name, repository, harness_cmd,
-                    predecessor['generation'] + 1 if predecessor else len(ancestor_ids(conn, run)) + 1, args.route_note, chef)
+                    predecessor['generation'] + 1 if predecessor else len(ancestor_ids(conn, run)) + 1, args.route_note, chef, template)
             update(conn, new_id, stage='git_ready', git_ready_at=time.time(), git_admin=admin, git_tree=tree)
             if migrating:
                 migration.record(conn, run, current(conn, run['task_id']), predecessor,
                                  lookup(conn, new_id), chef)
         latest = current(conn, run['task_id'])
     return execute_resume(conn, fd, args, run, latest, lookup(conn, latest['id']), project, chef, member,
-                          harness_cmd, retry=successor is not None, native=native, binding=binding, note_recorded=note_recorded)
+                          harness_cmd, retry=successor is not None, native=native, binding=binding, note_recorded=note_recorded, template=template)
 
 
 def ancestor_ids(conn, run):
@@ -347,9 +355,9 @@ def verify_legacy_siblings(conn, run):
 
 
 def execute_resume(conn, fd, args, previous, run, launch, project, chef, member,
-                   command=None, *, retry=True, native=None, binding=None, note_recorded=False):
+                   command=None, *, retry=True, native=None, binding=None, note_recorded=False, template=None):
     result, code = Launch(conn, fd, run, launch, project, previous['token'], chef,
-                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note, note_recorded=note_recorded)
+                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note, note_recorded=note_recorded, template=template)
     if native is None:
         native = bool(run['claude_session_id'] and run['claude_session_id'] == previous.get('claude_session_id'))
     result.update(previous_run_id=previous['id'], member=member['name'] if member else None,

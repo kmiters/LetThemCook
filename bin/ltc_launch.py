@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from ltc_endpoint import chef_binding
+from ltc_endpoint import chef_binding, verify_callback
 from ltc_pilot_evidence import record_acknowledgment
 from ltc_status import terminal_env
 from ltc_workspace import member_for_task, member_label_matches
@@ -42,6 +42,8 @@ def setup(conn):
     )""")
     if 'request_receipt' not in {row[1] for row in conn.execute('PRAGMA table_info(cook_launches)')}:
         conn.execute('ALTER TABLE cook_launches ADD COLUMN request_receipt TEXT')
+    if 'template_hash' not in {row[1] for row in conn.execute('PRAGMA table_info(cook_launches)')}:
+        conn.execute('ALTER TABLE cook_launches ADD COLUMN template_hash TEXT')
     conn.execute("""CREATE TABLE IF NOT EXISTS cook_launch_decisions (
         id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES cook_launches(run_id),
         note TEXT NOT NULL, chef TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -94,12 +96,12 @@ def fingerprint(command):
     return hashlib.sha256(json.dumps(command).encode()).hexdigest()
 
 
-def reserve(conn, run_id, delivery, name, repository, command, generation, route_note, owner):
+def reserve(conn, run_id, delivery, name, repository, command, generation, route_note, owner, template=None):
     now = time.time()
     conn.execute("""INSERT INTO cook_launches
-        (run_id, delivery, display_name, repository, request_hash, generation, created_at, deadline, route_note, owner)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (run_id, delivery, name, json.dumps(repository), fingerprint(command), generation, now, now + DEADLINE, route_note, owner))
+        (run_id, delivery, display_name, repository, request_hash, generation, created_at, deadline, route_note, owner, template_hash)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (run_id, delivery, name, json.dumps(repository), fingerprint(command), generation, now, now + DEADLINE, route_note, owner, fingerprint(template) if template is not None else None))
 
 
 def receipt_path(conn, launch, nonce):
@@ -174,6 +176,14 @@ def recover_prepared_request(conn, run, launch):
     return lookup(conn, run['id'])
 
 
+def verify_recovery_caller(conn, run, binding, chef):
+    from ltc_message_binding import verify_process_origin
+    actual, terminal = verify_callback(conn, run['project_id'], chef, with_terminal=True)
+    if actual != binding or type(terminal.get('pid')) is not int or terminal['pid'] <= 1:
+        raise Conflict('chef_binding_unverified')
+    verify_process_origin(terminal)
+
+
 def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=None):
     """Replace only a finished, identity-verified attempt that never spawned."""
     if not launch or not launch['terminal_intent_at'] or launch['ack_at']:
@@ -183,6 +193,7 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
         (run['id'], launch['generation'], launch['delivery'])).fetchone()
     if not attempt:
         return launch, False
+    verify_recovery_caller(conn, run, binding, chef)
     attempt = dict(attempt)
     address = attempt['terminal']
     try:
@@ -230,7 +241,7 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
             updated_at=CURRENT_TIMESTAMP WHERE id=?""", (run['id'],))
         update(conn, run['id'], generation=saved['generation'] + 1, stage='git_ready',
                terminal_intent_at=None, terminal_at=None, harness_at=None, delivery_at=None,
-               request_receipt=None, request_hash='', problem=None, blocked=0, next_attempt=None)
+               request_receipt=None, request_hash='' if saved['template_hash'] else saved['request_hash'], problem=None, blocked=0, next_attempt=None)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -594,9 +605,20 @@ class Launch:
                 result['next_step'] = 'Retry the same command after next_attempt.'
         return result, int(error is not None)
 
-    def execute(self, command, *, retry=False, note=None, note_recorded=False):
+    def execute(self, command, *, retry=False, note=None, note_recorded=False, template=None):
         if self.saved['ack_at']:
             return self.result()
+        replacement = self.conn.execute('''SELECT 1 FROM cook_start_attempts
+            WHERE run_id=? AND generation=? AND state='refused_unstarted' ''',
+            (self.id, self.saved['generation'] - 1)).fetchone()
+        if replacement and not self.saved['terminal_intent_at']:
+            try:
+                verify_recovery_caller(self.conn, self.run, self.binding, self.chef)
+                if (self.saved['template_hash'] and command is not None
+                        and (template is None or fingerprint(template) != self.saved['template_hash'])):
+                    raise Conflict('launch_template_changed')
+            except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError):
+                return self.result(error='launch_request_unverified')
         if retry:
             now = time.time()
             if note and not note_recorded:
@@ -623,6 +645,8 @@ class Launch:
             try:
                 latest, saved = checked_write(self.conn, self.run, self.saved)
                 self.verify_effect_scope(latest)
+                if template is None or fingerprint(template) != saved['template_hash']:
+                    raise Conflict('launch_template_changed')
                 if self.binding is None or chef_binding(self.conn, latest['project_id']) != self.binding:
                     raise Conflict('chef_binding_changed')
                 if self.migration_predecessor is not None:
