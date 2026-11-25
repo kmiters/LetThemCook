@@ -205,7 +205,8 @@ def registered(conn, fd, db, args, task, member, project):
     measured = measured_run(conn, run_id)
     result, code = Launch(conn, fd, current(conn, args.task_id), lookup(conn, run_id), project,
                           token, args.chef, measured, binding=binding).execute(harness_cmd, retry=existing is not None,
-                                                              note=args.recovery_note, note_recorded=note_recorded, template=template)
+                                                              note=args.recovery_note, note_recorded=note_recorded, template=template,
+                                                              short_brief_text=brief if args.short_prompts else None)
     print(json.dumps({**result, 'member': member_name, 'uncommitted_changes_excluded': bool(changes)}),
           file=sys.stderr if code else sys.stdout)
     return code

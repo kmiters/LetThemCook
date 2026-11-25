@@ -334,7 +334,8 @@ def resume(conn, fd, args, db, chef, run, profile_rollback):
                                  lookup(conn, new_id), chef)
         latest = current(conn, run['task_id'])
     return execute_resume(conn, fd, args, run, latest, lookup(conn, latest['id']), project, chef, member,
-                          harness_cmd, retry=successor is not None, native=native, binding=binding, note_recorded=note_recorded, template=template)
+                          harness_cmd, retry=successor is not None, native=native, binding=binding, note_recorded=note_recorded, template=template,
+                          short_brief_text=task_brief if short else None)
 
 
 def ancestor_ids(conn, run):
@@ -355,9 +356,9 @@ def verify_legacy_siblings(conn, run):
 
 
 def execute_resume(conn, fd, args, previous, run, launch, project, chef, member,
-                   command=None, *, retry=True, native=None, binding=None, note_recorded=False, template=None):
+                   command=None, *, retry=True, native=None, binding=None, note_recorded=False, template=None, short_brief_text=None):
     result, code = Launch(conn, fd, run, launch, project, previous['token'], chef,
-                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note, note_recorded=note_recorded, template=template)
+                          measured_run(conn, run['id']), binding=binding, migration_predecessor=previous if previous['space'] != run['space'] else None).execute(command, retry=retry, note=args.recovery_note, note_recorded=note_recorded, template=template, short_brief_text=short_brief_text)
     if native is None:
         native = bool(run['claude_session_id'] and run['claude_session_id'] == previous.get('claude_session_id'))
     result.update(previous_run_id=previous['id'], member=member['name'] if member else None,

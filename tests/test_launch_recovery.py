@@ -831,6 +831,67 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['herdr']['address'], 't1g2')
 
+    def test_replacement_rebinds_brief_after_unsubmitted_failure(self):
+        self.cook()
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())},
+                       capture_output=True, text=True, timeout=15)
+        path = self.root / 't1.terminal'
+        path.write_text(json.dumps(json.loads(path.read_text()) | {'state': 'finished'}))
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        self.command('ltc-db', 'task', 'update', '1', '--intent', 'Brief B')
+        failed = self.command('ltc-cook', 'app', '1', env=self.env | {'GIT_FAULT': 'rebind-at-launch'})
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIsNone(self.sql('SELECT terminal_intent_at FROM cook_launches')[0][0])
+        self.assertFalse((self.root / 't1g2.terminal').exists())
+        bind_chef(self.env, 'sp')
+        self.command('ltc-db', 'task', 'update', '1', '--intent', 'Brief C')
+        retry = self.command('ltc-cook', 'app', '1', '--recovery-note', 'Reviewed updated brief')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertIn('Brief C', json.loads((self.root / 'launch-argv').read_text())[-1])
+        self.assertEqual(self.sql('SELECT generation,state FROM cook_start_attempts'), [(1, 'refused_unstarted')])
+
+    def test_replacement_updates_short_brief_and_measurement_history(self):
+        for variant, extra in (('baseline', ()), ('candidate', ('--short-prompts',))):
+            result = self.command('ltc-pilot', 'fingerprint', '--harness', 'codex', '--role', 'generic', *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            hashes = json.loads(result.stdout)
+            arm = self.command('ltc-pilot', 'arm', 'app', '--experiment', 'prompt', '--variant', variant,
+                               '--harness', 'codex', '--role', 'generic', '--fingerprint-version', str(hashes['fingerprint_version']),
+                               '--prompt-hash', hashes['prompt_hash'], '--routing-hash', hashes['routing_hash'])
+            self.assertEqual(arm.returncode, 0, arm.stderr)
+        enrolled = self.command('ltc-pilot', 'enroll', 'app', '1', '--experiment', 'prompt', '--variant', 'candidate',
+                                '--class', 'routine', '--profile', 'routine')
+        self.assertEqual(enrolled.returncode, 0, enrolled.stderr)
+        launched = self.command('ltc-cook', 'app', '1', '--short-prompts', '--profile', 'routine')
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        command = json.loads((self.root / 'passive-argv').read_text())
+        (self.root / 'codex').unlink()
+        subprocess.run(command, cwd=self.tree(), env=self.env | {'HC_TERMINAL_ID': 't1', 'HC_TERMINAL_PID': str(os.getpid())},
+                       capture_output=True, text=True, timeout=15)
+        path = self.root / 't1.terminal'
+        path.write_text(json.dumps(json.loads(path.read_text()) | {'state': 'finished'}))
+        (self.root / 'codex').symlink_to('/usr/bin/false')
+        old_brief = self.sql('SELECT brief_hash FROM short_prompt_runs')[0][0]
+        old_bytes = self.sql('SELECT argv_prompt_bytes FROM pilot_launch_receipts')[0][0]
+        self.command('ltc-db', 'task', 'update', '1', '--intent', 'Updated short task')
+        retry = self.command('ltc-cook', 'app', '1', '--short-prompts', '--profile', 'routine')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sql('SELECT brief_hash,argv_prompt_bytes FROM cook_start_attempts'), [(old_brief, old_bytes)])
+        self.assertNotEqual(self.sql('SELECT brief_hash FROM short_prompt_runs')[0][0], old_brief)
+        prompt = json.loads((self.root / 'launch-argv').read_text())[-1]
+        self.assertEqual(self.sql('SELECT argv_prompt_bytes FROM pilot_launch_receipts')[0][0], len(prompt.encode()))
+        delivery = json.loads(retry.stdout)['launch']['delivery']
+        ack = self.command('ltc-launch-ack', '--db', str(self.db), delivery, cwd=self.tree(),
+                           env=self.env | {'HC_TERMINAL_ID': 't1g2'})
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+        replacement = self.root / 't1g2.terminal'
+        replacement.write_text(json.dumps(json.loads(replacement.read_text()) | {'state': 'finished', 'cwd': str(self.tree())}))
+        resumed = self.command('ltc-resume', '1')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertIn('Brief since previous launch: unchanged', json.loads((self.root / 'launch-argv').read_text())[-1])
+
     def test_unstarted_retry_refuses_live_missing_or_changed_terminal(self):
         self.cook()
         command = json.loads((self.root / 'passive-argv').read_text())
@@ -945,9 +1006,31 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         rejected = self.command('ltc-resume', '1')
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(self.sql('SELECT generation,blocked FROM cook_launches WHERE run_id=2'), [(2, 1)])
-        resumed = self.command('ltc-resume', '1', '--recovery-note', 'Reviewed migration refusal')
+        start_terminal = ltc_launch.Launch.start_terminal
+        def change_review(launch, command):
+            with sqlite3.connect(mailbox) as conn:
+                conn.execute("""INSERT INTO messages(id,sender,recipient,request_key,kind,body,queued_at)
+                    VALUES ('second-message','cook:1','chef:1','after-second-review','information','changed again',2)""")
+            return start_terminal(launch, command)
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(sys, 'argv', ['ltc-resume', '1', '--recovery-note', 'Reviewed migration refusal']), \
+                patch.object(ltc_launch.Launch, 'start_terminal', change_review), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(ltc_resume.main(), 1)
+        self.assertIsNone(self.sql('SELECT terminal_intent_at FROM cook_launches WHERE run_id=2')[0][0])
+        page = self.command('ltc-resume', '--review-page', '0', '1')
+        self.assertEqual(page.returncode, 0, page.stderr)
+        data = json.loads(page.stdout)
+        while not data['complete']:
+            page = self.command('ltc-resume', '--review-page', str(data['next_offset']), '1')
+            self.assertEqual(page.returncode, 0, page.stderr)
+            data = json.loads(page.stdout)
+        confirmed = self.command('ltc-resume', '--confirm-review', data['fingerprint'], '1')
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        resumed = self.command('ltc-resume', '1', '--recovery-note', 'Reviewed updated mail')
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
-        self.assertEqual(self.sql('SELECT note,chef FROM cook_launch_decisions'), [('Reviewed migration refusal', 'chef')])
+        self.assertEqual(self.sql('SELECT note,chef FROM cook_launch_decisions'),
+                         [('Reviewed migration refusal', 'chef'), ('Reviewed updated mail', 'chef')])
         self.assertEqual(json.loads(resumed.stdout)['herdr']['address'], 't2g3')
         self.assertEqual(self.sql('SELECT request_hash FROM cook_start_attempts WHERE run_id=2'), [(old_hash,)])
         self.assertNotEqual(self.sql('SELECT request_hash FROM cook_launches WHERE run_id=2')[0][0], old_hash)

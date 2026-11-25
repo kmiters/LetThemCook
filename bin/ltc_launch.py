@@ -16,6 +16,7 @@ import time
 
 from ltc_endpoint import chef_binding, verify_callback
 from ltc_pilot_evidence import record_acknowledgment
+from ltc_prompt import brief_hash
 from ltc_status import terminal_env
 from ltc_workspace import member_for_task, member_label_matches
 from ltc_worktree import (ORIGIN_MARKER, directory_identity, exclude_runtime, git, git_dir, path_is_absent,
@@ -58,8 +59,10 @@ def setup(conn):
         run_id INTEGER NOT NULL, generation INTEGER NOT NULL, delivery TEXT NOT NULL,
         terminal TEXT NOT NULL, state TEXT NOT NULL,
         PRIMARY KEY (run_id, generation))""")
-    if 'request_hash' not in {row[1] for row in conn.execute('PRAGMA table_info(cook_start_attempts)')}:
-        conn.execute('ALTER TABLE cook_start_attempts ADD COLUMN request_hash TEXT')
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(cook_start_attempts)')}
+    for column, kind in (('request_hash', 'TEXT'), ('brief_hash', 'TEXT'), ('argv_prompt_bytes', 'INTEGER')):
+        if column not in columns:
+            conn.execute(f'ALTER TABLE cook_start_attempts ADD COLUMN {column} {kind}')
 
 
 @contextmanager
@@ -228,8 +231,15 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
             raise Conflict('refused_terminal_unverified')
         if binding is None or not chef:
             raise Conflict('chef_binding_unverified')
-        conn.execute('UPDATE cook_start_attempts SET request_hash=? WHERE run_id=? AND generation=?',
-                     (saved['request_hash'], run['id'], saved['generation']))
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        brief_row = (conn.execute('SELECT brief_hash FROM short_prompt_runs WHERE run_id=?', (run['id'],)).fetchone()
+                     if 'short_prompt_runs' in tables else None)
+        measurement = (conn.execute('SELECT argv_prompt_bytes FROM pilot_launch_receipts WHERE run_id=?', (run['id'],)).fetchone()
+                       if 'pilot_launch_receipts' in tables else None)
+        conn.execute('''UPDATE cook_start_attempts SET request_hash=?, brief_hash=?, argv_prompt_bytes=?
+            WHERE run_id=? AND generation=?''',
+            (saved['request_hash'], brief_row[0] if brief_row else None, measurement[0] if measurement else None,
+             run['id'], saved['generation']))
         recorded = bool(saved['blocked'] and note)
         if recorded:
             conn.execute('INSERT INTO cook_launch_decisions(run_id,note,chef) VALUES (?,?,?)',
@@ -605,7 +615,7 @@ class Launch:
                 result['next_step'] = 'Retry the same command after next_attempt.'
         return result, int(error is not None)
 
-    def execute(self, command, *, retry=False, note=None, note_recorded=False, template=None):
+    def execute(self, command, *, retry=False, note=None, note_recorded=False, template=None, short_brief_text=None):
         if self.saved['ack_at']:
             return self.result()
         replacement = self.conn.execute('''SELECT 1 FROM cook_start_attempts
@@ -641,10 +651,14 @@ class Launch:
                 attempt = self.saved['recoveries'] + 1
                 self.save(recoveries=attempt, next_attempt=now + 2 ** attempt)
         reconciling_terminal = self.saved['terminal_intent_at'] is not None
-        if not reconciling_terminal and command is not None and not self.saved['request_hash']:
+        if replacement and not reconciling_terminal and command is not None and self.saved['template_hash']:
             try:
                 latest, saved = checked_write(self.conn, self.run, self.saved)
                 self.verify_effect_scope(latest)
+                if (saved['terminal_intent_at'] or saved['request_receipt'] or saved['terminal_at'] or saved['ack_at']
+                        or self.conn.execute('SELECT 1 FROM cook_start_attempts WHERE run_id=? AND generation=?',
+                                             (self.id, saved['generation'])).fetchone()):
+                    raise Conflict('launch_submission_ambiguous')
                 if template is None or fingerprint(template) != saved['template_hash']:
                     raise Conflict('launch_template_changed')
                 if self.binding is None or chef_binding(self.conn, latest['project_id']) != self.binding:
@@ -652,6 +666,17 @@ class Launch:
                 if self.migration_predecessor is not None:
                     from ltc_space_migration import require_review
                     require_review(self.conn, self.migration_predecessor, self.binding)
+                tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'short_prompt_runs' in tables:
+                    current_brief = self.conn.execute('SELECT 1 FROM short_prompt_runs WHERE run_id=?', (self.id,)).fetchone()
+                    if current_brief:
+                        if short_brief_text is None:
+                            raise Conflict('launch_brief_unverified')
+                        self.conn.execute('UPDATE short_prompt_runs SET brief_hash=? WHERE run_id=?',
+                                          (brief_hash(short_brief_text), self.id))
+                if 'pilot_launch_receipts' in tables:
+                    self.conn.execute('UPDATE pilot_launch_receipts SET argv_prompt_bytes=? WHERE run_id=?',
+                                      (len(command[-1].encode('utf-8')), self.id))
                 update(self.conn, self.id, request_hash=fingerprint(command))
                 self.conn.commit()
                 self.saved = lookup(self.conn, self.id)
