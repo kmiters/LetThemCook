@@ -804,14 +804,15 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         path.write_text(json.dumps(json.loads(path.read_text()) | {'state': 'finished'}))
         (self.root / 'codex').symlink_to('/usr/bin/false')
         with sqlite3.connect(self.db) as conn:
-            conn.execute('UPDATE cook_launches SET deadline=0, recoveries=3 WHERE run_id=2')
+            conn.execute("UPDATE cook_launches SET deadline=0, recoveries=3, blocked=1, problem='recovery_budget_exhausted' WHERE run_id=2")
         retried = self.command('ltc-resume', '1')
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertEqual(json.loads(retried.stdout)['herdr']['address'], 't2g3')
+        self.assertEqual(self.sql('SELECT note FROM cook_launch_decisions'), [])
         self.assertTrue(path.exists())
         self.assertTrue(self.tree().exists())
 
-    def test_blocked_unstarted_dispatch_requires_audited_chef_decision(self):
+    def test_blocked_unstarted_dispatch_preserves_other_blocks(self):
         self.cook()
         command = json.loads((self.root / 'passive-argv').read_text())
         (self.root / 'codex').unlink()
@@ -821,14 +822,16 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         path.write_text(json.dumps(json.loads(path.read_text()) | {'state': 'finished'}))
         (self.root / 'codex').symlink_to('/usr/bin/false')
         with sqlite3.connect(self.db) as conn:
-            conn.execute("UPDATE cook_launches SET blocked=1, problem='recovery_budget_exhausted', recoveries=3")
+            conn.execute("UPDATE cook_launches SET blocked=1, problem='manual_inspection', recoveries=3")
         rejected = self.command('ltc-cook', 'app', '1')
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(self.sql('SELECT generation,blocked FROM cook_launches'), [(1, 1)])
-        retry = self.command('ltc-cook', 'app', '1', '--recovery-note', 'Reviewed refusal')
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE cook_launches SET problem='recovery_budget_exhausted', deadline=0")
+        retry = self.command('ltc-cook', 'app', '1')
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(json.loads(retry.stdout)['herdr']['address'], 't1g2')
-        self.assertEqual(self.sql('SELECT note,chef FROM cook_launch_decisions'), [('Reviewed refusal', 'chef')])
+        self.assertEqual(self.sql('SELECT note,chef FROM cook_launch_decisions'), [])
         self.assertEqual(self.sql('SELECT generation,state FROM cook_start_attempts'), [(1, 'refused_unstarted')])
 
     def test_replacement_rejects_spoofed_chef_and_changed_route(self):
@@ -1026,7 +1029,7 @@ Path(os.environ['FIXTURE'], 'harness-started').touch()
         old_hash = self.sql('SELECT request_hash FROM cook_launches WHERE run_id=2')[0][0]
         self.assertEqual(self.command('ltc-db', 'task', 'update', '1', '--intent', 'Updated migration brief').returncode, 0)
         with sqlite3.connect(self.db) as conn:
-            conn.execute("UPDATE cook_launches SET blocked=1, problem='recovery_budget_exhausted', recoveries=3 WHERE run_id=2")
+            conn.execute("UPDATE cook_launches SET blocked=1, problem='manual_inspection', recoveries=3 WHERE run_id=2")
         rejected = self.command('ltc-resume', '1')
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(self.sql('SELECT generation,blocked FROM cook_launches WHERE run_id=2'), [(2, 1)])

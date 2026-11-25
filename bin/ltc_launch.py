@@ -211,7 +211,8 @@ def recover_refused_attempt(conn, run, launch, token, binding, note=None, chef=N
     try:
         _, status = verify_scope(conn, latest)
         if (status in ('done', 'cancelled') or latest['terminal'] not in (None, address)
-                or saved['ack_at'] or (saved['blocked'] and not (note and binding and chef))):
+                or saved['ack_at'] or (saved['blocked'] and saved['problem'] != 'recovery_budget_exhausted'
+                                       and not (note and binding and chef))):
             raise Conflict('refused_attempt_changed')
         if conn.execute('SELECT token FROM registry_identity WHERE id=1').fetchone()[0] != token:
             raise Conflict('registry_identity_changed')
